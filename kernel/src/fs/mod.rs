@@ -377,6 +377,24 @@ pub fn lookup(path: &str) -> Result<u32, Errno> {
     if path == "/proc/sys/kernel/sem" {
         return Ok(procfs::SYS_SEM);
     }
+    if path == "/proc/sys/kernel/keys" {
+        return Ok(procfs::SYS_KERNEL_KEYS_DIR);
+    }
+    if path == "/proc/sys/kernel/keys/maxkeys" {
+        return Ok(procfs::KEYS_MAXKEYS);
+    }
+    if path == "/proc/sys/kernel/keys/maxbytes" {
+        return Ok(procfs::KEYS_MAXBYTES);
+    }
+    if path == "/proc/sys/kernel/keys/root_maxkeys" {
+        return Ok(procfs::KEYS_ROOT_MAXKEYS);
+    }
+    if path == "/proc/sys/kernel/keys/root_maxbytes" {
+        return Ok(procfs::KEYS_ROOT_MAXBYTES);
+    }
+    if path == "/proc/sys/kernel/keys/gc_delay" {
+        return Ok(procfs::KEYS_GC_DELAY);
+    }
     if path == "/proc/sysvipc" {
         return Ok(procfs::SYSVIPC_DIR);
     }
@@ -594,6 +612,17 @@ pub fn stat(ino: u32) -> Result<(u16, u64, u16, u64), Errno> {
         .len() as u64;
         return Ok((0o100644, len, 1, 0));
     }
+    if let Some(field) = match ino {
+        procfs::KEYS_MAXKEYS => Some(crate::task::keyring::KeySysctl::MaxKeys),
+        procfs::KEYS_MAXBYTES => Some(crate::task::keyring::KeySysctl::MaxBytes),
+        procfs::KEYS_ROOT_MAXKEYS => Some(crate::task::keyring::KeySysctl::RootMaxKeys),
+        procfs::KEYS_ROOT_MAXBYTES => Some(crate::task::keyring::KeySysctl::RootMaxBytes),
+        procfs::KEYS_GC_DELAY => Some(crate::task::keyring::KeySysctl::GcDelay),
+        _ => None,
+    } {
+        let len = alloc::format!("{}\n", crate::task::keyring::read_sysctl(field)).len() as u64;
+        return Ok((0o100644, len, 1, 0));
+    }
     if ino == procfs::VERSION {
         return Ok((0o100444, procfs::version().len() as u64, 1, 0));
     }
@@ -605,6 +634,7 @@ pub fn stat(ino: u32) -> Result<(u16, u64, u16, u64), Errno> {
         procfs::DIR
             | procfs::SYS_DIR
             | procfs::SYS_KERNEL_DIR
+            | procfs::SYS_KERNEL_KEYS_DIR
             | procfs::SYS_FS_DIR
             | procfs::SYS_INOTIFY_DIR
             | procfs::SYS_FS_MQUEUE_DIR

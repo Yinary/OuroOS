@@ -225,6 +225,10 @@ pub mod sysnr {
     pub const PIDFD_SEND_SIGNAL: usize = 424;
     pub const PIDFD_OPEN: usize = 434;
     pub const PIDFD_GETFD: usize = 438;
+    // 内核密钥环
+    pub const ADD_KEY: usize = 217;
+    pub const REQUEST_KEY: usize = 218;
+    pub const KEYCTL: usize = 219;
     // POSIX 消息队列
     pub const MQ_OPEN: usize = 180;
     pub const MQ_UNLINK: usize = 181;
@@ -370,6 +374,18 @@ pub enum Errno {
     ConnRefused,
     /// EINPROGRESS: 非阻塞连接正在进行中。
     InProgress,
+    /// EDEADLK: 资源死锁（如密钥环循环链接）。
+    DeadLk,
+    /// EDQUOT: 超出用户配额。
+    DQuot,
+    /// ENOKEY: 请求的密钥不存在。
+    NoKey,
+    /// EKEYEXPIRED: 密钥已过期。
+    KeyExpired,
+    /// EKEYREVOKED: 密钥已被撤销。
+    KeyRevoked,
+    /// EKEYREJECTED: 密钥被拒绝。
+    KeyRejected,
 }
 
 impl Errno {
@@ -430,6 +446,12 @@ impl Errno {
             Self::NotConn => 107,
             Self::ConnRefused => 111,
             Self::InProgress => 115,
+            Self::DeadLk => 35,
+            Self::DQuot => 122,
+            Self::NoKey => 126,
+            Self::KeyExpired => 127,
+            Self::KeyRevoked => 128,
+            Self::KeyRejected => 129,
         }
     }
 }
@@ -871,6 +893,9 @@ pub fn dispatch(
         | sysnr::PIDFD_OPEN
         | sysnr::PIDFD_SEND_SIGNAL
         | sysnr::PIDFD_GETFD
+        | sysnr::ADD_KEY
+        | sysnr::REQUEST_KEY
+        | sysnr::KEYCTL
         | sysnr::GETRUSAGE
         | sysnr::SCHED_SETPARAM
         | sysnr::SCHED_SETSCHEDULER

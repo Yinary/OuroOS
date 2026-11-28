@@ -103,10 +103,17 @@ pub(super) const AIO_NR: u32 = u32::MAX - 38;
 /// /boot 与 /boot/config-<KERNEL_RELEASE> 内核配置只读节点（供 LTP tst_kconfig 等工具读取）。
 pub(super) const BOOT_DIR: u32 = u32::MAX - 39;
 pub(super) const BOOT_CONFIG: u32 = u32::MAX - 40;
+/// /proc/sys/kernel/keys 目录及密钥环配额参数节点。
+pub(super) const SYS_KERNEL_KEYS_DIR: u32 = u32::MAX - 41;
+pub(super) const KEYS_MAXKEYS: u32 = u32::MAX - 42;
+pub(super) const KEYS_MAXBYTES: u32 = u32::MAX - 43;
+pub(super) const KEYS_ROOT_MAXKEYS: u32 = u32::MAX - 44;
+pub(super) const KEYS_ROOT_MAXBYTES: u32 = u32::MAX - 45;
+pub(super) const KEYS_GC_DELAY: u32 = u32::MAX - 46;
 
 /// 判断 inode 是否属于虚拟节点区间（固定虚拟节点或 /proc/<pid> 派生节点）。
 pub(crate) fn is_virtual_ino(ino: u32) -> bool {
-    ino >= BOOT_CONFIG || pid_ino_parts(ino).is_some()
+    ino >= KEYS_GC_DELAY || pid_ino_parts(ino).is_some()
 }
 
 /// 返回虚拟节点对应的文件系统魔数（`/dev/*` 与 `/boot/*` 为 TMPFS_MAGIC，`/proc/*` 为 PROC_SUPER_MAGIC）。
@@ -126,6 +133,7 @@ pub(super) fn kernel_config() -> &'static str {
     "CONFIG_64BIT=y\n\
      CONFIG_MMU=y\n\
      CONFIG_AIO=y\n\
+     CONFIG_KEYS=y\n\
      CONFIG_EPOLL=y\n\
      CONFIG_EVENTFD=y\n\
      CONFIG_TIMERFD=y\n\
