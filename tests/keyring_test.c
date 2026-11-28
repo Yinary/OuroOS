@@ -33,10 +33,15 @@
 #define KEYCTL_UNLINK 9
 #define KEYCTL_SEARCH 10
 #define KEYCTL_READ 11
+#define KEYCTL_INSTANTIATE 12
+#define KEYCTL_NEGATE 13
 #define KEYCTL_SET_REQKEY_KEYRING 14
 #define KEYCTL_SET_TIMEOUT 15
+#define KEYCTL_ASSUME_AUTHORITY 16
 #define KEYCTL_GET_SECURITY 17
 #define KEYCTL_SESSION_TO_PARENT 18
+#define KEYCTL_REJECT 19
+#define KEYCTL_INSTANTIATE_IOV 20
 #define KEYCTL_INVALIDATE 21
 #define KEYCTL_GET_PERSISTENT 22
 #define KEYCTL_RESTRICT_KEYRING 29
@@ -188,6 +193,94 @@ int main(void) {
     long after_ses =
         sys_keyctl(KEYCTL_GET_KEYRING_ID, KEY_SPEC_SESSION_KEYRING, 0, 0, 0);
     CHECK(after_ses > 0 && after_ses != ses, "parent session updated");
+
+    /* 9. dns_resolver key type: readable, update returns EOPNOTSUPP */
+    long dnsk = sys_add_key("dns_resolver", "example.com", "127.0.0.1", 9,
+                            KEY_SPEC_PROCESS_KEYRING);
+    CHECK(dnsk > 0, "add dns_resolver key");
+    memset(buf, 0, sizeof(buf));
+    n = sys_keyctl(KEYCTL_READ, dnsk, (unsigned long)buf, sizeof(buf), 0);
+    CHECK(n == 9 && memcmp(buf, "127.0.0.1", 9) == 0, "read dns_resolver");
+    errno = 0;
+    CHECK(sys_keyctl(KEYCTL_UPDATE, dnsk, (unsigned long)"1.2.3.4", 7, 0) < 0 &&
+              errno == EOPNOTSUPP,
+          "dns_resolver update EOPNOTSUPP");
+
+    /* 10. encrypted key type: new/read/load/update + invalid hex EINVAL */
+    long mk = sys_add_key("user", "user:masterkey", "secret_master", 13,
+                          KEY_SPEC_PROCESS_KEYRING);
+    CHECK(mk > 0, "add master key");
+    const char *enc_valid =
+        "new enc32 user:masterkey 32 "
+        "abcdefABCDEF1234567890aaaaaaaaaaabcdefABCDEF1234567890aaaaaaaaaa";
+    long ek = sys_add_key("encrypted", "ek1", enc_valid, strlen(enc_valid),
+                          KEY_SPEC_PROCESS_KEYRING);
+    CHECK(ek > 0, "add encrypted key with valid hex");
+
+    const char *enc_bad =
+        "new enc32 user:masterkey 32 "
+        "plaintext123@123!123@123!123@123plaintext123@123!123@123!123@123";
+    errno = 0;
+    CHECK(sys_add_key("encrypted", "ek2", enc_bad, strlen(enc_bad),
+                      KEY_SPEC_PROCESS_KEYRING) < 0 &&
+              errno == EINVAL,
+          "encrypted key invalid hex EINVAL");
+
+    char enc_export[512] = {0};
+    n = sys_keyctl(KEYCTL_READ, ek, (unsigned long)enc_export,
+                   sizeof(enc_export) - 1, 0);
+    CHECK(n > 32 && strncmp(enc_export, "enc32 user:masterkey 32 ", 24) == 0,
+          "read exported encrypted key");
+
+    char load_cmd[600] = {0};
+    snprintf(load_cmd, sizeof(load_cmd), "load %s", enc_export);
+    long ek_load = sys_add_key("encrypted", "ek_loaded", load_cmd,
+                               strlen(load_cmd), KEY_SPEC_PROCESS_KEYRING);
+    CHECK(ek_load > 0, "load encrypted key back");
+
+    long mk2 = sys_add_key("user", "user:masterkey2", "new_master_key", 14,
+                           KEY_SPEC_PROCESS_KEYRING);
+    CHECK(mk2 > 0, "add second master key");
+    const char *upd = "update user:masterkey2";
+    CHECK(sys_keyctl(KEYCTL_UPDATE, ek, (unsigned long)upd, strlen(upd), 0) == 0,
+          "update encrypted master key");
+
+    /* 11. asymmetric key type: malformed DER -> EBADMSG, valid DER accepted & no update */
+    errno = 0;
+    CHECK(sys_add_key("asymmetric", "", "not_der", 7, KEY_SPEC_PROCESS_KEYRING) < 0 &&
+              errno == EBADMSG,
+          "asymmetric malformed DER EBADMSG");
+    /* Minimal structurally valid X.509 DER: SEQUENCE{ SEQUENCE{ INT, 5xSEQ }, SEQ, BITSTR } */
+    static const unsigned char mini_der[] = {
+        0x30, 0x1e,
+        0x30, 0x12,
+            0x02, 0x01, 0x01,
+            0x30, 0x01, 0x05,
+            0x30, 0x01, 0x05,
+            0x30, 0x01, 0x05,
+            0x30, 0x01, 0x05,
+            0x30, 0x01, 0x05,
+        0x30, 0x03, 0x06, 0x01, 0x00,
+        0x03, 0x03, 0x00, 0xaa, 0xbb,
+    };
+    long ak = sys_add_key("asymmetric", "", mini_der, sizeof(mini_der),
+                          KEY_SPEC_PROCESS_KEYRING);
+    CHECK(ak > 0, "add asymmetric key with valid X.509 DER");
+    errno = 0;
+    CHECK(sys_keyctl(KEYCTL_UPDATE, ak, (unsigned long)mini_der, sizeof(mini_der), 0) < 0 &&
+              errno == EOPNOTSUPP,
+          "asymmetric update EOPNOTSUPP");
+
+    /* 12. auth / instantiate / reject validation without active auth key */
+    CHECK(sys_keyctl(KEYCTL_ASSUME_AUTHORITY, 0, 0, 0, 0) == 0,
+          "clear assume authority");
+    errno = 0;
+    CHECK(sys_keyctl(KEYCTL_REJECT, mk, 10, 0, 0) < 0 && errno == EINVAL,
+          "reject error=0 EINVAL");
+    errno = 0;
+    CHECK(sys_keyctl(KEYCTL_INSTANTIATE, mk, (unsigned long)"x", 1, 0) < 0 &&
+              errno == EPERM,
+          "instantiate without auth EPERM");
 
     printf("keyring_test: ALL PASS\n");
     return 0;

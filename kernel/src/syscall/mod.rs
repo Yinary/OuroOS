@@ -376,6 +376,8 @@ pub enum Errno {
     InProgress,
     /// EDEADLK: 资源死锁（如密钥环循环链接）。
     DeadLk,
+    /// EBADMSG: 畸形载荷（如非法 X.509 DER 证书）。
+    BadMsg,
     /// EDQUOT: 超出用户配额。
     DQuot,
     /// ENOKEY: 请求的密钥不存在。
@@ -447,6 +449,7 @@ impl Errno {
             Self::ConnRefused => 111,
             Self::InProgress => 115,
             Self::DeadLk => 35,
+            Self::BadMsg => 74,
             Self::DQuot => 122,
             Self::NoKey => 126,
             Self::KeyExpired => 127,

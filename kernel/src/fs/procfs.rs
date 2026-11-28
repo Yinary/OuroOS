@@ -134,6 +134,10 @@ pub(super) fn kernel_config() -> &'static str {
      CONFIG_MMU=y\n\
      CONFIG_AIO=y\n\
      CONFIG_KEYS=y\n\
+     CONFIG_ENCRYPTED_KEYS=y\n\
+     CONFIG_USER_DECRYPTED_DATA=y\n\
+     CONFIG_ASYMMETRIC_KEY_TYPE=y\n\
+     CONFIG_X509_CERTIFICATE_PARSER=y\n\
      CONFIG_EPOLL=y\n\
      CONFIG_EVENTFD=y\n\
      CONFIG_TIMERFD=y\n\

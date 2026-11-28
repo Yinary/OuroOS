@@ -352,6 +352,7 @@ pub fn exec_at(
     rec.keepcaps = false;
     rec.membarrier_registered = 0;
     let old_proc_kr = core::mem::replace(&mut rec.keyring.process_keyring, 0);
+    let old_auth_kr = core::mem::replace(&mut rec.keyring.auth_key, 0);
     let mut old_thread_kr = 0i32;
     let new_comm = crate::task::comm_from_path(&path);
     let tgid = rec.pid;
@@ -376,7 +377,7 @@ pub fn exec_at(
     }
     *frame = next;
     drop(locked);
-    super::keyring::release_exec_rings(old_proc_kr, old_thread_kr);
+    super::keyring::release_exec_rings(old_proc_kr, old_thread_kr, old_auth_kr);
     super::sched::wake_vfork(pid);
     Ok(())
 }

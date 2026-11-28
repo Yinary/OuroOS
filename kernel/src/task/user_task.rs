@@ -4651,6 +4651,7 @@ fn fork_user(
             child.keyring = super::keyring::ProcessKeyrings {
                 process_keyring: 0,
                 session_keyring: parent_keyring.session_keyring,
+                auth_key: 0,
                 reqkey_defl: parent_keyring.reqkey_defl,
             };
         }

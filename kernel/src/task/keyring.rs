@@ -7,7 +7,10 @@
 //! - `BTreeMap<i32, KeyEntry>` 按 serial O(log N) 索引，引用归零即即时回收并归还 UID 配额。
 #![deny(unsafe_code)]
 
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
+#[path = "keyring_types.rs"]
+mod types;
+
+use alloc::{boxed::Box, collections::BTreeMap, string::String, vec::Vec};
 use core::{
     fmt::Write,
     sync::atomic::{AtomicUsize, Ordering},
@@ -153,11 +156,12 @@ pub(crate) fn write_sysctl(field: KeySysctl, val: usize) -> Result<(), Errno> {
     Ok(())
 }
 
-/// 进程级密钥环槽（12 字节标量，零堆分配）。
+/// 进程级密钥环槽（16 字节标量，零堆分配）。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProcessKeyrings {
     pub process_keyring: i32,
     pub session_keyring: i32,
+    pub auth_key: i32,
     pub reqkey_defl: u8,
 }
 
@@ -167,6 +171,7 @@ struct CallerRings {
     thread: i32,
     process: i32,
     session: i32,
+    auth: i32,
     reqkey_defl: u8,
 }
 
@@ -176,6 +181,10 @@ enum KeyKind {
     User,
     Logon,
     BigKey,
+    DnsResolver,
+    Encrypted,
+    Asymmetric,
+    RequestKeyAuth,
 }
 
 impl KeyKind {
@@ -191,6 +200,9 @@ impl KeyKind {
             "user" => Ok(Self::User),
             "logon" => Ok(Self::Logon),
             "big_key" => Ok(Self::BigKey),
+            "dns_resolver" => Ok(Self::DnsResolver),
+            "encrypted" => Ok(Self::Encrypted),
+            "asymmetric" => Ok(Self::Asymmetric),
             _ => Err(Errno::NoDevice),
         }
     }
@@ -201,14 +213,21 @@ impl KeyKind {
             Self::User => "user",
             Self::Logon => "logon",
             Self::BigKey => "big_key",
+            Self::DnsResolver => "dns_resolver",
+            Self::Encrypted => "encrypted",
+            Self::Asymmetric => "asymmetric",
+            Self::RequestKeyAuth => ".request_key_auth",
         }
     }
 
     fn default_perm(self) -> u32 {
         match self {
             Self::Keyring => DEFAULT_KEYRING_PERM,
-            Self::User | Self::BigKey => DEFAULT_USER_KEY_PERM,
-            Self::Logon => DEFAULT_LOGON_KEY_PERM,
+            Self::User | Self::BigKey | Self::DnsResolver | Self::Encrypted => {
+                DEFAULT_USER_KEY_PERM
+            }
+            Self::Logon | Self::Asymmetric => DEFAULT_LOGON_KEY_PERM,
+            Self::RequestKeyAuth => DEFAULT_USER_KEY_PERM,
         }
     }
 }
@@ -219,6 +238,14 @@ enum KeyPayload {
         restrict_all: bool,
     },
     Data(Vec<u8>),
+    Encrypted(Box<types::EncryptedKeyData>),
+    /// X.509 DER 证书指纹摘要（asymmetric 密钥类型）。
+    Asymmetric([u8; 32]),
+    /// 请求密钥授权令牌（`.request_key_auth` 内部类型）。
+    AuthKey {
+        target_key: i32,
+        callout_info: Vec<u8>,
+    },
     /// 负向实例化密钥（request_key 带 callout_info 找不到且无用户态助手时按规范写入）。
     Negative(Errno),
 }
@@ -384,6 +411,9 @@ impl KeyringStore {
         let payload_len = match &payload {
             KeyPayload::Keyring { .. } | KeyPayload::Negative(_) => 0,
             KeyPayload::Data(v) => v.len(),
+            KeyPayload::Encrypted(enc) => enc.exported.len(),
+            KeyPayload::Asymmetric(fp) => fp.len(),
+            KeyPayload::AuthKey { callout_info, .. } => callout_info.len(),
         };
         let quota_bytes = description
             .len()
@@ -989,7 +1019,14 @@ impl KeyringStore {
                 Ok(u_ses)
             }
             KEY_SPEC_GROUP_KEYRING => Err(Errno::Invalid),
-            KEY_SPEC_REQKEY_AUTH_KEY | KEY_SPEC_REQUESTOR_KEYRING => Err(Errno::NoKey),
+            KEY_SPEC_REQKEY_AUTH_KEY => {
+                if rings.auth > 0 && self.keys.get(&rings.auth).is_some_and(|k| !k.invalidated) {
+                    Ok(rings.auth)
+                } else {
+                    Err(Errno::NoKey)
+                }
+            }
+            KEY_SPEC_REQUESTOR_KEYRING => Err(Errno::NoKey),
             n if n <= 0 => Err(Errno::Invalid),
             pos => {
                 if self.keys.get(&pos).is_some_and(|k| !k.invalidated) {
@@ -1024,15 +1061,18 @@ pub(crate) fn inc_session_ref(session: i32) {
     }
 }
 
-/// `exec` 时在锁外释放旧线程密钥环与进程密钥环（全零时零锁开销）。
-pub(crate) fn release_exec_rings(process_kr: i32, thread_kr: i32) {
-    if process_kr > 0 || thread_kr > 0 {
+/// `exec` 时在锁外释放旧线程密钥环、进程密钥环与授权密钥（全零时零锁开销）。
+pub(crate) fn release_exec_rings(process_kr: i32, thread_kr: i32, auth_key: i32) {
+    if process_kr > 0 || thread_kr > 0 || auth_key > 0 {
         let mut store = KEYRING_STORE.lock();
         if process_kr > 0 {
             store.dec_ref(process_kr);
         }
         if thread_kr > 0 {
             store.dec_ref(thread_kr);
+        }
+        if auth_key > 0 {
+            store.dec_ref(auth_key);
         }
     }
 }
@@ -1044,15 +1084,18 @@ pub(crate) fn on_thread_exit(thread_kr: i32) {
     }
 }
 
-/// 进程退出时释放进程与会话密钥环（全零时零锁开销）。
+/// 进程退出时释放进程、会话密钥环与授权密钥（全零时零锁开销）。
 pub(crate) fn on_process_exit(proc_kr: ProcessKeyrings) {
-    if proc_kr.process_keyring > 0 || proc_kr.session_keyring > 0 {
+    if proc_kr.process_keyring > 0 || proc_kr.session_keyring > 0 || proc_kr.auth_key > 0 {
         let mut store = KEYRING_STORE.lock();
         if proc_kr.process_keyring > 0 {
             store.dec_ref(proc_kr.process_keyring);
         }
         if proc_kr.session_keyring > 0 {
             store.dec_ref(proc_kr.session_keyring);
+        }
+        if proc_kr.auth_key > 0 {
+            store.dec_ref(proc_kr.auth_key);
         }
     }
 }
@@ -1168,6 +1211,29 @@ fn validate_key_args(
             }
             Ok(KeyPayload::Data(v))
         }
+        KeyKind::DnsResolver => {
+            if desc.is_empty() {
+                return Err(Errno::Invalid);
+            }
+            let Some(data) = payload else {
+                return Err(Errno::Invalid);
+            };
+            match types::parse_dns_resolver(data)? {
+                types::DnsParsed::Positive(v) => Ok(KeyPayload::Data(v)),
+                types::DnsParsed::Negative(err) => Ok(KeyPayload::Negative(err)),
+            }
+        }
+        KeyKind::Asymmetric => {
+            let Some(data) = payload else {
+                return Err(Errno::Invalid);
+            };
+            if plen == 0 {
+                return Err(Errno::Invalid);
+            }
+            let fp = types::parse_x509_der(data)?;
+            Ok(KeyPayload::Asymmetric(fp))
+        }
+        KeyKind::Encrypted | KeyKind::RequestKeyAuth => Err(Errno::Invalid),
     }
 }
 
@@ -1181,6 +1247,7 @@ fn snapshot_caller(pid: Pid) -> Result<(Credentials, CallerRings), Errno> {
         thread: thread_kr,
         process: rec.keyring.process_keyring,
         session: rec.keyring.session_keyring,
+        auth: rec.keyring.auth_key,
         reqkey_defl: rec.keyring.reqkey_defl,
     };
     Ok((creds, rings))
@@ -1191,6 +1258,7 @@ fn commit_caller_rings(pid: Pid, old: CallerRings, new: CallerRings) {
     if old.thread == new.thread
         && old.process == new.process
         && old.session == new.session
+        && old.auth == new.auth
         && old.reqkey_defl == new.reqkey_defl
     {
         return;
@@ -1199,6 +1267,7 @@ fn commit_caller_rings(pid: Pid, old: CallerRings, new: CallerRings) {
     if let Some(rec) = reg.group_mut(pid) {
         rec.keyring.process_keyring = new.process;
         rec.keyring.session_keyring = new.session;
+        rec.keyring.auth_key = new.auth;
         rec.keyring.reqkey_defl = new.reqkey_defl;
     }
     if let Some(th) = reg.thread_mut(pid) {
@@ -1240,10 +1309,33 @@ pub(crate) fn sys_add_key(pid: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     let kind = KeyKind::from_name(&type_name)?;
     let desc = match desc {
         Some(s) => s,
-        None if kind == KeyKind::Keyring => String::new(),
+        None if matches!(kind, KeyKind::Keyring | KeyKind::Asymmetric) => String::new(),
         None => return Err(Errno::Invalid),
     };
-    let payload = validate_key_args(kind, &desc, payload_opt.as_deref(), plen)?;
+    let encrypted_cmd = if kind == KeyKind::Encrypted {
+        if desc.is_empty() {
+            return Err(Errno::Invalid);
+        }
+        let Some(raw) = payload_opt.as_deref() else {
+            return Err(Errno::Invalid);
+        };
+        if raw.is_empty() {
+            return Err(Errno::Invalid);
+        }
+        Some(types::parse_encrypted_add(raw)?)
+    } else {
+        None
+    };
+    let mut prebuilt_payload = if kind == KeyKind::Encrypted {
+        None
+    } else {
+        Some(validate_key_args(
+            kind,
+            &desc,
+            payload_opt.as_deref(),
+            plen,
+        )?)
+    };
 
     let (creds, old_rings) = snapshot_caller(pid)?;
     let mut rings = old_rings;
@@ -1261,8 +1353,15 @@ pub(crate) fn sys_add_key(pid: Pid, args: [usize; 6]) -> Result<usize, Errno> {
             return Err(Errno::NotDir);
         }
 
-        // 检查目标密钥环是否已有同 (kind, description) 的非密钥环键，支持原地更新
-        let existing_updatable = if kind != KeyKind::Keyring && !desc.is_empty() {
+        let payload = if let Some(cmd) = encrypted_cmd {
+            build_encrypted_payload(&mut store, cmd, rings, &creds, now)?
+        } else {
+            prebuilt_payload.take().ok_or(Errno::Invalid)?
+        };
+
+        // 仅 user / logon / big_key 在目标环已有同 (kind, desc) 时原地更新
+        let supports_inplace = matches!(kind, KeyKind::User | KeyKind::Logon | KeyKind::BigKey);
+        let existing_updatable = if supports_inplace && !desc.is_empty() {
             store.keys.get(&target_ring).and_then(|r| {
                 let KeyPayload::Keyring { links, .. } = &r.payload else {
                     return None;
@@ -1281,7 +1380,7 @@ pub(crate) fn sys_add_key(pid: Pid, args: [usize; 6]) -> Result<usize, Errno> {
             store.check_permission(exist_id, KEY_PERM_WRITE, rings, &creds, now, false)?;
             let new_data = match payload {
                 KeyPayload::Data(v) => v,
-                KeyPayload::Keyring { .. } | KeyPayload::Negative(_) => unreachable!(),
+                _ => return Err(Errno::Invalid),
             };
             let (owner_uid, old_qbytes, desc_len) = {
                 let k = store.keys.get(&exist_id).ok_or(Errno::NoKey)?;
@@ -1450,6 +1549,24 @@ pub(crate) fn sys_request_key(pid: Pid, args: [usize; 6]) -> Result<usize, Errno
                         if let Some(k) = store.keys.get_mut(&neg_id) {
                             k.expiry = Some(now.saturating_add(Duration::from_secs(60)));
                         }
+                        // 无用户态 /sbin/request-key 回调进程：构造临时授权令牌并即刻撤销回收
+                        if let Some(co) = callout {
+                            if let Ok(auth_id) = store.create_key(
+                                KeyKind::RequestKeyAuth,
+                                String::new(),
+                                creds.fsuid,
+                                creds.fsgid,
+                                KeyKind::RequestKeyAuth.default_perm(),
+                                KeyPayload::AuthKey {
+                                    target_key: neg_id,
+                                    callout_info: co.into_bytes(),
+                                },
+                                false,
+                                now,
+                            ) {
+                                store.dec_ref(auth_id);
+                            }
+                        }
                         let _ = store.link_into_keyring(target_ring, neg_id, false);
                         store.dec_ref(neg_id);
                     }
@@ -1487,19 +1604,37 @@ pub(crate) fn sys_keyctl(pid: Pid, args: [usize; 6]) -> Result<usize, Errno> {
             args[4] as u32 as i32,
         ),
         KEYCTL_READ => keyctl_read(pid, args[1] as u32 as i32, args[2], args[3]),
-        KEYCTL_INSTANTIATE | KEYCTL_NEGATE | KEYCTL_REJECT | KEYCTL_INSTANTIATE_IOV => {
-            Err(Errno::Perm)
-        }
+        KEYCTL_INSTANTIATE => keyctl_instantiate(
+            pid,
+            args[1] as u32 as i32,
+            args[2],
+            args[3],
+            args[4] as u32 as i32,
+        ),
+        KEYCTL_NEGATE => keyctl_negate_or_reject(
+            pid,
+            args[1] as u32 as i32,
+            args[2] as u32,
+            Errno::NoKey,
+            args[3] as u32 as i32,
+        ),
+        KEYCTL_REJECT => keyctl_reject(
+            pid,
+            args[1] as u32 as i32,
+            args[2] as u32,
+            args[3] as u32,
+            args[4] as u32 as i32,
+        ),
+        KEYCTL_INSTANTIATE_IOV => keyctl_instantiate_iov(
+            pid,
+            args[1] as u32 as i32,
+            args[2],
+            args[3],
+            args[4] as u32 as i32,
+        ),
         KEYCTL_SET_REQKEY_KEYRING => keyctl_set_reqkey_keyring(pid, args[1] as u32 as i32),
         KEYCTL_SET_TIMEOUT => keyctl_set_timeout(pid, args[1] as u32 as i32, args[2] as u32),
-        KEYCTL_ASSUME_AUTHORITY => {
-            let id = args[1] as u32 as i32;
-            match id.cmp(&0) {
-                core::cmp::Ordering::Equal => Ok(0),
-                core::cmp::Ordering::Less => Err(Errno::Invalid),
-                core::cmp::Ordering::Greater => Err(Errno::Perm),
-            }
-        }
+        KEYCTL_ASSUME_AUTHORITY => keyctl_assume_authority(pid, args[1] as u32 as i32),
         KEYCTL_GET_SECURITY => keyctl_get_security(pid, args[1] as u32 as i32, args[2], args[3]),
         KEYCTL_SESSION_TO_PARENT => keyctl_session_to_parent(pid),
         KEYCTL_INVALIDATE => keyctl_invalidate(pid, args[1] as u32 as i32),
@@ -1630,13 +1765,56 @@ fn keyctl_update(pid: Pid, id: i32, payload_ptr: usize, plen: usize) -> Result<u
             let k = store.keys.get(&resolved).ok_or(Errno::NoKey)?;
             (k.kind, k.uid, k.quota_bytes, k.description.clone())
         };
-        if kind == KeyKind::Keyring {
+        if matches!(
+            kind,
+            KeyKind::Keyring | KeyKind::DnsResolver | KeyKind::Asymmetric | KeyKind::RequestKeyAuth
+        ) {
             return Err(Errno::NotSupported);
+        }
+        if kind == KeyKind::Encrypted {
+            let Some(raw) = payload_opt.as_deref() else {
+                return Err(Errno::Invalid);
+            };
+            let (mtype, mname, mfull) = types::parse_encrypted_update(raw)?;
+            let master_secret =
+                find_master_secret(&mut store, &mtype, &mname, &mfull, rings, &creds, now)?;
+            let (fmt, dec, iv) = {
+                let k = store.keys.get(&resolved).ok_or(Errno::NoKey)?;
+                let KeyPayload::Encrypted(enc) = &k.payload else {
+                    return Err(Errno::Invalid);
+                };
+                let mut dec_copy = Vec::new();
+                dec_copy
+                    .try_reserve_exact(enc.decrypted.len())
+                    .map_err(|_| Errno::NoMem)?;
+                dec_copy.extend_from_slice(&enc.decrypted);
+                (enc.format, dec_copy, enc.iv)
+            };
+            let new_enc = types::seal_encrypted_key(fmt, mfull, &master_secret, dec, iv)?;
+            let new_qbytes = desc
+                .len()
+                .saturating_add(1)
+                .saturating_add(new_enc.exported.len());
+            match new_qbytes.cmp(&old_qbytes) {
+                core::cmp::Ordering::Greater => {
+                    store.check_and_charge_quota(owner_uid, 0, new_qbytes - old_qbytes, now)?;
+                }
+                core::cmp::Ordering::Less => {
+                    store.refund_quota(owner_uid, 0, old_qbytes - new_qbytes);
+                }
+                core::cmp::Ordering::Equal => {}
+            }
+            let boxed = Box::try_new(new_enc).map_err(|_| Errno::NoMem)?;
+            if let Some(k) = store.keys.get_mut(&resolved) {
+                k.payload = KeyPayload::Encrypted(boxed);
+                k.quota_bytes = new_qbytes;
+            }
+            return Ok(0);
         }
         let validated = validate_key_args(kind, &desc, payload_opt.as_deref(), plen)?;
         let new_data = match validated {
             KeyPayload::Data(v) => v,
-            KeyPayload::Keyring { .. } | KeyPayload::Negative(_) => unreachable!(),
+            _ => return Err(Errno::Invalid),
         };
         let new_qbytes = desc.len().saturating_add(1).saturating_add(new_data.len());
         match new_qbytes.cmp(&old_qbytes) {
@@ -1680,7 +1858,7 @@ fn keyctl_revoke(pid: Pid, id: i32) -> Result<usize, Errno> {
             k.revoked = true;
             match &mut k.payload {
                 KeyPayload::Keyring { links, .. } => core::mem::take(links),
-                KeyPayload::Data(_) | KeyPayload::Negative(_) => Vec::new(),
+                _ => Vec::new(),
             }
         } else {
             return Err(Errno::NoKey);
@@ -1977,7 +2155,7 @@ fn keyctl_read(pid: Pid, id: i32, buf_ptr: usize, buflen: usize) -> Result<usize
         let key = store.keys.get(&resolved).ok_or(Errno::NoKey)?;
         match (&key.kind, &key.payload) {
             (_, KeyPayload::Negative(err)) => return Err(*err),
-            (KeyKind::Logon, _) => return Err(Errno::NotSupported),
+            (KeyKind::Logon | KeyKind::Asymmetric, _) => return Err(Errno::NotSupported),
             (KeyKind::Keyring, KeyPayload::Keyring { links, .. }) => {
                 // 仅输出存活（未 invalidated）的子键 serial；截断到 4 字节对齐
                 let total = links.len() * 4;
@@ -2002,6 +2180,26 @@ fn keyctl_read(pid: Pid, id: i32, buf_ptr: usize, buflen: usize) -> Result<usize
                 if copy_n > 0 {
                     out.try_reserve_exact(copy_n).map_err(|_| Errno::NoMem)?;
                     out.extend_from_slice(&data[..copy_n]);
+                }
+                (total, out)
+            }
+            (_, KeyPayload::Encrypted(enc)) => {
+                let total = enc.exported.len();
+                let copy_n = if buf_ptr != 0 { buflen.min(total) } else { 0 };
+                let mut out = Vec::new();
+                if copy_n > 0 {
+                    out.try_reserve_exact(copy_n).map_err(|_| Errno::NoMem)?;
+                    out.extend_from_slice(&enc.exported[..copy_n]);
+                }
+                (total, out)
+            }
+            (_, KeyPayload::AuthKey { callout_info, .. }) => {
+                let total = callout_info.len();
+                let copy_n = if buf_ptr != 0 { buflen.min(total) } else { 0 };
+                let mut out = Vec::new();
+                if copy_n > 0 {
+                    out.try_reserve_exact(copy_n).map_err(|_| Errno::NoMem)?;
+                    out.extend_from_slice(&callout_info[..copy_n]);
                 }
                 (total, out)
             }
@@ -2190,7 +2388,7 @@ fn keyctl_invalidate(pid: Pid, id: i32) -> Result<usize, Errno> {
             .get_mut(&resolved)
             .map(|k| match &mut k.payload {
                 KeyPayload::Keyring { links, .. } => core::mem::take(links),
-                KeyPayload::Data(_) | KeyPayload::Negative(_) => Vec::new(),
+                _ => Vec::new(),
             })
             .unwrap_or_default();
         for c in children {
@@ -2425,4 +2623,395 @@ fn keyctl_capabilities(pid: Pid, buf_ptr: usize, buflen: usize) -> Result<usize,
         })?;
     }
     Ok(CAPS.len())
+}
+
+// ---------- encrypted 主密钥检索与授权实例化辅助 ----------
+
+fn find_master_secret(
+    store: &mut KeyringStore,
+    master_type: &str,
+    master_name: &str,
+    master_full: &str,
+    rings: CallerRings,
+    creds: &Credentials,
+    now: Duration,
+) -> Result<Vec<u8>, Errno> {
+    let mkind = match master_type {
+        "user" => KeyKind::User,
+        _ => return Err(Errno::NoKey),
+    };
+    let ses = if rings.session > 0 {
+        rings.session
+    } else {
+        store
+            .ensure_user_keyrings(creds.fsuid, creds.fsgid, now)
+            .map(|(_, s)| s)
+            .unwrap_or(0)
+    };
+    let roots = [rings.thread, rings.process, ses];
+    let mut best_err: Option<Errno> = None;
+    let mut found = None;
+    for candidate_desc in [master_name, master_full] {
+        for &root in &roots {
+            if root > 0 {
+                if let Some(id) = store.search_keyring(
+                    root,
+                    mkind,
+                    candidate_desc,
+                    rings,
+                    creds,
+                    now,
+                    0,
+                    &mut best_err,
+                ) {
+                    found = Some(id);
+                    break;
+                }
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let master_id = found.ok_or_else(|| best_err.unwrap_or(Errno::NoKey))?;
+    let read_ok = store
+        .check_permission(master_id, KEY_PERM_READ, rings, creds, now, false)
+        .is_ok();
+    if !read_ok {
+        let poss = store.is_possessed(master_id, rings, creds, now);
+        if !poss
+            || store
+                .check_permission(master_id, KEY_PERM_SEARCH, rings, creds, now, false)
+                .is_err()
+        {
+            return Err(Errno::Access);
+        }
+    }
+    let k = store.keys.get(&master_id).ok_or(Errno::NoKey)?;
+    let KeyPayload::Data(secret) = &k.payload else {
+        return Err(Errno::Invalid);
+    };
+    let mut out = Vec::new();
+    out.try_reserve_exact(secret.len())
+        .map_err(|_| Errno::NoMem)?;
+    out.extend_from_slice(secret);
+    Ok(out)
+}
+
+fn build_encrypted_payload(
+    store: &mut KeyringStore,
+    cmd: types::EncryptedCmd,
+    rings: CallerRings,
+    creds: &Credentials,
+    now: Duration,
+) -> Result<KeyPayload, Errno> {
+    let enc = match cmd {
+        types::EncryptedCmd::New {
+            format,
+            master_type,
+            master_name,
+            master_full,
+            keylen,
+            decrypted,
+        } => {
+            let secret = find_master_secret(
+                store,
+                &master_type,
+                &master_name,
+                &master_full,
+                rings,
+                creds,
+                now,
+            )?;
+            let plain = match decrypted {
+                Some(v) => v,
+                None => {
+                    let mut v = Vec::new();
+                    v.try_reserve_exact(keylen).map_err(|_| Errno::NoMem)?;
+                    v.resize(keylen, 0);
+                    types::fill_key_random(&mut v);
+                    v
+                }
+            };
+            let mut iv = [0u8; 16];
+            types::fill_key_random(&mut iv);
+            types::seal_encrypted_key(format, master_full, &secret, plain, iv)?
+        }
+        types::EncryptedCmd::Load {
+            format,
+            master_type,
+            master_name,
+            master_full,
+            keylen,
+            iv,
+            enc_blob,
+            hmac,
+        } => {
+            let secret = find_master_secret(
+                store,
+                &master_type,
+                &master_name,
+                &master_full,
+                rings,
+                creds,
+                now,
+            )?;
+            types::unseal_encrypted_key(format, master_full, &secret, keylen, iv, &enc_blob, &hmac)?
+        }
+    };
+    Ok(KeyPayload::Encrypted(
+        Box::try_new(enc).map_err(|_| Errno::NoMem)?,
+    ))
+}
+
+fn keyctl_assume_authority(pid: Pid, id: i32) -> Result<usize, Errno> {
+    if id < 0 {
+        return Err(Errno::Invalid);
+    }
+    let (creds, old_rings) = snapshot_caller(pid)?;
+    let mut rings = old_rings;
+    let now = crate::time::monotonic();
+
+    let res = {
+        let mut store = KEYRING_STORE.lock();
+        if id == 0 {
+            let prev = rings.auth;
+            if prev > 0 {
+                rings.auth = 0;
+                store.dec_ref(prev);
+            }
+            Ok(prev as u32 as usize)
+        } else {
+            // 在调用者可见密钥环中查找针对 target_key == id 的有效授权密钥
+            let mut matched_auth = None;
+            for entry in store.keys.values() {
+                if entry.kind == KeyKind::RequestKeyAuth && entry.validate(now).is_ok() {
+                    if let KeyPayload::AuthKey { target_key, .. } = entry.payload {
+                        if (target_key == id || entry.serial == id)
+                            && store
+                                .check_permission(
+                                    entry.serial,
+                                    KEY_PERM_SEARCH,
+                                    rings,
+                                    &creds,
+                                    now,
+                                    false,
+                                )
+                                .is_ok()
+                        {
+                            matched_auth = Some(entry.serial);
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(auth_id) = matched_auth else {
+                return Err(Errno::Perm);
+            };
+            let prev = rings.auth;
+            store.inc_ref(auth_id);
+            rings.auth = auth_id;
+            if prev > 0 {
+                store.dec_ref(prev);
+            }
+            Ok(auth_id as u32 as usize)
+        }
+    };
+    commit_caller_rings(pid, old_rings, rings);
+    res
+}
+
+fn check_auth_for_target(
+    store: &KeyringStore,
+    rings: CallerRings,
+    target_id: i32,
+    now: Duration,
+) -> Result<i32, Errno> {
+    if rings.auth <= 0 {
+        return Err(Errno::Perm);
+    }
+    let auth = store.keys.get(&rings.auth).ok_or(Errno::Perm)?;
+    if auth.validate(now).is_err() {
+        return Err(Errno::Perm);
+    }
+    match auth.payload {
+        KeyPayload::AuthKey { target_key, .. } if target_key == target_id => Ok(rings.auth),
+        _ => Err(Errno::Perm),
+    }
+}
+
+fn keyctl_instantiate_bytes(
+    pid: Pid,
+    id: i32,
+    payload_opt: Option<Vec<u8>>,
+    plen: usize,
+    ringid: i32,
+) -> Result<usize, Errno> {
+    let (creds, old_rings) = snapshot_caller(pid)?;
+    let mut rings = old_rings;
+    let now = crate::time::monotonic();
+
+    let res = {
+        let mut store = KEYRING_STORE.lock();
+        let auth_id = check_auth_for_target(&store, rings, id, now)?;
+        let (kind, desc, owner_uid, old_qbytes) = {
+            let k = store.keys.get(&id).ok_or(Errno::NoKey)?;
+            (k.kind, k.description.clone(), k.uid, k.quota_bytes)
+        };
+        let new_payload = validate_key_args(kind, &desc, payload_opt.as_deref(), plen)?;
+        let new_len = match &new_payload {
+            KeyPayload::Data(v) => v.len(),
+            KeyPayload::Asymmetric(fp) => fp.len(),
+            _ => 0,
+        };
+        let new_qbytes = desc.len().saturating_add(1).saturating_add(new_len);
+        match new_qbytes.cmp(&old_qbytes) {
+            core::cmp::Ordering::Greater => {
+                store.check_and_charge_quota(owner_uid, 0, new_qbytes - old_qbytes, now)?;
+            }
+            core::cmp::Ordering::Less => {
+                store.refund_quota(owner_uid, 0, old_qbytes - new_qbytes);
+            }
+            core::cmp::Ordering::Equal => {}
+        }
+        if let Some(k) = store.keys.get_mut(&id) {
+            k.payload = new_payload;
+            k.expiry = None;
+            k.quota_bytes = new_qbytes;
+        }
+        if ringid != 0 {
+            let dest = store.resolve_id(ringid, true, &mut rings, &creds, now)?;
+            store.check_permission(dest, KEY_PERM_WRITE, rings, &creds, now, false)?;
+            store.link_into_keyring(dest, id, false)?;
+        }
+        if let Some(a) = store.keys.get_mut(&auth_id) {
+            a.revoked = true;
+        }
+        rings.auth = 0;
+        store.dec_ref(auth_id);
+        Ok(0)
+    };
+    commit_caller_rings(pid, old_rings, rings);
+    res
+}
+
+fn keyctl_instantiate(
+    pid: Pid,
+    id: i32,
+    payload_ptr: usize,
+    plen: usize,
+    ringid: i32,
+) -> Result<usize, Errno> {
+    let payload_opt = with_caller_space(pid, |space| read_user_payload(space, payload_ptr, plen))?;
+    keyctl_instantiate_bytes(pid, id, payload_opt, plen, ringid)
+}
+
+fn keyctl_instantiate_iov(
+    pid: Pid,
+    id: i32,
+    iov_ptr: usize,
+    ioc: usize,
+    ringid: i32,
+) -> Result<usize, Errno> {
+    if ioc > 1024 {
+        return Err(Errno::Invalid);
+    }
+    let payload_opt = if iov_ptr == 0 || ioc == 0 {
+        None
+    } else {
+        let mut combined = Vec::new();
+        with_caller_space(pid, |space| {
+            let mut total = 0usize;
+            for i in 0..ioc {
+                let mut raw = [0u8; 16];
+                let entry_ptr = iov_ptr.checked_add(i * 16).ok_or(Errno::Fault)?;
+                user_access::copy_from_user(space, entry_ptr, &mut raw)
+                    .map_err(|_| Errno::Fault)?;
+                let base = usize::from_ne_bytes([
+                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+                ]);
+                let len = usize::from_ne_bytes([
+                    raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+                ]);
+                total = total.checked_add(len).ok_or(Errno::Invalid)?;
+                if total > BIG_KEY_PAYLOAD_MAX {
+                    return Err(Errno::Invalid);
+                }
+                if len > 0 {
+                    if base == 0 {
+                        return Err(Errno::Fault);
+                    }
+                    let old_len = combined.len();
+                    combined.try_reserve(len).map_err(|_| Errno::NoMem)?;
+                    combined.resize(old_len + len, 0);
+                    user_access::copy_from_user(space, base, &mut combined[old_len..])
+                        .map_err(|_| Errno::Fault)?;
+                }
+            }
+            Ok(())
+        })?;
+        Some(combined)
+    };
+    let plen = payload_opt.as_ref().map_or(0, Vec::len);
+    keyctl_instantiate_bytes(pid, id, payload_opt, plen, ringid)
+}
+
+fn keyctl_reject(
+    pid: Pid,
+    id: i32,
+    timeout: u32,
+    error_code: u32,
+    ringid: i32,
+) -> Result<usize, Errno> {
+    if error_code == 0 || error_code >= 4096 {
+        return Err(Errno::Invalid);
+    }
+    let err = match error_code {
+        1 => Errno::Perm,
+        2 => Errno::NoEntry,
+        13 => Errno::Access,
+        22 => Errno::Invalid,
+        126 => Errno::NoKey,
+        127 => Errno::KeyExpired,
+        128 => Errno::KeyRevoked,
+        129 => Errno::KeyRejected,
+        _ => Errno::KeyRejected,
+    };
+    keyctl_negate_or_reject(pid, id, timeout, err, ringid)
+}
+
+fn keyctl_negate_or_reject(
+    pid: Pid,
+    id: i32,
+    timeout: u32,
+    err: Errno,
+    ringid: i32,
+) -> Result<usize, Errno> {
+    let (creds, old_rings) = snapshot_caller(pid)?;
+    let mut rings = old_rings;
+    let now = crate::time::monotonic();
+
+    let res = {
+        let mut store = KEYRING_STORE.lock();
+        let auth_id = check_auth_for_target(&store, rings, id, now)?;
+        if let Some(k) = store.keys.get_mut(&id) {
+            k.payload = KeyPayload::Negative(err);
+            k.expiry = Some(now.saturating_add(Duration::from_secs(u64::from(timeout))));
+        } else {
+            return Err(Errno::NoKey);
+        }
+        if ringid != 0 {
+            let dest = store.resolve_id(ringid, true, &mut rings, &creds, now)?;
+            store.check_permission(dest, KEY_PERM_WRITE, rings, &creds, now, false)?;
+            store.link_into_keyring(dest, id, false)?;
+        }
+        if let Some(a) = store.keys.get_mut(&auth_id) {
+            a.revoked = true;
+        }
+        rings.auth = 0;
+        store.dec_ref(auth_id);
+        Ok(0)
+    };
+    commit_caller_rings(pid, old_rings, rings);
+    res
 }
