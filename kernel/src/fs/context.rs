@@ -617,6 +617,18 @@ impl Context {
         if input == "/proc/meminfo" {
             return super::procfs::metadata();
         }
+        if input == "/dev/null" {
+            return Ok(super::procfs::null_metadata());
+        }
+        if input == "/dev/zero" {
+            return Ok(super::procfs::zero_metadata());
+        }
+        if input == "/dev/urandom" {
+            return Ok(super::procfs::random_metadata(true));
+        }
+        if input == "/dev/random" {
+            return Ok(super::procfs::random_metadata(false));
+        }
         if input.is_empty() && empty {
             if dir as isize == -100 {
                 if let Some(ino) = self.cwd.ino {
@@ -843,6 +855,24 @@ impl Context {
         let (parent, name) = self.new_entry_path(new_dir, new, Some(credentials))?;
         fs::metadata::metadata(parent)?.check_directory_access(credentials, 3)?;
         fs::link(&source, parent, &name)
+    }
+
+    /// 按进程文件系统凭证解析路径并返回目标属性，校验沿途目录搜索权限（用于 statfs 等路径查询）。
+    pub(crate) fn query_with_credentials(
+        &self,
+        dir: usize,
+        input: &str,
+        follow: bool,
+        credentials: &crate::task::Credentials,
+    ) -> Result<fs::Metadata, Errno> {
+        if matches!(
+            input,
+            "/proc" | "/proc/meminfo" | "/dev/null" | "/dev/zero" | "/dev/urandom" | "/dev/random"
+        ) {
+            return self.query(dir, input, false, follow);
+        }
+        self.link_path(dir, input, follow, credentials)
+            .map(|(_, info)| info)
     }
 
     fn link_path(
@@ -2403,11 +2433,39 @@ impl OpenFile {
         }
     }
 
-    /// 查询 inode 所属卷的容量；管道与控制台尚不提供卷统计。
+    /// 查询打开对象所属文件系统的统计信息；匿名管道、控制台与其他虚拟描述符返回对应虚拟文件系统快照。
     pub(crate) fn filesystem_stats(&self) -> Result<fs::FileSystemStats, Errno> {
+        const TMPFS_MAGIC: u64 = 0x0102_1994;
+        const PROC_SUPER_MAGIC: u64 = 0x9fa0;
+        const PIPEFS_MAGIC: u64 = 0x5049_5045;
+        const SOCKFS_MAGIC: u64 = 0x534f_434b;
+        const ANON_INODE_FS_MAGIC: u64 = 0x0904_1934;
+        const MQUEUE_MAGIC: u64 = 0x1980_0202;
+
         match self.kind {
-            Kind::Inode { ino, .. } => fs::filesystem_stats(ino),
-            _ => Err(Errno::NotSupported),
+            Kind::Inode { ino, .. } | Kind::Pipe { ino: Some(ino), .. } => {
+                fs::filesystem_stats(ino)
+            }
+            Kind::Pipe { ino: None, .. } => Ok(fs::simple_filesystem_stats(PIPEFS_MAGIC)),
+            Kind::Input
+            | Kind::Output
+            | Kind::DevNull
+            | Kind::DevZero
+            | Kind::DevRandom { .. }
+            | Kind::Rtc
+            | Kind::DevBlk { .. } => Ok(fs::simple_filesystem_stats(TMPFS_MAGIC)),
+            Kind::ProcText { .. }
+            | Kind::ProcFdDir(_)
+            | Kind::ProcSysctl { .. }
+            | Kind::ProcMqSysctl(_) => Ok(fs::simple_filesystem_stats(PROC_SUPER_MAGIC)),
+            Kind::Socket(_) => Ok(fs::simple_filesystem_stats(SOCKFS_MAGIC)),
+            Kind::EventFd { .. }
+            | Kind::TimerFd { .. }
+            | Kind::Epoll(_)
+            | Kind::Inotify { .. }
+            | Kind::SignalFd { .. }
+            | Kind::PidFd(_) => Ok(fs::simple_filesystem_stats(ANON_INODE_FS_MAGIC)),
+            Kind::MQueue(_) => Ok(fs::simple_filesystem_stats(MQUEUE_MAGIC)),
         }
     }
 

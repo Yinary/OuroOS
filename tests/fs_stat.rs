@@ -138,7 +138,10 @@ fn capacities() {
     ck!(out[..120] == before && out[120..] == [0xa5; 8]);
     ck!(syscall3(62, fd, 0, 1) == 3);
     ck!(syscall3(44, 999, out.as_mut_ptr() as usize, 0) == -9);
-    ck!(syscall3(44, 1, out.as_mut_ptr() as usize, 0) == -95);
+    out.fill(0xa5);
+    ck!(syscall3(44, 1, out.as_mut_ptr() as usize, 0) == 0);
+    ck!(u64at(&out, 0) == 0x0102_1994 && u64at(&out, 8) == 4096 && u64at(&out, 64) == 255);
+    ck!(u64at(&out, 72) == 4096 && u64at(&out, 80) == 0x20 && out[88..120] == [0; 32]);
     ck!(syscall3(43, 0, out.as_mut_ptr() as usize, 0) == -14);
     for (path, error) in [
         (b"\0".as_slice(), -2),
@@ -425,7 +428,9 @@ extern "C" fn ouro_main() -> ! {
         let fat = fat as usize;
         let mut stats = [0; 120];
         ck!(syscall3(44, fat, stats.as_mut_ptr() as usize, 0) == 0 && stats == fat_before);
-        ck!(syscall3(44, 0, stats.as_mut_ptr() as usize, 0) == -95);
+        ck!(syscall3(44, 0, stats.as_mut_ptr() as usize, 0) == 0
+            && u64at(&stats, 0) == 0x0102_1994
+            && u64at(&stats, 8) == 4096);
         let data = [7u8; 512];
         for _ in 0..16 {
             ck!(syscall3(64, fat, data.as_ptr() as usize, data.len()) == 512);

@@ -84,7 +84,7 @@ pub fn dispatch(
         sysnr::DUP => ctx.install(ctx.get(a[0])?, false),
         sysnr::FCNTL => fcntl(ctx, space, a[0] as u32 as usize, a[1] as u32, a[2], tgid),
         sysnr::FLOCK => flock_call(ctx, a[0] as u32 as usize, a[1] as u32),
-        sysnr::STATFS | sysnr::FSTATFS => statfs(nr, ctx, space, a),
+        sysnr::STATFS | sysnr::FSTATFS => statfs(nr, ctx, space, a, credentials),
         sysnr::DUP3 => {
             if a[2] & !0x80000 != 0 || a[0] == a[1] {
                 return Err(Errno::Invalid);
@@ -1299,10 +1299,11 @@ fn statfs(
     ctx: &Context,
     space: &UserAddressSpace,
     a: [usize; 6],
+    credentials: &Credentials,
 ) -> Result<usize, Errno> {
     let stats = if nr == sysnr::STATFS {
         let path = user_string(space, a[0])?;
-        let info = ctx.query((-100isize) as usize, &path, false, true)?;
+        let info = ctx.query_with_credentials((-100isize) as usize, &path, true, credentials)?;
         fs::filesystem_stats(info.inode_handle())?
     } else {
         ctx.get(a[0] as u32 as usize)?.lock().filesystem_stats()?
