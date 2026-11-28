@@ -557,7 +557,7 @@ fn park_check_signals(
 ) -> ParkOutcome {
     // sigtimedwait 的等待集；Some 即本次挂起属于 rt_sigtimedwait。
     let tw_set = timedwait.map(|(set, _)| set);
-    let peeked = {
+    let (peeked, pending_pipe_write) = {
         let mut locked = REGISTRY.lock();
         let reg = &mut *locked;
         let index = reg.group_index(pid).expect("user task unregistered");
@@ -571,7 +571,7 @@ fn park_check_signals(
         // 先查等待集内信号（含已屏蔽信号，同 sigtimedwait(2)）：命中即消费，不经处置。
         let tw_hit = tw_set
             .and_then(|set| super::signal::take_any(&mut rec.signal, &mut thread.signal, !set));
-        match tw_hit {
+        let peek = match tw_hit {
             Some((sig, mut slot)) => {
                 super::posix_timer::on_signal_dequeued(rec, &mut slot);
                 ParkPeek::TwHit { sig, slot }
@@ -593,7 +593,16 @@ fn park_check_signals(
                     }
                 }
             },
-        }
+        };
+        let done = if matches!(peek, ParkPeek::Handler(_))
+            && matches!(reason, WaitReason::Pipe | WaitReason::PipeId(_))
+            && thread.pipe_write_done > 0
+        {
+            core::mem::take(&mut thread.pipe_write_done)
+        } else {
+            0
+        };
+        (peek, done)
     };
     match peeked {
         ParkPeek::Empty => {
@@ -674,6 +683,12 @@ fn park_check_signals(
             // wait4/waitid 刚被唤醒时先返回重查僵尸子进程（Linux do_wait 优先收割已退出子进程，
             // 仅在无子进程可收割时才向用户返回 -EINTR）。
             WaitReason::Children if !allow_park => ParkOutcome::Incomplete,
+            // 阻塞管道大块写已写入部分字节后被信号打断：无论是否设 SA_RESTART，均直接返回已写字节数。
+            WaitReason::Pipe | WaitReason::PipeId(_) if pending_pipe_write > 0 => {
+                frame.syscall_ok();
+                frame[TrapFrameArgs::RET] = pending_pipe_write;
+                ParkOutcome::Completed
+            }
             // SA_RESTART：pipe 读写与 wait 的等待不完成不睡，信号留给循环顶检查点。
             // ppoll、pselect6 与 epoll_pwait/epoll_pwait2 被 handler 信号打断一律以 -EINTR 完成。
             WaitReason::Pipe | WaitReason::PipeId(_) | WaitReason::Children

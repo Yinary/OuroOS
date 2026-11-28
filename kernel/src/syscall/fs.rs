@@ -38,6 +38,7 @@ pub(crate) fn user_string(space: &UserAddressSpace, ptr: usize) -> Result<String
     })
 }
 /// Linux 文件调用，所有用户缓冲区经 user_access 复制。
+#[allow(clippy::too_many_arguments)]
 pub fn dispatch(
     nr: usize,
     a: [usize; 6],
@@ -45,6 +46,8 @@ pub fn dispatch(
     ctx: &mut Context,
     credentials: &Credentials,
     tgid: u32,
+    pipe_write_done: &mut usize,
+    sigpipe: &mut bool,
 ) -> Result<usize, Errno> {
     match nr {
         sysnr::SETXATTR | sysnr::LSETXATTR | sysnr::FSETXATTR => {
@@ -245,7 +248,7 @@ pub fn dispatch(
         | sysnr::PREADV
         | sysnr::PWRITEV
         | sysnr::PREADV2
-        | sysnr::PWRITEV2 => rw(nr, a, space, ctx),
+        | sysnr::PWRITEV2 => rw(nr, a, space, ctx, pipe_write_done, sigpipe),
         sysnr::READLINKAT => readlinkat(ctx, space, a),
         sysnr::FSTATAT | sysnr::STATX => {
             let extended = nr == sysnr::STATX;
@@ -1605,6 +1608,19 @@ struct UserIo<'a> {
     offset: usize,
 }
 impl UserIo<'_> {
+    fn skip(&mut self, mut bytes: usize) {
+        while bytes > 0 && self.index < self.buffers.len() {
+            let rem = self.buffers[self.index].len - self.offset;
+            if bytes < rem {
+                self.offset += bytes;
+                return;
+            }
+            bytes -= rem;
+            self.index += 1;
+            self.offset = 0;
+        }
+    }
+
     fn copy(
         &mut self,
         len: usize,
@@ -1656,7 +1672,14 @@ fn sync_file_range(ctx: &Context, a: [usize; 6]) -> Result<usize, Errno> {
 }
 
 /// 普通与定位、单缓冲区与向量 I/O 共用搬运流程；定位偏移不写入打开文件对象。
-fn rw(nr: usize, a: [usize; 6], space: &UserAddressSpace, ctx: &Context) -> Result<usize, Errno> {
+fn rw(
+    nr: usize,
+    a: [usize; 6],
+    space: &UserAddressSpace,
+    ctx: &Context,
+    pipe_write_done: &mut usize,
+    sigpipe: &mut bool,
+) -> Result<usize, Errno> {
     const RWF_HIPRI: u32 = 0x01;
     const RWF_DSYNC: u32 = 0x02;
     const RWF_SYNC: u32 = 0x04;
@@ -1713,10 +1736,28 @@ fn rw(nr: usize, a: [usize; 6], space: &UserAddressSpace, ctx: &Context) -> Resu
     let force_append = !reading && v2 && (rwf_flags & RWF_APPEND != 0);
     let res = if vector {
         let buffers = import_iov(space, a[1], a[2])?;
-        transfer(space, &mut file, &buffers, reading, offset, force_append)
+        transfer(
+            space,
+            &mut file,
+            &buffers,
+            reading,
+            offset,
+            force_append,
+            pipe_write_done,
+            sigpipe,
+        )
     } else {
         let b = buffer(a[1], a[2])?;
-        transfer(space, &mut file, &[b], reading, offset, force_append)
+        transfer(
+            space,
+            &mut file,
+            &[b],
+            reading,
+            offset,
+            force_append,
+            pipe_write_done,
+            sigpipe,
+        )
     };
     if let Ok(done) = res {
         if !reading && done > 0 && (rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0) {
@@ -1766,8 +1807,9 @@ impl Drop for ScratchBuf {
     }
 }
 
-/// 小读写走 256 字节栈缓冲，大读写复用 64 KiB 堆池；发生部分传输后返回已完成长度。
+/// 小读写走 256 字节栈缓冲，大读写复用 64 KiB 堆池；阻塞管道写满时保存进度挂起直至写完请求长度。
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn transfer(
     space: &UserAddressSpace,
     file: &mut fs::context::OpenFile,
@@ -1775,6 +1817,8 @@ fn transfer(
     reading: bool,
     position: Option<usize>,
     force_append: bool,
+    pipe_write_done: &mut usize,
+    sigpipe: &mut bool,
 ) -> Result<usize, Errno> {
     let total = buffers
         .iter()
@@ -1793,6 +1837,8 @@ fn transfer(
             reading,
             position,
             force_append,
+            pipe_write_done,
+            sigpipe,
             &mut stack_buf[..total],
         );
     }
@@ -1806,6 +1852,8 @@ fn transfer(
         reading,
         position,
         force_append,
+        pipe_write_done,
+        sigpipe,
         &mut scratch.0[..cap],
     )
 }
@@ -1819,16 +1867,33 @@ fn transfer_with_buf(
     reading: bool,
     mut position: Option<usize>,
     force_append: bool,
+    pipe_write_done: &mut usize,
+    sigpipe: &mut bool,
     chunk: &mut [u8],
 ) -> Result<usize, Errno> {
+    let blocking_pipe_write = !reading && position.is_none() && file.is_blocking_pipe();
+    let atomic_pipe = total <= 4096;
     let mut user = UserIo {
         buffers,
         index: 0,
         offset: 0,
     };
-    let mut done = 0;
+    let mut done = if !reading && position.is_none() {
+        let prev = *pipe_write_done;
+        if prev > 0 {
+            if prev >= total {
+                *pipe_write_done = 0;
+                return Ok(prev);
+            }
+            user.skip(prev);
+        }
+        prev
+    } else {
+        0
+    };
     while done < total {
         let want = (total - done).min(chunk.len());
+        let mut copied = want;
         let part: Result<usize, Errno> = (|| {
             if reading {
                 let deliver = |data: &[u8]| {
@@ -1843,7 +1908,11 @@ fn transfer_with_buf(
                     file.read_chunk(&mut chunk[..want], done == 0, deliver)
                 }
             } else {
-                let copied = user.copy(want, |address, start, len| {
+                if blocking_pipe_write && done > 0 {
+                    // 阻塞管道已有写入进度时先查对端与空间，避免写满时白拷 64 KiB 用户数据。
+                    file.check_pipe_writable(want, atomic_pipe)?;
+                }
+                copied = user.copy(want, |address, start, len| {
                     user_access::copy_from_user(space, address, &mut chunk[start..start + len])
                         .map_err(|_| Errno::Fault)
                 })?;
@@ -1851,12 +1920,12 @@ fn transfer_with_buf(
                     if position.is_some() {
                         file.write_append_at(&chunk[..copied], done == 0)
                     } else {
-                        file.write_append_chunk(&chunk[..copied], done == 0)
+                        file.write_append_chunk(&chunk[..copied], done == 0, atomic_pipe)
                     }
                 } else if let Some(pos) = position {
                     file.write_at(pos, &chunk[..copied], done == 0)
                 } else {
-                    file.write_chunk(&chunk[..copied], done == 0)
+                    file.write_chunk_mode(&chunk[..copied], done == 0, atomic_pipe)
                 }
             }
         })();
@@ -1867,13 +1936,34 @@ fn transfer_with_buf(
                 if let Some(pos) = &mut position {
                     *pos = pos.checked_add(n).ok_or(Errno::Invalid)?;
                 }
-                if n < want {
+                if blocking_pipe_write && done < total && n < copied {
+                    *pipe_write_done = done;
+                    return Err(Errno::WouldBlock);
+                }
+                if n < want && !blocking_pipe_write {
                     break;
                 }
             }
-            Err(error) => return if done != 0 { Ok(done) } else { Err(error) },
+            Err(Errno::WouldBlock) if blocking_pipe_write => {
+                *pipe_write_done = done;
+                return Err(Errno::WouldBlock);
+            }
+            Err(Errno::Pipe) => {
+                *sigpipe = true;
+                *pipe_write_done = 0;
+                return if done != 0 {
+                    Ok(done)
+                } else {
+                    Err(Errno::Pipe)
+                };
+            }
+            Err(error) => {
+                *pipe_write_done = 0;
+                return if done != 0 { Ok(done) } else { Err(error) };
+            }
         }
     }
+    *pipe_write_done = 0;
     Ok(done)
 }
 
@@ -1935,7 +2025,18 @@ pub(crate) fn io_submit(
                     } else {
                         cb.aio_offset as usize
                     };
-                    transfer(space, &mut file, &[b], reading, Some(offset), false)
+                    let mut dummy_done = 0;
+                    let mut dummy_sigpipe = false;
+                    transfer(
+                        space,
+                        &mut file,
+                        &[b],
+                        reading,
+                        Some(offset),
+                        false,
+                        &mut dummy_done,
+                        &mut dummy_sigpipe,
+                    )
                 }
                 IOCB_CMD_PREADV | IOCB_CMD_PWRITEV => {
                     let reading = cb.aio_lio_opcode == IOCB_CMD_PREADV;
@@ -1949,7 +2050,18 @@ pub(crate) fn io_submit(
                     } else {
                         cb.aio_offset as usize
                     };
-                    transfer(space, &mut file, &buffers, reading, Some(offset), false)
+                    let mut dummy_done = 0;
+                    let mut dummy_sigpipe = false;
+                    transfer(
+                        space,
+                        &mut file,
+                        &buffers,
+                        reading,
+                        Some(offset),
+                        false,
+                        &mut dummy_done,
+                        &mut dummy_sigpipe,
+                    )
                 }
                 IOCB_CMD_FSYNC | IOCB_CMD_FDSYNC => {
                     let ino = handle.lock().inode()?;

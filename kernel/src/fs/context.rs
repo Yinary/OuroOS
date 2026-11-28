@@ -2953,9 +2953,49 @@ impl OpenFile {
         }
     }
 
+    /// 是否为阻塞模式的管道/命名管道（大块写满时需挂起等待直至写完请求长度）。
+    pub(crate) fn is_blocking_pipe(&self) -> bool {
+        matches!(self.kind, Kind::Pipe { .. }) && (self.flags & 0x800 == 0)
+    }
+
+    /// 预检管道是否可写（无读端返回 EPIPE，当前空间不足返回 WouldBlock/Again）。
+    pub(crate) fn check_pipe_writable(
+        &self,
+        need_bytes: usize,
+        atomic_pipe: bool,
+    ) -> Result<(), Errno> {
+        let Kind::Pipe { pipe, .. } = &self.kind else {
+            return Ok(());
+        };
+        let p = pipe.lock();
+        if p.readers == 0 {
+            return Err(Errno::Pipe);
+        }
+        let avail = p.capacity.saturating_sub(p.data.len());
+        let need = if atomic_pipe {
+            need_bytes.min(4096).min(p.capacity)
+        } else {
+            1
+        };
+        if avail < need {
+            return Err(nonblock_or_wait(self.flags));
+        }
+        Ok(())
+    }
+
     /// 写入一块内核缓冲区；首块检查类型，追加模式逐块取得文件末尾。
     /// 空间不足返回等待或 EAGAIN，无读者的管道返回 EPIPE。
     pub(crate) fn write_chunk(&mut self, data: &[u8], first: bool) -> Result<usize, Errno> {
+        self.write_chunk_mode(data, first, data.len() <= 4096)
+    }
+
+    /// 按指定管道原子模式写入一块内核缓冲区；`atomic_pipe` 为真时要求单次容下整块（≤ PIPE_BUF）。
+    pub(crate) fn write_chunk_mode(
+        &mut self,
+        data: &[u8],
+        first: bool,
+        atomic_pipe: bool,
+    ) -> Result<usize, Errno> {
         self.check_type(first)?;
         match &self.kind {
             Kind::DevNull | Kind::DevZero | Kind::DevRandom { .. } => Ok(data.len()),
@@ -2972,8 +3012,8 @@ impl OpenFile {
                     return Err(Errno::Pipe);
                 }
                 let avail = p.capacity.saturating_sub(p.data.len());
-                // 遵循 POSIX PIPE_BUF(4096) 原子写语义；更大请求允许部分写入以提升大块管道吞吐。
-                let need = if data.len() <= 4096.min(p.capacity) {
+                // 仅当整次 write 请求不超过 PIPE_BUF(4096) 时要求原子写入；更大请求按空闲空间递增写入。
+                let need = if atomic_pipe && data.len() <= 4096.min(p.capacity) {
                     data.len()
                 } else {
                     1
@@ -3185,7 +3225,12 @@ impl OpenFile {
     }
 
     /// 强制以追加模式写入文件末尾并推进共享偏移（供 pwritev2 offset=-1 的 RWF_APPEND 使用）。
-    pub(crate) fn write_append_chunk(&mut self, data: &[u8], first: bool) -> Result<usize, Errno> {
+    pub(crate) fn write_append_chunk(
+        &mut self,
+        data: &[u8],
+        first: bool,
+        atomic_pipe: bool,
+    ) -> Result<usize, Errno> {
         self.check_type(first)?;
         if let Kind::Inode { ino, .. } = self.kind {
             let end = fs::stat(ino)?.1 as usize;
@@ -3193,7 +3238,7 @@ impl OpenFile {
             self.offset = end.checked_add(count).ok_or(Errno::Invalid)?;
             return Ok(count);
         }
-        self.write_chunk(data, first)
+        self.write_chunk_mode(data, first, atomic_pipe)
     }
 }
 

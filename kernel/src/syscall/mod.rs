@@ -577,6 +577,7 @@ pub fn dispatch(
                     return Flow::Continue;
                 }
             }
+            let mut sigpipe = false;
             let ret = self::fs::dispatch(
                 nr,
                 [args[0], args[1], args[2], args[3], args[4], args[5]],
@@ -584,6 +585,8 @@ pub fn dispatch(
                 fs,
                 credentials,
                 thread.tgid as u32,
+                &mut thread.pipe_write_done,
+                &mut sigpipe,
             );
             // pipe/FIFO/eventfd/timerfd/套接字/文件锁无数据或锁冲突且阻塞：等待唤醒。
             if ret == Err(Errno::WouldBlock) {
@@ -608,8 +611,9 @@ pub fn dispatch(
                 }
                 return Flow::Wait(fs.wait_reason_for_fd(args[0]));
             }
-            // 向无读者的管道写入：SIGPIPE 入队并与 -EPIPE 返回并行。
-            if ret == Err(Errno::Pipe)
+            thread.pipe_write_done = 0;
+            // 向无读者的管道写入：SIGPIPE 入队（若此前已有部分写入则同步返回已写字节数，否则返回 -EPIPE）。
+            if (sigpipe || ret == Err(Errno::Pipe))
                 && matches!(
                     nr,
                     sysnr::WRITE
