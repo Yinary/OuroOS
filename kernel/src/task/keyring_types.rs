@@ -616,7 +616,7 @@ pub(super) enum DnsParsed {
     Negative(Errno),
 }
 
-pub(super) fn parse_dns_resolver(data: &[u8]) -> Result<DnsParsed, Errno> {
+pub(super) fn parse_dns_resolver(data: Vec<u8>) -> Result<DnsParsed, Errno> {
     if data.is_empty() || data.len() > 32_767 {
         return Err(Errno::Invalid);
     }
@@ -648,10 +648,8 @@ pub(super) fn parse_dns_resolver(data: &[u8]) -> Result<DnsParsed, Errno> {
             }
         }
     }
-    let mut v = Vec::new();
-    v.try_reserve_exact(data.len()).map_err(|_| Errno::NoMem)?;
-    v.extend_from_slice(data);
-    Ok(DnsParsed::Positive(v))
+    // 零拷贝移交所有权
+    Ok(DnsParsed::Positive(data))
 }
 
 // ---------- asymmetric 密钥类型（纯 Rust DER/ASN.1 X.509 结构解析器） ----------

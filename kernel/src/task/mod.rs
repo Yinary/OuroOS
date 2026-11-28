@@ -940,13 +940,15 @@ mod registry {
             let thread_kr = thread.thread_keyring;
             reg.remove_thread(tid);
             let remaining = reg.threads.iter().filter(|t| t.tgid == tgid).count();
+            if remaining != 0 {
+                proc_sync_stats_holding(&reg, tgid);
+            }
             (thread_kr, remaining == 0)
         };
         keyring::on_thread_exit(thread_kr);
         if group_done {
             return Some(exit);
         }
-        proc_sync_stats_holding(&reg, tgid);
         None
     }
 

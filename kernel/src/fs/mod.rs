@@ -353,6 +353,12 @@ pub fn lookup(path: &str) -> Result<u32, Errno> {
     if path == "/proc/version" {
         return Ok(procfs::VERSION);
     }
+    if path == "/proc/keys" {
+        return Ok(procfs::PROC_KEYS);
+    }
+    if path == "/proc/key-users" {
+        return Ok(procfs::PROC_KEY_USERS);
+    }
     if path == "/proc/sys" {
         return Ok(procfs::SYS_DIR);
     }
@@ -625,6 +631,17 @@ pub fn stat(ino: u32) -> Result<(u16, u64, u16, u64), Errno> {
     }
     if ino == procfs::VERSION {
         return Ok((0o100444, procfs::version().len() as u64, 1, 0));
+    }
+    if ino == procfs::PROC_KEYS {
+        return Ok((0o100444, 0, 1, 0));
+    }
+    if ino == procfs::PROC_KEY_USERS {
+        return Ok((
+            0o100444,
+            crate::task::keyring::proc_key_users()?.len() as u64,
+            1,
+            0,
+        ));
     }
     if ino == procfs::SELF_MAPS {
         return Ok((0o100444, 0, 1, 0));
@@ -1192,6 +1209,7 @@ pub fn is_procfs_text(path: &str) -> bool {
             | "/proc/sys/fs/inotify/max_queued_events"
             | "/proc/sys/fs/inotify/max_user_instances"
             | "/proc/sys/fs/inotify/max_user_watches"
+            | "/proc/key-users"
             | "/proc/version"
     ) {
         return true;
@@ -1212,6 +1230,9 @@ pub fn procfs_text(path: &str) -> Result<alloc::string::String, Errno> {
     }
     if path == "/proc/mounts" || path == "/proc/self/mounts" {
         return procfs::mounts();
+    }
+    if path == "/proc/key-users" {
+        return crate::task::keyring::proc_key_users();
     }
     if path == "/proc/sys/kernel/pid_max" {
         let mut s = alloc::string::String::new();

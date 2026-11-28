@@ -2478,7 +2478,8 @@ impl OpenFile {
             Kind::ProcText { .. }
             | Kind::ProcFdDir(_)
             | Kind::ProcSysctl { .. }
-            | Kind::ProcMqSysctl(_) => Ok(fs::simple_filesystem_stats(PROC_SUPER_MAGIC)),
+            | Kind::ProcMqSysctl(_)
+            | Kind::ProcKeySysctl(_) => Ok(fs::simple_filesystem_stats(PROC_SUPER_MAGIC)),
             Kind::Socket(_) => Ok(fs::simple_filesystem_stats(SOCKFS_MAGIC)),
             Kind::EventFd { .. }
             | Kind::TimerFd { .. }

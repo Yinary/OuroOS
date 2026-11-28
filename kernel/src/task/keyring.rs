@@ -293,6 +293,10 @@ struct UserQuota {
 struct KeyringStore {
     next_serial: i32,
     keys: BTreeMap<i32, KeyEntry>,
+    /// 仅索引存活的密钥环 serial，避免祖先深度、失效清理与同名会话查找扫全表。
+    keyring_ids: Vec<i32>,
+    /// 仅索引存活的 `.request_key_auth` 授权密钥 serial（常规路径为空，O(1) 跳过）。
+    auth_key_ids: Vec<i32>,
     user_keyrings: BTreeMap<u32, i32>,
     user_session_keyrings: BTreeMap<u32, i32>,
     persistent_keyrings: BTreeMap<u32, i32>,
@@ -304,6 +308,8 @@ impl KeyringStore {
         Self {
             next_serial: 1,
             keys: BTreeMap::new(),
+            keyring_ids: Vec::new(),
+            auth_key_ids: Vec::new(),
             user_keyrings: BTreeMap::new(),
             user_session_keyrings: BTreeMap::new(),
             persistent_keyrings: BTreeMap::new(),
@@ -431,6 +437,18 @@ impl KeyringStore {
                 return Err(e);
             }
         };
+        if kind == KeyKind::Keyring && self.keyring_ids.try_reserve(1).is_err() {
+            if charge_quota {
+                self.refund_quota(uid, 1, quota_bytes);
+            }
+            return Err(Errno::NoMem);
+        }
+        if kind == KeyKind::RequestKeyAuth && self.auth_key_ids.try_reserve(1).is_err() {
+            if charge_quota {
+                self.refund_quota(uid, 1, quota_bytes);
+            }
+            return Err(Errno::NoMem);
+        }
         self.keys.insert(
             serial,
             KeyEntry {
@@ -448,6 +466,11 @@ impl KeyringStore {
                 payload,
             },
         );
+        if kind == KeyKind::Keyring {
+            self.keyring_ids.push(serial);
+        } else if kind == KeyKind::RequestKeyAuth {
+            self.auth_key_ids.push(serial);
+        }
         Ok(serial)
     }
 
@@ -472,6 +495,15 @@ impl KeyringStore {
             };
             if remove {
                 if let Some(entry) = self.keys.remove(&cur) {
+                    if entry.kind == KeyKind::Keyring {
+                        if let Some(pos) = self.keyring_ids.iter().position(|&id| id == cur) {
+                            self.keyring_ids.swap_remove(pos);
+                        }
+                    } else if entry.kind == KeyKind::RequestKeyAuth {
+                        if let Some(pos) = self.auth_key_ids.iter().position(|&id| id == cur) {
+                            self.auth_key_ids.swap_remove(pos);
+                        }
+                    }
                     if entry.quota_bytes > 0 {
                         self.refund_quota(entry.uid, 1, entry.quota_bytes);
                     }
@@ -746,13 +778,15 @@ impl KeyringStore {
             return depth;
         }
         let mut best = 0usize;
-        for entry in self.keys.values() {
-            if let KeyPayload::Keyring { links, .. } = &entry.payload {
-                if links.contains(&target) {
-                    let d = 1 + self.max_ancestor_depth(entry.serial, depth + 1);
-                    best = best.max(d);
-                    if best >= KEYRING_MAX_DEPTH {
-                        return best;
+        for &ring_id in &self.keyring_ids {
+            if let Some(entry) = self.keys.get(&ring_id) {
+                if let KeyPayload::Keyring { links, .. } = &entry.payload {
+                    if links.contains(&target) {
+                        let d = 1 + self.max_ancestor_depth(entry.serial, depth + 1);
+                        best = best.max(d);
+                        if best >= KEYRING_MAX_DEPTH {
+                            return best;
+                        }
                     }
                 }
             }
@@ -1141,7 +1175,7 @@ fn read_user_payload(
 fn validate_key_args(
     kind: KeyKind,
     desc: &str,
-    payload: Option<&[u8]>,
+    payload: Option<Vec<u8>>,
     plen: usize,
 ) -> Result<KeyPayload, Errno> {
     match kind {
@@ -1149,7 +1183,7 @@ fn validate_key_args(
             if desc.starts_with('.') {
                 return Err(Errno::Perm);
             }
-            if plen != 0 || payload.is_some_and(|p| !p.is_empty()) {
+            if plen != 0 || payload.as_deref().is_some_and(|p| !p.is_empty()) {
                 return Err(Errno::Invalid);
             }
             Ok(KeyPayload::Keyring {
@@ -1167,10 +1201,7 @@ fn validate_key_args(
             if plen == 0 || plen > USER_PAYLOAD_MAX {
                 return Err(Errno::Invalid);
             }
-            let mut v = Vec::new();
-            v.try_reserve_exact(data.len()).map_err(|_| Errno::NoMem)?;
-            v.extend_from_slice(data);
-            Ok(KeyPayload::Data(v))
+            Ok(KeyPayload::Data(data))
         }
         KeyKind::Logon => {
             if desc.is_empty() {
@@ -1189,10 +1220,7 @@ fn validate_key_args(
             if plen == 0 || plen > USER_PAYLOAD_MAX {
                 return Err(Errno::Invalid);
             }
-            let mut v = Vec::new();
-            v.try_reserve_exact(data.len()).map_err(|_| Errno::NoMem)?;
-            v.extend_from_slice(data);
-            Ok(KeyPayload::Data(v))
+            Ok(KeyPayload::Data(data))
         }
         KeyKind::BigKey => {
             if desc.is_empty() {
@@ -1204,12 +1232,7 @@ fn validate_key_args(
             if plen > 0 && payload.is_none() {
                 return Err(Errno::Invalid);
             }
-            let mut v = Vec::new();
-            if let Some(data) = payload {
-                v.try_reserve_exact(data.len()).map_err(|_| Errno::NoMem)?;
-                v.extend_from_slice(data);
-            }
-            Ok(KeyPayload::Data(v))
+            Ok(KeyPayload::Data(payload.unwrap_or_default()))
         }
         KeyKind::DnsResolver => {
             if desc.is_empty() {
@@ -1230,7 +1253,7 @@ fn validate_key_args(
             if plen == 0 {
                 return Err(Errno::Invalid);
             }
-            let fp = types::parse_x509_der(data)?;
+            let fp = types::parse_x509_der(&data)?;
             Ok(KeyPayload::Asymmetric(fp))
         }
         KeyKind::Encrypted | KeyKind::RequestKeyAuth => Err(Errno::Invalid),
@@ -1329,12 +1352,7 @@ pub(crate) fn sys_add_key(pid: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     let mut prebuilt_payload = if kind == KeyKind::Encrypted {
         None
     } else {
-        Some(validate_key_args(
-            kind,
-            &desc,
-            payload_opt.as_deref(),
-            plen,
-        )?)
+        Some(validate_key_args(kind, &desc, payload_opt, plen)?)
     };
 
     let (creds, old_rings) = snapshot_caller(pid)?;
@@ -1689,13 +1707,13 @@ fn keyctl_join_session_keyring(pid: Pid, name_ptr: usize) -> Result<usize, Errno
     let new_ses = {
         let mut store = KEYRING_STORE.lock();
         let target = if let Some(ref target_name) = name {
-            // 查找全局已存在的同名有效密钥环（需具备 SEARCH 权限）
+            // 仅扫描密钥环索引查找全局同名有效密钥环（需具备 SEARCH 权限）
             let mut found = None;
-            for entry in store.keys.values() {
-                if entry.kind == KeyKind::Keyring
-                    && entry.description == *target_name
-                    && entry.validate(now).is_ok()
-                {
+            for &ring_id in &store.keyring_ids {
+                let Some(entry) = store.keys.get(&ring_id) else {
+                    continue;
+                };
+                if entry.description == *target_name && entry.validate(now).is_ok() {
                     let poss = store.is_possessed(entry.serial, rings, &creds, now);
                     if store.base_perm(entry, &creds, poss) & KEY_PERM_SEARCH != 0 {
                         found = Some(entry.serial);
@@ -1811,7 +1829,7 @@ fn keyctl_update(pid: Pid, id: i32, payload_ptr: usize, plen: usize) -> Result<u
             }
             return Ok(0);
         }
-        let validated = validate_key_args(kind, &desc, payload_opt.as_deref(), plen)?;
+        let validated = validate_key_args(kind, &desc, payload_opt, plen)?;
         let new_data = match validated {
             KeyPayload::Data(v) => v,
             _ => return Err(Errno::Invalid),
@@ -2370,13 +2388,16 @@ fn keyctl_invalidate(pid: Pid, id: i32) -> Result<usize, Errno> {
         } else {
             return Err(Errno::NoKey);
         }
-        // 从所有父密钥环中摘除该键，并释放其对子键的引用
+        // 仅扫描密钥环索引摘除所有父引用（O(密钥环数) 而非 O(总密钥数)）
         let parent_rings: Vec<i32> = store
-            .keys
-            .values()
-            .filter_map(|e| match &e.payload {
-                KeyPayload::Keyring { links, .. } if links.contains(&resolved) => Some(e.serial),
-                _ => None,
+            .keyring_ids
+            .iter()
+            .copied()
+            .filter(|&rid| {
+                store.keys.get(&rid).is_some_and(|e| match &e.payload {
+                    KeyPayload::Keyring { links, .. } => links.contains(&resolved),
+                    _ => false,
+                })
             })
             .collect();
         for pr in parent_rings {
@@ -2782,10 +2803,13 @@ fn keyctl_assume_authority(pid: Pid, id: i32) -> Result<usize, Errno> {
             }
             Ok(prev as u32 as usize)
         } else {
-            // 在调用者可见密钥环中查找针对 target_key == id 的有效授权密钥
+            // 仅扫描授权密钥索引（常规路径为空，O(1) 返回 EPERM）
             let mut matched_auth = None;
-            for entry in store.keys.values() {
-                if entry.kind == KeyKind::RequestKeyAuth && entry.validate(now).is_ok() {
+            for &aid in &store.auth_key_ids {
+                let Some(entry) = store.keys.get(&aid) else {
+                    continue;
+                };
+                if entry.validate(now).is_ok() {
                     if let KeyPayload::AuthKey { target_key, .. } = entry.payload {
                         if (target_key == id || entry.serial == id)
                             && store
@@ -2858,7 +2882,7 @@ fn keyctl_instantiate_bytes(
             let k = store.keys.get(&id).ok_or(Errno::NoKey)?;
             (k.kind, k.description.clone(), k.uid, k.quota_bytes)
         };
-        let new_payload = validate_key_args(kind, &desc, payload_opt.as_deref(), plen)?;
+        let new_payload = validate_key_args(kind, &desc, payload_opt, plen)?;
         let new_len = match &new_payload {
             KeyPayload::Data(v) => v.len(),
             KeyPayload::Asymmetric(fp) => fp.len(),
@@ -3014,4 +3038,96 @@ fn keyctl_negate_or_reject(
     };
     commit_caller_rings(pid, old_rings, rings);
     res
+}
+
+// ---------- /proc/keys 与 /proc/key-users 只读快照（纯叶锁，绝不获取 REGISTRY） ----------
+
+/// 生成 `/proc/keys` 文本快照（列出调用者具备 VIEW 权限的存活密钥）。
+pub(crate) fn proc_keys(creds: &Credentials) -> Result<String, Errno> {
+    let now = crate::time::monotonic();
+    let store = KEYRING_STORE.lock();
+    let mut out = String::new();
+    out.try_reserve(store.keys.len().saturating_mul(64).min(65_536))
+        .map_err(|_| Errno::NoMem)?;
+    for entry in store.keys.values() {
+        if entry.invalidated {
+            continue;
+        }
+        let perm_mask = store.base_perm(entry, creds, false);
+        if perm_mask & KEY_PERM_VIEW == 0 && creds.euid != 0 {
+            continue;
+        }
+        let f_inst = match entry.payload {
+            KeyPayload::Negative(_) => 'N',
+            _ => 'I',
+        };
+        let f_rev = if entry.revoked { 'R' } else { '-' };
+        let f_quota = if entry.quota_bytes > 0 { 'Q' } else { '-' };
+        let exp_str_buf;
+        let exp_str: &str = match entry.expiry {
+            None => "perm",
+            Some(t) if now >= t => "expd",
+            Some(t) => {
+                let rem = t.saturating_sub(now).as_secs();
+                exp_str_buf = alloc::format!("{}s", rem);
+                &exp_str_buf
+            }
+        };
+        out.try_reserve(entry.description.len() + 80)
+            .map_err(|_| Errno::NoMem)?;
+        let _ = write!(
+            out,
+            "{:08x} {}-{}--{}--- {:4} {:>4} {:08x} {:5} {:5} {:<9} {}",
+            entry.serial as u32,
+            f_inst,
+            f_rev,
+            f_quota,
+            entry.refcount,
+            exp_str,
+            entry.perm,
+            entry.uid,
+            entry.gid,
+            entry.kind.as_str(),
+            entry.description
+        );
+        match &entry.payload {
+            KeyPayload::Keyring { links, .. } => {
+                let _ = writeln!(out, ": {}", links.len());
+            }
+            KeyPayload::Data(d) => {
+                let _ = writeln!(out, ": {}", d.len());
+            }
+            KeyPayload::Encrypted(enc) => {
+                let _ = writeln!(out, ": {}", enc.decrypted.len());
+            }
+            KeyPayload::Asymmetric(_) => {
+                let _ = writeln!(out, ": x509");
+            }
+            KeyPayload::AuthKey { target_key, .. } => {
+                let _ = writeln!(out, ": {:x}", target_key);
+            }
+            KeyPayload::Negative(_) => {
+                let _ = writeln!(out, ": negative");
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 生成 `/proc/key-users` 文本快照（按 UID 汇总密钥数与配额使用情况）。
+pub(crate) fn proc_key_users() -> Result<String, Errno> {
+    let store = KEYRING_STORE.lock();
+    let mut out = String::new();
+    out.try_reserve(store.quotas.len().saturating_mul(64).min(16_384))
+        .map_err(|_| Errno::NoMem)?;
+    for (&uid, quota) in &store.quotas {
+        let (max_keys, max_bytes) = KeyringStore::quota_limits(uid);
+        out.try_reserve(64).map_err(|_| Errno::NoMem)?;
+        let _ = writeln!(
+            out,
+            "{:5}: {:5} {}/{} {}/{} {}/{}",
+            uid, quota.keys, quota.keys, quota.keys, quota.keys, max_keys, quota.bytes, max_bytes
+        );
+    }
+    Ok(out)
 }

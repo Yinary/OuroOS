@@ -420,6 +420,11 @@ fn openat_common(
         let text = fs::procfs_maps(space)?;
         return ctx.open_proc_text(ino, text, flags, flags & 0x80000 != 0);
     }
+    if path == "/proc/keys" {
+        let ino = fs::lookup(&path)?;
+        let text = crate::task::keyring::proc_keys(credentials)?;
+        return ctx.open_proc_text(ino, text, flags, flags & 0x80000 != 0);
+    }
     if let Some(field) = crate::task::keyring::KeySysctl::from_path(&path) {
         if flags & 3 != 0 && credentials.euid != 0 {
             return Err(Errno::Access);

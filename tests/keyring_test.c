@@ -282,6 +282,24 @@ int main(void) {
               errno == EPERM,
           "instantiate without auth EPERM");
 
+    /* 13. /proc/keys and /proc/key-users read-only diagnostic snapshots */
+    char pbuf[2048] = {0};
+    int pkfd = open("/proc/keys", O_RDONLY);
+    CHECK(pkfd >= 0, "open /proc/keys");
+    ssize_t pn = read(pkfd, pbuf, sizeof(pbuf) - 1);
+    close(pkfd);
+    CHECK(pn > 0 && strstr(pbuf, "example.com") != NULL &&
+              strstr(pbuf, "ek1") != NULL,
+          "read /proc/keys lists active keys");
+
+    memset(pbuf, 0, sizeof(pbuf));
+    int kufd = open("/proc/key-users", O_RDONLY);
+    CHECK(kufd >= 0, "open /proc/key-users");
+    pn = read(kufd, pbuf, sizeof(pbuf) - 1);
+    close(kufd);
+    CHECK(pn > 0 && strchr(pbuf, '/') != NULL,
+          "read /proc/key-users lists UID quota");
+
     printf("keyring_test: ALL PASS\n");
     return 0;
 }

@@ -110,10 +110,13 @@ pub(super) const KEYS_MAXBYTES: u32 = u32::MAX - 43;
 pub(super) const KEYS_ROOT_MAXKEYS: u32 = u32::MAX - 44;
 pub(super) const KEYS_ROOT_MAXBYTES: u32 = u32::MAX - 45;
 pub(super) const KEYS_GC_DELAY: u32 = u32::MAX - 46;
+/// /proc/keys 与 /proc/key-users 只读诊断节点。
+pub(super) const PROC_KEYS: u32 = u32::MAX - 47;
+pub(super) const PROC_KEY_USERS: u32 = u32::MAX - 48;
 
 /// 判断 inode 是否属于虚拟节点区间（固定虚拟节点或 /proc/<pid> 派生节点）。
 pub(crate) fn is_virtual_ino(ino: u32) -> bool {
-    ino >= KEYS_GC_DELAY || pid_ino_parts(ino).is_some()
+    ino >= PROC_KEY_USERS || pid_ino_parts(ino).is_some()
 }
 
 /// 返回虚拟节点对应的文件系统魔数（`/dev/*` 与 `/boot/*` 为 TMPFS_MAGIC，`/proc/*` 为 PROC_SUPER_MAGIC）。
