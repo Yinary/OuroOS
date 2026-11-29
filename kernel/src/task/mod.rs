@@ -1337,6 +1337,15 @@ pub fn run(baseline: (usize, usize)) {
         "frame conservation violated after all tasks exited"
     );
     log::info!("task: all tasks exited, frame conservation holds");
+    #[cfg(feature = "lock_debug")]
+    {
+        let (classes, edges) = crate::sync::lockdep_stats();
+        log::info!(
+            "sync: lockdep observed {} classes, {} directed edges, 0 cycles",
+            classes,
+            edges
+        );
+    }
     registry::report_all();
     println!("[task] all tasks done");
 }

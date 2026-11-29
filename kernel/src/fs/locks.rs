@@ -3,9 +3,8 @@
 #![deny(unsafe_code)]
 
 use alloc::vec::Vec;
-use spin::Mutex;
 
-use crate::syscall::Errno;
+use crate::{sync::DebugMutex, syscall::Errno};
 
 /// 字节区间锁的归属者：POSIX 锁归属线程组（tgid），OFD 锁归属打开文件描述（ofd_id）。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,7 +51,7 @@ impl LockTable {
     }
 }
 
-static LOCKS: Mutex<LockTable> = Mutex::new(LockTable::new());
+static LOCKS: DebugMutex<LockTable> = DebugMutex::new("FILE_LOCKS", LockTable::new());
 
 fn wake_waiters() {
     crate::task::sched::request_pipe_wake();

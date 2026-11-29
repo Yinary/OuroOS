@@ -1,12 +1,11 @@
 //! FAT 挂载卷与按路径访问；使用锁定的 rust-fatfs（MIT）。
 #![forbid(unsafe_code)]
 
-use crate::{drivers, syscall::Errno};
+use crate::{drivers, sync::DebugMutex, syscall::Errno};
 use alloc::{string::String, vec::Vec};
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use fatfs::{FileSystem, FsOptions, IoBase, IoError, Read, Seek, SeekFrom, Write};
-use spin::Mutex;
-static MOUNTS: Mutex<Vec<Mount>> = Mutex::new(Vec::new());
+static MOUNTS: DebugMutex<Vec<Mount>> = DebugMutex::new("FAT_MOUNTS", Vec::new());
 static MOUNT_COUNT: AtomicUsize = AtomicUsize::new(0);
 static NEXT_DEVICE: AtomicU32 = AtomicU32::new(2);
 static NEXT: AtomicU32 = AtomicU32::new(0x8000_0000);

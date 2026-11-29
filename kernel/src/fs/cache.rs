@@ -1,12 +1,11 @@
 //! 文件共享页缓存；缓存持有强引用，最后一个映射释放后仍可重试写回。
 #![deny(unsafe_code)]
-use crate::{mm::frame::OwnedFrame, syscall::Errno};
+use crate::{mm::frame::OwnedFrame, sync::DebugMutex, syscall::Errno};
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use polyhal::PhysAddr;
-use spin::Mutex;
 
-static PAGES: Mutex<Vec<(u32, usize, Arc<SharedPage>)>> = Mutex::new(Vec::new());
+static PAGES: DebugMutex<Vec<(u32, usize, Arc<SharedPage>)>> = DebugMutex::new("PAGES", Vec::new());
 /// `PAGES` 向量当前条目数，用于无 mmap 共享页时零锁跳过读写一致性检查。
 static PAGE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
 

@@ -5,18 +5,20 @@ use super::{
     ext2::{self, Device, Error, Volume, ROOT_INODE},
     DirEntry, DirEntryKind, FileSystemStats, Metadata, Timestamp,
 };
-use crate::{drivers, syscall::Errno};
+use crate::{drivers, sync::DebugMutex, syscall::Errno};
 use alloc::{string::String, vec::Vec};
-use spin::Mutex;
 
 pub(super) const FIRST_HANDLE: u32 = 0x2000_0000;
 const END_HANDLE: u32 = 0x4000_0000;
 
-static MOUNTS: Mutex<Mounts> = Mutex::new(Mounts {
-    volumes: Vec::new(),
-    next_handle: FIRST_HANDLE,
-    next_dev: 0x1_0000_0000,
-});
+static MOUNTS: DebugMutex<Mounts> = DebugMutex::new(
+    "EXT2_MOUNTS",
+    Mounts {
+        volumes: Vec::new(),
+        next_handle: FIRST_HANDLE,
+        next_dev: 0x1_0000_0000,
+    },
+);
 
 struct Mounts {
     volumes: Vec<Mount>,
