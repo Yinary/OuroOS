@@ -161,8 +161,8 @@ pub(super) fn rt_sigprocmask(
     Ok(0)
 }
 
-/// rt_sigpending(2)：回写 pending & blocked，成功返回 0；sigsetsize 须为 8
-///（偏差登记 docs/ostd-contracts.md §4.5）。
+/// rt_sigpending(2)：回写 pending & blocked 的前 `sigsetsize` 字节，成功返回 0；
+/// 仅当 `sigsetsize > 8` 时返回 EINVAL（与 Linux `kernel/signal.c` 的 `do_sigpending` 一致）。
 pub(super) fn rt_sigpending(
     space: &crate::mm::address_space::UserAddressSpace,
     set: usize,
@@ -170,11 +170,12 @@ pub(super) fn rt_sigpending(
     group: &SignalGroup,
     thread: &ThreadSig,
 ) -> Result<usize, Errno> {
-    if sigsetsize != SIGSETSIZE {
+    if sigsetsize > SIGSETSIZE {
         return Err(Errno::Invalid);
     }
     let pending = (group.pending() | thread.pending()) & thread.blocked();
-    user_access::copy_to_user(space, set, &pending.to_ne_bytes()).map_err(|_| Errno::Fault)?;
+    let bytes = pending.to_ne_bytes();
+    user_access::copy_to_user(space, set, &bytes[..sigsetsize]).map_err(|_| Errno::Fault)?;
     Ok(0)
 }
 

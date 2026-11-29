@@ -412,7 +412,6 @@ FS 通过 `fs::mapping` 注册 MM 映射钩子：注册后，长度改变先由 
 | 缺陷 3 | §4.5 kill 族 | 不检查发送方有没有权限 | kill(2)：发送方对目标没有权限时报 EPERM |
 | 缺陷 4 | §4.3 wait4、waitid、getrusage | wait4 忽略 rusage，waitid 不填 rusage，maxrss 与缺页统计恒为 0 | wait4(2)、waitid(2)：rusage 非空时填入资源用量；getrusage(2)：ru_maxrss 是最大常驻集大小 |
 | 缺陷 5 | §4.3 waitid | infop 为 NULL 时返回子进程号 | Linux 6.12 `kernel/exit.c` 的 `sys_waitid`：infop 为 NULL 时返回 0 |
-| 缺陷 9 | §4.5 sigpending | sigsetsize 只接受 8 | Linux 6.12 `kernel/signal.c` 的 `sys_rt_sigpending`：大于 8 才返回 EINVAL |
 | 缺陷 11 | §4.5 sa_flags | SA_NOCLDSTOP 只保存不执行 | sigaction(2)：子进程停止/继续状态机未实现（SA_NODEFER 与 SA_RESETHAND 已修复） |
 | 缺陷 12 | §4.5 sigaltstack | 备用栈不分线程；不检查 MINSIGSTKSZ；rt_sigreturn 不恢复登记 | sigaltstack(2)：备用栈属于线程；启用时 ss_size 小于 MINSIGSTKSZ 报 ENOMEM |
 | 缺陷 13 | §4.2 vfork | 子进程不与父进程共享地址空间 | vfork(2)：子进程与父进程共享全部内存，父进程挂起到子进程 exec 或退出 |
@@ -465,7 +464,7 @@ IGN 或 DFL 且默认动作属 Ign/Cont 静默丢弃。同步（硬件）信号�
 | 同步信号 si_code | 固定 SEGV_MAPERR/ILL_ILLOPC/BUS_ADRALN/TRAP_BRKPT，未细分 ACCERR/ADRERR；la handler 期间 FPU 异常回投 SIGFPE（fcsr_pending）未实现 | 未实现 |
 | stub | 无 vDSO，stub 内嵌帧内，无 icache flush（QEMU 语义一致）；rt_sigreturn badframe 按 force_sigsegv 式收敛（处置复位、不重试投递；Linux force_sig 在装 SIGSEGV handler 时可循环） | 设计：无 icache flush，QEMU 语义一致；取舍，理由待补：badframe 时收敛不重试 |
 | kill 族 | 不做权限检查；kill 的 pid 为正时发往该进程的整个线程组；pid<0 发往进程组 -pid，pid==0 发往调用者所在进程组，pid==-1 发往除 init 与调用者外的全部进程；tgkill 要求 tid 存在且属于给定 tgid，不匹配返回 ESRCH；tkill 按 tid 直接投递 | 缺陷 3；投递范围与 Linux 一致 |
-| sigpending/sigsetsize | rt_sigpending sigsetsize 收紧为 ==8（Linux 允许 ≤8） | 缺陷 9 |
+| sigpending/sigsetsize | rt_sigpending 接受 sigsetsize ≤ 8 并仅回写前 sigsetsize 字节，大于 8 返回 EINVAL | 与 Linux 一致（原缺陷 9 已修复） |
 
 **欠账**（下一里程碑）：停止/继续状态机（SIGSTOP/SIGTSTP/SIGCONT、
 Stopped 态、wait4 WUNTRACED/WCONTINUED）；控制终端与作业控制信号；RT 信号排队；ITIMER_VIRTUAL/ITIMER_PROF；
