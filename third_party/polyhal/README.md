@@ -14,4 +14,9 @@
      高半区 `VIRT_ADDR_START` 传给 `ptr::add`（该常量大于 `isize::MAX` 且
      跨对象回绕，触发 Rust `ub-checks` 告警），改为与 `utils/addr.rs` 一致的
      `(alloc(alloc_size) as usize | VIRT_ADDR_START) as *mut u8` 直映映射。
+  3. 补齐 `src/components/instruction/loongarch64.rs` 的 `hlt()`（关中断后执行
+     `idle 0` 等待未屏蔽中断再开中断，与 riscv64 `wfi` 对称）；同时修复
+     `src/components/timer/loongarch64.rs` 的 `set_next_timer`，对 `next <= curr`
+     不再静默返回而是按最小合法初值 4 ticks 续设单次定时器，避免配合 `idle 0`
+     产生丢唤醒挂起。
 - 升级提示：polyhal 版本更新时，须按上述清单逐条回归或重放补丁。

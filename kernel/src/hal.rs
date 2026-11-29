@@ -245,12 +245,34 @@ pub fn read_current_tp() -> usize {
 /// 在空闲循环等待可处理中断。
 pub fn wait_for_interrupt() {
     assert!(!polyhal::irq::IRQ::int_enabled(), "idle requires IRQ off");
-    polyhal::irq::IRQ::int_enable();
-    #[cfg(target_arch = "riscv64")]
     polyhal::instruction::hlt();
-    #[cfg(target_arch = "loongarch64")]
-    core::hint::spin_loop();
     polyhal::irq::IRQ::int_disable();
+}
+
+/// 调试构建启动期自检：连续两次验证 `wait_for_interrupt` 确实挂起等待并由
+/// 硬件时钟中断唤醒（避免退化为忙等自旋或单次定时器未续设导致挂死）。
+#[cfg(debug_assertions)]
+pub fn self_test_idle() {
+    let was_enabled = polyhal::irq::IRQ::int_enabled();
+    polyhal::irq::IRQ::int_disable();
+    for round in 0..2 {
+        let before = crate::timer::events();
+        wait_for_interrupt();
+        assert!(
+            !polyhal::irq::IRQ::int_enabled(),
+            "wait_for_interrupt returned with IRQ enabled"
+        );
+        let after = crate::timer::events();
+        assert!(
+            after > before,
+            "wait_for_interrupt returned without servicing a timer interrupt (round {})",
+            round
+        );
+    }
+    if was_enabled {
+        polyhal::irq::IRQ::int_enable();
+    }
+    log::info!("hal: idle interrupt wake self-test passed (2/2 ticks)");
 }
 
 /// 请求虚拟机关机。GED 请求异步处理，CPU 可在设备完成关机前被唤醒。
