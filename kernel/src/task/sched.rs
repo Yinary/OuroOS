@@ -1005,6 +1005,7 @@ pub(super) fn run_loop() {
                     return;
                 }
                 // 就绪空、等待非空：等时钟（Deadline 到期者依赖时间推进）
+                crate::mm::kernel_pt::verify_canaries();
                 crate::hal::wait_for_interrupt();
             }
         }

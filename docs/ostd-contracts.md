@@ -94,12 +94,12 @@
 | exec 先建后切 | 新空间含 argv/envp/auxv，成功才替换 |
 | 页字节访问与 OSTD 边界收口 | 拥有页复制及 ELF 初始页写入由 mm 封装；`OwnedFrame::fill_range_with` 收紧为 `&mut self`、`read_cstr` 改用分块拷贝不造用户引用、`UserPageTable` 引入 `TablePa` 凭证、`allocator.rs` 消除 `static mut`，52/68 个内核文件启用 `#![forbid(unsafe_code)]` |
 | MAP_SHARED 文件页缓存 | `fs/cache.rs`；索引独立持有页，比较有效字节和上次写回基线，失败后可重试 |
-| 内核栈虚拟窗口 + 底部保护页 | `mm/kstack.rs`；16 GiB 起 32 MiB 共享窗口，槽 = guard + 8 栈页（可容纳 910 个并发任务），逐页映射，溢出即页错误 |
+| 内核栈虚拟窗口 + 底部保护页 | `mm/kstack.rs`；16 GiB 起 32 MiB 共享窗口，槽 = guard + 8 栈页（可容纳 910 个并发任务），逐页映射，溢出即页错误；双架构内核栈页表项均不可执行（rv 去 X、la 置位 NX） |
+| 直映硬化 | `mm/kernel_pt.rs`、`mm/arch.rs`；rv 镜像后全部直映 RAM 去除可执行位（全内核严格 W^X）并拆细低位 MMIO 页表撤除物理零页直映；la 内核栈页表项置位 NX（DMW 窗口本身无硬件页级权限位）并在保留 `NullPage` 直映基址布设 64 字节哨兵；双架构启动/idle 栈（`.bss.bstack`）底部布设 64 字节哨兵，运行期与退出时校验 |
 ### 1.5 欠账
 
 | 项 | 现状 / 计划 |
 |---|---|
-| 直映硬化 | 直映区 base canary + 去可执行权限；未实现 |
 | 数据页/区域线性扫描 | 区域和页清单均按地址排序，查找走二分；fork/remap 仍逐页遍历 |
 | 通用页缓存 / swap / 远端 TLB | 未做；MAP_SHARED 文件页缓存已实现，不是通用读写页缓存 |
 | 全局堆失败策略 | 已改为 4 MiB 引导堆 + 按需动态扩展（上限 50% 物理内存，失败返空指针），内核自研路径与管道 `VecDeque` 扩容已统一走可失败 `try_reserve`；第三方 `rsext4` 内部仍有不可失败 `alloc::vec!`，随后端审计继续收口 |

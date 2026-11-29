@@ -176,3 +176,12 @@ pub(super) fn init() -> Result<(), FrameError> {
     );
     Ok(())
 }
+
+/// 物理零页（`0x0..PAGE_SIZE`）是否位于 FDT RAM 且已登记为 `Reserved::NullPage`。
+#[cfg_attr(target_arch = "riscv64", allow(dead_code))]
+pub(super) fn has_reserved_null_page() -> bool {
+    REGIONS
+        .lock()
+        .iter()
+        .any(|r| r.start == 0 && r.end >= PAGE_SIZE && r.reserved == Some(Reserved::NullPage))
+}

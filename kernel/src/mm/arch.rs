@@ -46,7 +46,7 @@ pub(super) fn table(pa: PhysAddr) -> usize {
 pub(super) fn table(pa: PhysAddr) -> usize {
     pa.raw()
 }
-/// 内核数据页叶表项：可读写、非用户；rv 不含 X，la 沿用现有权限编码。
+/// 内核数据页叶表项：可读写、非用户、不可执行（rv 不置 X，la 置位 bit 62 NX）。
 pub(super) fn kernel_leaf(pa: PhysAddr) -> usize {
     #[cfg(target_arch = "riscv64")]
     {
@@ -54,7 +54,7 @@ pub(super) fn kernel_leaf(pa: PhysAddr) -> usize {
     }
     #[cfg(target_arch = "loongarch64")]
     {
-        pa.raw() | 1 | (1 << 4) | 2 | (1 << 8)
+        pa.raw() | 1 | (1 << 4) | 2 | (1 << 8) | (1 << 62)
     }
 }
 #[cfg(target_arch = "riscv64")]

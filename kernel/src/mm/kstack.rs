@@ -232,4 +232,17 @@ pub(super) fn check() {
         0,
         "kernel stack guard must stay unmapped"
     );
+    let data_leaf = read_leaf(stack.slot + 1);
+    #[cfg(target_arch = "riscv64")]
+    assert_eq!(
+        data_leaf & (1 << 3),
+        0,
+        "rv64 kernel stack page must be non-executable"
+    );
+    #[cfg(target_arch = "loongarch64")]
+    assert_ne!(
+        data_leaf & (1 << 62),
+        0,
+        "la64 kernel stack page must set NX bit"
+    );
 }

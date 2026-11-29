@@ -1481,6 +1481,8 @@ pub fn run(baseline: (usize, usize)) {
         "task: all tasks exited, frame conservation holds (dynamic heap: {} pages)",
         heap_frames
     );
+    mm::kernel_pt::verify_canaries();
+    log::info!("mm: direct-map & boot-stack base canaries intact");
     #[cfg(feature = "lock_debug")]
     {
         let (classes, edges) = crate::sync::lockdep_stats();
