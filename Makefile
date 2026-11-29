@@ -102,19 +102,10 @@ build-la: $(CARGO_HOME)/config.toml vendor/.extracted
 	OUROOS_INIT_ELF=target/$(TARGET_LA)/$(USER_REL)/official_init \
 	LOG=$(LOG) cargo build $(BUILD_STD) --release --target $(TARGET_LA) $(KERNEL_FEATURES)
 
-# selftest：selftest 档（release 优化 + debug 断言）+ 调试锁，
-# 让 OOM 注入/帧守恒/持锁跨切换检测进入验证流程；产物在
+# selftest：selftest 档（release 优化 + debug 断言 + 完整 Rust UB 检查）+ 调试锁，
+# 让 OOM 注入/帧守恒/持锁跨切换/锁序环/UB 检查全部进入验证流程；产物在
 # target/<target>/selftest/kernel，不覆盖 release 产物。
-#
-# UB_CHECKS_OFF：polyhal 启动期（rust_main 之前）存在一处 ptr::add
-# 地址计算回绕，debug 断言的 ub-check 会在此 panic（release 静默回绕，
-# 预存缺陷，见 docs/ostd-contracts.md 已知缺陷表 #8）。定位修复归入
-# polyhal patch 立项；selftest 档定向关闭 ub-check 保留其余断言。
-UB_CHECKS_OFF := RUSTFLAGS="-Zunstable-options -Zub-checks=no"
-# la 侧需同时保留 LSX/LASX 禁用，单独组合避免两个 RUSTFLAGS 赋值相杀
-UB_CHECKS_OFF_LA := RUSTFLAGS="-Zunstable-options -C target-feature=-lsx,-lasx -Zub-checks=no"
 selftest-rv: build-user-rv
-	$(UB_CHECKS_OFF) \
 	OUROOS_HELLO_ELF=target/$(TARGET_RV)/$(USER_REL)/smoke \
 	OUROOS_CHECK_ELF=target/$(TARGET_RV)/$(USER_REL)/check \
 	OUROOS_SCHED_ELF=target/$(TARGET_RV)/$(USER_REL)/sched \
@@ -122,7 +113,7 @@ selftest-rv: build-user-rv
 	LOG=info cargo build $(BUILD_STD) --profile selftest -p kernel --features lock_debug --target $(TARGET_RV) $(KERNEL_FEATURES)
 
 selftest-la: build-user-la
-	$(UB_CHECKS_OFF_LA) \
+	$(RUSTFLAGS_LA) \
 	OUROOS_HELLO_ELF=target/$(TARGET_LA)/$(USER_REL)/smoke \
 	OUROOS_CHECK_ELF=target/$(TARGET_LA)/$(USER_REL)/check \
 	OUROOS_SCHED_ELF=target/$(TARGET_LA)/$(USER_REL)/sched \
