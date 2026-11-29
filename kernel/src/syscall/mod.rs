@@ -19,7 +19,7 @@ pub(crate) fn memory_self_test() {
 use polyhal_trap::trapframe::{TrapFrame, TrapFrameArgs};
 
 use crate::mm::{address_space::UserAddressSpace, user_access};
-use crate::task::signal::{SigInfoSlot, SignalSet, SignalSetExt, SEGV_MAPERR, SIGPIPE, SIGSEGV};
+use crate::task::signal::{SigInfoSlot, SignalSet, SignalSetExt, SEGV_MAPERR, SIGSEGV};
 use crate::task::WaitReason;
 
 /// 已实现的通用 UAPI 调用号（asm-generic/unistd.h，rv64/la64 共用）。
@@ -479,23 +479,152 @@ pub enum Flow {
     ExitedGroup(i32),
 }
 
-/// 系统调用分发，返回 Flow。返回值写回 a0，PC 推进与执行流决策由调用方处理。
-/// `pid` 为调用者标识。调用发生在 REGISTRY 锁内，改其他进程记录的
-/// 调用走 Flow::Process 在锁外处理。
-pub fn dispatch(
+/// 判断系统调用是否应通过 `ProcessLease` 在 `REGISTRY` 锁外执行（涵盖全部文件/磁盘 I/O、
+/// AIO、网络同步接口与可能触发文件页写回或共享内存锁的内存映射系统调用）。
+pub fn needs_unlocked_io(nr: usize) -> bool {
+    matches!(
+        nr,
+        sysnr::IO_SETUP
+            | sysnr::IO_DESTROY
+            | sysnr::IO_SUBMIT
+            | sysnr::IO_CANCEL
+            | sysnr::GETCWD
+            | sysnr::EVENTFD2
+            | sysnr::EPOLL_CREATE1
+            | sysnr::EPOLL_CTL
+            | sysnr::TIMERFD_CREATE
+            | sysnr::TIMERFD_SETTIME
+            | sysnr::TIMERFD_GETTIME
+            | sysnr::DUP
+            | sysnr::DUP3
+            | sysnr::FCNTL
+            | sysnr::INOTIFY_INIT1
+            | sysnr::INOTIFY_ADD_WATCH
+            | sysnr::INOTIFY_RM_WATCH
+            | sysnr::FLOCK
+            | sysnr::MKDIRAT
+            | sysnr::UNLINKAT
+            | sysnr::SYMLINKAT
+            | sysnr::LINKAT
+            | sysnr::RENAMEAT
+            | sysnr::RENAMEAT2
+            | sysnr::UMOUNT2
+            | sysnr::MOUNT
+            | sysnr::STATFS
+            | sysnr::FSTATFS
+            | sysnr::TRUNCATE
+            | sysnr::FTRUNCATE
+            | sysnr::FALLOCATE
+            | sysnr::CHDIR
+            | sysnr::FCHDIR
+            | sysnr::OPENAT
+            | sysnr::OPENAT2
+            | sysnr::MEMFD_CREATE
+            | sysnr::CLOSE
+            | sysnr::CLOSE_RANGE
+            | sysnr::PIPE2
+            | sysnr::GETDENTS64
+            | sysnr::LSEEK
+            | sysnr::READ
+            | sysnr::WRITE
+            | sysnr::READV
+            | sysnr::WRITEV
+            | sysnr::PREAD64
+            | sysnr::PWRITE64
+            | sysnr::PREADV
+            | sysnr::PWRITEV
+            | sysnr::PREADV2
+            | sysnr::PWRITEV2
+            | sysnr::SENDFILE
+            | sysnr::VMSPLICE
+            | sysnr::SPLICE
+            | sysnr::TEE
+            | sysnr::FADVISE64
+            | sysnr::COPY_FILE_RANGE
+            | sysnr::READLINKAT
+            | sysnr::FSTAT
+            | sysnr::FSTATAT
+            | sysnr::SYNC
+            | sysnr::FSYNC
+            | sysnr::FDATASYNC
+            | sysnr::SYNC_FILE_RANGE
+            | sysnr::SYNCFS
+            | sysnr::UTIMENSAT
+            | sysnr::UMASK
+            | sysnr::FACCESSAT
+            | sysnr::FACCESSAT2
+            | sysnr::FCHMODAT
+            | sysnr::FCHOWNAT
+            | sysnr::FCHOWN
+            | sysnr::FCHMOD
+            | sysnr::MKNODAT
+            | sysnr::IOCTL
+            | sysnr::SETXATTR
+            | sysnr::LSETXATTR
+            | sysnr::FSETXATTR
+            | sysnr::GETXATTR
+            | sysnr::LGETXATTR
+            | sysnr::FGETXATTR
+            | sysnr::LISTXATTR
+            | sysnr::LLISTXATTR
+            | sysnr::FLISTXATTR
+            | sysnr::REMOVEXATTR
+            | sysnr::LREMOVEXATTR
+            | sysnr::FREMOVEXATTR
+            | sysnr::STATX
+            | sysnr::SIGNALFD4
+            | sysnr::SOCKET
+            | sysnr::SOCKETPAIR
+            | sysnr::BIND
+            | sysnr::LISTEN
+            | sysnr::GETSOCKNAME
+            | sysnr::GETPEERNAME
+            | sysnr::SETSOCKOPT
+            | sysnr::GETSOCKOPT
+            | sysnr::SHUTDOWN
+            | sysnr::MLOCK
+            | sysnr::MUNLOCK
+            | sysnr::MLOCK2
+            | sysnr::MSYNC
+            | sysnr::MLOCKALL
+            | sysnr::MUNLOCKALL
+            | sysnr::READAHEAD
+            | sysnr::BRK
+            | sysnr::SHMGET
+            | sysnr::SHMCTL
+            | sysnr::SHMAT
+            | sysnr::SHMDT
+            | sysnr::MUNMAP
+            | sysnr::MMAP
+            | sysnr::MPROTECT
+            | sysnr::MREMAP
+            | sysnr::MINCORE
+            | sysnr::MADVISE
+    )
+}
+
+/// 锁外 I/O 分发结果。
+pub enum UnlockedFlow {
+    /// 已在 `REGISTRY` 锁外完成，`send_sigpipe` 为真时由调用方归还租借后顺手投递 `SIGPIPE`。
+    Done { flow: Flow, send_sigpipe: bool },
+    /// 需要访问信号状态（如 `read(signalfd)`），归还租借后回退至短锁 `dispatch`。
+    FallbackLocked,
+}
+
+/// 在 `REGISTRY` 锁外分发文件、磁盘、网络与内存映射类系统调用。
+pub fn dispatch_unlocked(
     cx: &mut TrapFrame,
-    pid: usize,
+    tgid: usize,
     space: &mut UserAddressSpace,
     fs: &mut crate::fs::context::Context,
-    signal: &mut crate::task::signal::SignalGroup,
     credentials: &crate::task::Credentials,
-    thread: &mut crate::task::ThreadRecord,
-) -> Flow {
-    // 调用号在 a7（TrapFrameArgs::SYSCALL），参数在 a0..；返回值写回 a0
+    pipe_write_done: &mut usize,
+) -> UnlockedFlow {
     let nr = cx[TrapFrameArgs::SYSCALL];
     let args = cx.args();
     let (a0, a1, a2) = (args[0], args[1], args[2]);
-    match nr {
+    let mut send_sigpipe = false;
+    let flow = match nr {
         sysnr::IO_SETUP | sysnr::IO_DESTROY | sysnr::IO_SUBMIT | sysnr::IO_CANCEL => {
             let ret = match nr {
                 sysnr::IO_SETUP => fs.aio_mut().setup(space, a0 as u32, a1),
@@ -503,163 +632,6 @@ pub fn dispatch(
                 sysnr::IO_SUBMIT => self::fs::io_submit(space, fs, a0 as u64, a1, a2),
                 _ => self::fs::io_cancel(space, fs, a0 as u64, a1, a2),
             };
-            cx[TrapFrameArgs::RET] = to_abi(ret);
-            Flow::Continue
-        }
-        sysnr::GETCWD
-        | sysnr::EVENTFD2
-        | sysnr::EPOLL_CREATE1
-        | sysnr::EPOLL_CTL
-        | sysnr::TIMERFD_CREATE
-        | sysnr::TIMERFD_SETTIME
-        | sysnr::TIMERFD_GETTIME
-        | sysnr::DUP
-        | sysnr::DUP3
-        | sysnr::FCNTL
-        | sysnr::INOTIFY_INIT1
-        | sysnr::INOTIFY_ADD_WATCH
-        | sysnr::INOTIFY_RM_WATCH
-        | sysnr::FLOCK
-        | sysnr::MKDIRAT
-        | sysnr::UNLINKAT
-        | sysnr::SYMLINKAT
-        | sysnr::LINKAT
-        | sysnr::RENAMEAT
-        | sysnr::RENAMEAT2
-        | sysnr::UMOUNT2
-        | sysnr::MOUNT
-        | sysnr::STATFS
-        | sysnr::FSTATFS
-        | sysnr::TRUNCATE
-        | sysnr::FTRUNCATE
-        | sysnr::FALLOCATE
-        | sysnr::CHDIR
-        | sysnr::FCHDIR
-        | sysnr::OPENAT
-        | sysnr::OPENAT2
-        | sysnr::MEMFD_CREATE
-        | sysnr::CLOSE
-        | sysnr::CLOSE_RANGE
-        | sysnr::PIPE2
-        | sysnr::GETDENTS64
-        | sysnr::LSEEK
-        | sysnr::READ
-        | sysnr::WRITE
-        | sysnr::READV
-        | sysnr::WRITEV
-        | sysnr::PREAD64
-        | sysnr::PWRITE64
-        | sysnr::PREADV
-        | sysnr::PWRITEV
-        | sysnr::PREADV2
-        | sysnr::PWRITEV2
-        | sysnr::SENDFILE
-        | sysnr::VMSPLICE
-        | sysnr::SPLICE
-        | sysnr::TEE
-        | sysnr::FADVISE64
-        | sysnr::COPY_FILE_RANGE
-        | sysnr::READLINKAT
-        | sysnr::FSTAT
-        | sysnr::FSTATAT
-        | sysnr::SYNC
-        | sysnr::FSYNC
-        | sysnr::FDATASYNC
-        | sysnr::SYNC_FILE_RANGE
-        | sysnr::SYNCFS
-        | sysnr::UTIMENSAT
-        | sysnr::UMASK
-        | sysnr::FACCESSAT
-        | sysnr::FACCESSAT2
-        | sysnr::FCHMODAT
-        | sysnr::FCHOWNAT
-        | sysnr::FCHOWN
-        | sysnr::FCHMOD
-        | sysnr::MKNODAT
-        | sysnr::IOCTL
-        | sysnr::SETXATTR
-        | sysnr::LSETXATTR
-        | sysnr::FSETXATTR
-        | sysnr::GETXATTR
-        | sysnr::LGETXATTR
-        | sysnr::FGETXATTR
-        | sysnr::LISTXATTR
-        | sysnr::LLISTXATTR
-        | sysnr::FLISTXATTR
-        | sysnr::REMOVEXATTR
-        | sysnr::LREMOVEXATTR
-        | sysnr::FREMOVEXATTR
-        | sysnr::STATX => {
-            if nr == sysnr::READ {
-                if let Some((sfd_mask, nonblock)) = fs.signalfd_info(args[0]) {
-                    let ret = read_signalfd(
-                        space, fs, signal, thread, args[0], args[1], args[2], sfd_mask, nonblock,
-                    );
-                    if ret == Err(Errno::WouldBlock) {
-                        return Flow::Wait(WaitReason::Pipe);
-                    }
-                    cx[TrapFrameArgs::RET] = to_abi(ret);
-                    return Flow::Continue;
-                }
-            }
-            let mut sigpipe = false;
-            let ret = self::fs::dispatch(
-                nr,
-                [args[0], args[1], args[2], args[3], args[4], args[5]],
-                space,
-                fs,
-                credentials,
-                thread.tgid as u32,
-                &mut thread.pipe_write_done,
-                &mut sigpipe,
-            );
-            // pipe/FIFO/eventfd/timerfd/套接字/文件锁无数据或锁冲突且阻塞：等待唤醒。
-            if ret == Err(Errno::WouldBlock) {
-                if matches!(nr, sysnr::FCNTL | sysnr::FLOCK | sysnr::OPENAT) {
-                    return Flow::Wait(WaitReason::Pipe);
-                }
-                if nr == sysnr::SPLICE || nr == sysnr::TEE {
-                    let out_fd = if nr == sysnr::SPLICE {
-                        args[2]
-                    } else {
-                        args[1]
-                    };
-                    let in_reason = fs.wait_reason_for_fd(args[0]);
-                    if !matches!(in_reason, WaitReason::Pipe) && !fs.has_readable_data(args[0]) {
-                        return Flow::Wait(in_reason);
-                    }
-                    let out_reason = fs.wait_reason_for_fd(out_fd);
-                    if !matches!(out_reason, WaitReason::Pipe) {
-                        return Flow::Wait(out_reason);
-                    }
-                    return Flow::Wait(in_reason);
-                }
-                return Flow::Wait(fs.wait_reason_for_fd(args[0]));
-            }
-            thread.pipe_write_done = 0;
-            // 向无读者的管道写入：SIGPIPE 入队（若此前已有部分写入则同步返回已写字节数，否则返回 -EPIPE）。
-            if (sigpipe || ret == Err(Errno::Pipe))
-                && matches!(
-                    nr,
-                    sysnr::WRITE
-                        | sysnr::WRITEV
-                        | sysnr::PWRITEV2
-                        | sysnr::SENDFILE
-                        | sysnr::VMSPLICE
-                        | sysnr::SPLICE
-                        | sysnr::TEE
-                )
-            {
-                signal.generate(
-                    SIGPIPE,
-                    // code=0 即 SI_USER，发送者为调用进程自身（线程组号）。
-                    SigInfoSlot {
-                        pid: thread.tgid as u32,
-                        ..Default::default()
-                    },
-                    thread.signal.blocked(),
-                );
-            }
             cx[TrapFrameArgs::RET] = to_abi(ret);
             Flow::Continue
         }
@@ -710,23 +682,6 @@ pub fn dispatch(
             cx[TrapFrameArgs::RET] = to_abi(ret);
             Flow::Continue
         }
-        sysnr::SET_TID_ADDRESS => {
-            thread.clear_child_tid = a0;
-            cx[TrapFrameArgs::RET] = pid;
-            Flow::Continue
-        }
-        sysnr::SET_ROBUST_LIST => {
-            let ret = if a1 != crate::task::futex::ROBUST_LIST_HEAD_SIZE {
-                Err(Errno::Invalid)
-            } else {
-                thread.robust_list = a0;
-                Ok(0)
-            };
-            cx[TrapFrameArgs::RET] = to_abi(ret);
-            Flow::Continue
-        }
-        sysnr::EXIT => Flow::Exited(a0 as i32),
-        sysnr::EXIT_GROUP => Flow::ExitedGroup(a0 as i32),
         sysnr::READAHEAD => {
             cx[TrapFrameArgs::RET] = to_abi(memory::readahead(fs, a0, a1, a2));
             Flow::Continue
@@ -737,10 +692,10 @@ pub fn dispatch(
         }
         sysnr::SHMGET | sysnr::SHMCTL | sysnr::SHMAT | sysnr::SHMDT => {
             let ret = match nr {
-                sysnr::SHMGET => memory::shmget(a0, a1, a2, thread.tgid, credentials),
+                sysnr::SHMGET => memory::shmget(a0, a1, a2, tgid, credentials),
                 sysnr::SHMCTL => memory::shmctl(space, a0, a1, a2),
-                sysnr::SHMAT => memory::shmat(space, a0, a1, a2, thread.tgid),
-                _ => memory::shmdt(space, a0, thread.tgid),
+                sysnr::SHMAT => memory::shmat(space, a0, a1, a2, tgid),
+                _ => memory::shmdt(space, a0, tgid),
             };
             cx[TrapFrameArgs::RET] = to_abi(ret);
             Flow::Continue
@@ -766,6 +721,121 @@ pub fn dispatch(
             cx[TrapFrameArgs::RET] = to_abi(ret);
             Flow::Continue
         }
+        _ => {
+            if nr == sysnr::READ && fs.signalfd_info(args[0]).is_some() {
+                return UnlockedFlow::FallbackLocked;
+            }
+            let mut sigpipe = false;
+            let ret = self::fs::dispatch(
+                nr,
+                [args[0], args[1], args[2], args[3], args[4], args[5]],
+                space,
+                fs,
+                credentials,
+                tgid as u32,
+                pipe_write_done,
+                &mut sigpipe,
+            );
+            // pipe/FIFO/eventfd/timerfd/套接字/文件锁无数据或锁冲突且阻塞：等待唤醒。
+            if ret == Err(Errno::WouldBlock) {
+                let reason = if matches!(nr, sysnr::FCNTL | sysnr::FLOCK | sysnr::OPENAT) {
+                    WaitReason::Pipe
+                } else if nr == sysnr::SPLICE || nr == sysnr::TEE {
+                    let out_fd = if nr == sysnr::SPLICE {
+                        args[2]
+                    } else {
+                        args[1]
+                    };
+                    let in_reason = fs.wait_reason_for_fd(args[0]);
+                    if !matches!(in_reason, WaitReason::Pipe) && !fs.has_readable_data(args[0]) {
+                        in_reason
+                    } else {
+                        let out_reason = fs.wait_reason_for_fd(out_fd);
+                        if !matches!(out_reason, WaitReason::Pipe) {
+                            out_reason
+                        } else {
+                            in_reason
+                        }
+                    }
+                } else {
+                    fs.wait_reason_for_fd(args[0])
+                };
+                return UnlockedFlow::Done {
+                    flow: Flow::Wait(reason),
+                    send_sigpipe: false,
+                };
+            }
+            *pipe_write_done = 0;
+            // 向无读者的管道写入：标记 SIGPIPE，由归还租借的短锁一并入队。
+            if (sigpipe || ret == Err(Errno::Pipe))
+                && matches!(
+                    nr,
+                    sysnr::WRITE
+                        | sysnr::WRITEV
+                        | sysnr::PWRITEV2
+                        | sysnr::SENDFILE
+                        | sysnr::VMSPLICE
+                        | sysnr::SPLICE
+                        | sysnr::TEE
+                )
+            {
+                send_sigpipe = true;
+            }
+            cx[TrapFrameArgs::RET] = to_abi(ret);
+            Flow::Continue
+        }
+    };
+    UnlockedFlow::Done { flow, send_sigpipe }
+}
+
+/// 系统调用短锁分发，返回 Flow。返回值写回 a0，PC 推进与执行流决策由调用方处理。
+/// 仅处理纯内存信号/元信息调用与 `read(signalfd)`，以及转交 `Flow::Process` 的进程级调用；
+/// 文件/磁盘/网络/内存映射类调用统一由 [`dispatch_unlocked`] 在 `REGISTRY` 锁外执行。
+pub fn dispatch(
+    cx: &mut TrapFrame,
+    pid: usize,
+    space: &mut UserAddressSpace,
+    fs: &mut crate::fs::context::Context,
+    signal: &mut crate::task::signal::SignalGroup,
+    credentials: &crate::task::Credentials,
+    thread: &mut crate::task::ThreadRecord,
+) -> Flow {
+    // 调用号在 a7（TrapFrameArgs::SYSCALL），参数在 a0..；返回值写回 a0
+    let nr = cx[TrapFrameArgs::SYSCALL];
+    let args = cx.args();
+    let (a0, a1, a2) = (args[0], args[1], args[2]);
+    match nr {
+        sysnr::READ => {
+            if let Some((sfd_mask, nonblock)) = fs.signalfd_info(args[0]) {
+                let ret = read_signalfd(
+                    space, fs, signal, thread, args[0], args[1], args[2], sfd_mask, nonblock,
+                );
+                if ret == Err(Errno::WouldBlock) {
+                    return Flow::Wait(WaitReason::Pipe);
+                }
+                cx[TrapFrameArgs::RET] = to_abi(ret);
+                return Flow::Continue;
+            }
+            cx[TrapFrameArgs::RET] = to_abi(Err(Errno::NoSys));
+            Flow::Continue
+        }
+        sysnr::SET_TID_ADDRESS => {
+            thread.clear_child_tid = a0;
+            cx[TrapFrameArgs::RET] = pid;
+            Flow::Continue
+        }
+        sysnr::SET_ROBUST_LIST => {
+            let ret = if a1 != crate::task::futex::ROBUST_LIST_HEAD_SIZE {
+                Err(Errno::Invalid)
+            } else {
+                thread.robust_list = a0;
+                Ok(0)
+            };
+            cx[TrapFrameArgs::RET] = to_abi(ret);
+            Flow::Continue
+        }
+        sysnr::EXIT => Flow::Exited(a0 as i32),
+        sysnr::EXIT_GROUP => Flow::ExitedGroup(a0 as i32),
         sysnr::RT_SIGACTION => {
             // rt_sigaction(2)：单信号处置读改写
             let ret = signal::rt_sigaction(space, a0, a1, a2, args[3], signal);
