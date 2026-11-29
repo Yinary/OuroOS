@@ -768,11 +768,20 @@ pub fn dispatch(
             Flow::Continue
         }
         sysnr::RT_SIGRETURN => {
-            // rt_sigreturn(2)：按 sp 指向的信号帧恢复现场并换回屏蔽集合。
+            // rt_sigreturn(2)：按 sp 指向的信号帧恢复现场、屏蔽集合与备用栈登记。
             // 失败按 force SIGSEGV 处置，偏差登记 docs/ostd-contracts.md §4.5。
             match crate::sigframe::restore(cx, space) {
-                // 成功：换回帧内保存的屏蔽集合（KILL/STOP 已剥除）。
-                Ok(old) => thread.signal.setmask(old),
+                // 成功：换回帧内保存的屏蔽集合（KILL/STOP 已剥除），
+                // 并以恢复后的用户 SP 尝试 restore_altstack（对齐 Linux 忽略非内存错误）。
+                Ok((old, uc_stack)) => {
+                    thread.signal.setmask(old);
+                    let _ = thread.signal.apply_alt_stack(
+                        cx[TrapFrameArgs::SP],
+                        uc_stack.sp,
+                        uc_stack.flags,
+                        uc_stack.size,
+                    );
+                }
                 Err(_) => {
                     signal.set_disposition(SIGSEGV, Default::default());
                     let mut one: SignalSet = 0;
