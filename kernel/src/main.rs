@@ -90,10 +90,13 @@ fn rust_main(hartid: usize) {
     println!("{}", boot_line);
     dmesg::append(&boot_line);
 
-    // 任务时代基线：全部任务退出后帧统计（含文件系统可回收缓存帧）必须回到这里
+    // 任务时代基线：全部任务退出后帧统计（含文件系统可回收缓存帧与动态堆吸收帧）必须回到这里
     let baseline = {
         let (total, free) = mm::frame::stats();
-        (total, free + fs::retained_frames())
+        (
+            total,
+            free + fs::retained_frames() + allocator::expanded_frames(),
+        )
     };
 
     // 孵化用户任务。

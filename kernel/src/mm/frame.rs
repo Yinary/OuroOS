@@ -91,9 +91,21 @@ pub(super) fn add_frame_range(start: usize, end: usize) -> Result<(), FrameError
 /// 分配恰好 count 个连续页。零长度/溢出拒绝；碎片不足与容量不足均返回 OOM。
 /// 裸物理页只用于底层适配，普通调用方应使用 OwnedFrame 保证释放。
 pub fn frame_alloc(count: usize) -> Result<PhysAddr, FrameError> {
-    if count == 0 || count.checked_mul(PAGE_SIZE).is_none() {
+    frame_alloc_aligned(count, 1)
+}
+
+/// 分配 `count` 个连续物理页，且首地址按 `align_pages * PAGE_SIZE` 对齐（`align_pages` 须为 2 的幂）。
+/// 供动态内核堆按伙伴块阶数自然对齐扩容，避免被 `add_to_heap` 切碎为小块。
+pub fn frame_alloc_aligned(count: usize, align_pages: usize) -> Result<PhysAddr, FrameError> {
+    if count == 0
+        || align_pages == 0
+        || !align_pages.is_power_of_two()
+        || count.checked_mul(PAGE_SIZE).is_none()
+        || align_pages.checked_mul(PAGE_SIZE).is_none()
+    {
         return Err(FrameError::InvalidCount);
     }
+    let align_bytes = align_pages * PAGE_SIZE;
     let mut a = ALLOCATOR.lock();
     #[cfg(debug_assertions)]
     if a.budget == Some(0) {
@@ -103,30 +115,66 @@ pub fn frame_alloc(count: usize) -> Result<PhysAddr, FrameError> {
         return Err(FrameError::OutOfMemory);
     }
     for pool in &mut a.pools {
-        let mut run = 0;
-        let begin = if count == 1 { pool.hint } else { 0 };
-        for i in (begin..pool.pages).chain(0..begin) {
-            if i == 0 {
-                run = 0;
+        if pool.pages < count {
+            continue;
+        }
+        if align_pages == 1 {
+            let mut run = 0;
+            let begin = if count == 1 { pool.hint } else { 0 };
+            for i in (begin..pool.pages).chain(0..begin) {
+                if i == 0 {
+                    run = 0;
+                }
+                run = if pool.used[i / 64] & (1 << (i % 64)) == 0 {
+                    run + 1
+                } else {
+                    0
+                };
+                if run == count {
+                    let first = i + 1 - count;
+                    for n in first..=i {
+                        pool.used[n / 64] |= 1 << (n % 64);
+                    }
+                    let pa = pool.start + first * PAGE_SIZE;
+                    pool.hint = (i + 1) % pool.pages;
+                    a.free -= count;
+                    #[cfg(debug_assertions)]
+                    if let Some(n) = &mut a.budget {
+                        *n -= 1;
+                    }
+                    return Ok(PhysAddr::new(pa));
+                }
             }
-            run = if pool.used[i / 64] & (1 << (i % 64)) == 0 {
-                run + 1
-            } else {
+        } else {
+            // 按物理地址对齐步进扫描：仅检查每个 `align_bytes` 对齐起点。
+            let rem = pool.start % align_bytes;
+            let mut first = if rem == 0 {
                 0
+            } else {
+                (align_bytes - rem) / PAGE_SIZE
             };
-            if run == count {
-                let first = i + 1 - count;
-                for n in first..=i {
-                    pool.used[n / 64] |= 1 << (n % 64);
+            while first + count <= pool.pages {
+                let mut ok = true;
+                for n in first..first + count {
+                    if pool.used[n / 64] & (1 << (n % 64)) != 0 {
+                        ok = false;
+                        break;
+                    }
                 }
-                let pa = pool.start + first * PAGE_SIZE;
-                pool.hint = (i + 1) % pool.pages;
-                a.free -= count;
-                #[cfg(debug_assertions)]
-                if let Some(n) = &mut a.budget {
-                    *n -= 1;
+                if ok {
+                    for n in first..first + count {
+                        pool.used[n / 64] |= 1 << (n % 64);
+                    }
+                    let pa = pool.start + first * PAGE_SIZE;
+                    pool.hint = (first + count) % pool.pages;
+                    a.free -= count;
+                    #[cfg(debug_assertions)]
+                    if let Some(n) = &mut a.budget {
+                        *n -= 1;
+                    }
+                    return Ok(PhysAddr::new(pa));
                 }
-                return Ok(PhysAddr::new(pa));
+                first += align_pages;
             }
         }
     }

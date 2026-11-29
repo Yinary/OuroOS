@@ -46,6 +46,8 @@ pub fn init() {
     kstack::init_window().expect("kernel stack window initialization failed");
     KERNEL_ROOT.store(arch::current(), Ordering::Relaxed);
     self_test::run();
+    crate::allocator::enable_dynamic_growth();
+    crate::allocator::self_test();
 }
 /// 经内核别名写入用户代码后同步指令缓存。PolyHAL 未提供对应封装。
 pub fn fence_icache() {
