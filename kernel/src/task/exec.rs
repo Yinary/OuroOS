@@ -330,13 +330,18 @@ pub fn exec_at(
         cmdline.extend_from_slice(arg.as_bytes());
         cmdline.push(0);
     }
+    space.sync_rss();
     let mut locked = REGISTRY.lock();
     let reg = &mut *locked;
     let index = reg.group_index(pid).ok_or(Errno::Invalid)?;
     let rec = &mut reg.records[index];
     if let Some(old) = rec.space.as_ref() {
         space.check_exec_limits().map_err(|_| Errno::NoMem)?;
-        old.as_space().deactivate();
+        let old_space = old.as_space();
+        rec.max_rss_kib = rec.max_rss_kib.max(old_space.max_rss_kib());
+        rec.minflt = rec.minflt.saturating_add(old_space.minflt());
+        rec.majflt = rec.majflt.saturating_add(old_space.majflt());
+        old_space.deactivate();
     }
     // —— 提交段：发布备齐对象，无分配、无失败路径 ——
     rec.space = Some(LocalSpace(space));
@@ -362,6 +367,7 @@ pub fn exec_at(
         // /proc/self/exe 记录（proc(5)）；值为空串时退化为 ENOENT
         ctx.set_exe_path_owned(exe_value);
     }
+    crate::task::proc_sync_stats_holding(reg, tgid);
     if had_posix_timers {
         super::recompute_next_itimer(reg);
     }
