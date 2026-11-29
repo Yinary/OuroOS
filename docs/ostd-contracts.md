@@ -195,8 +195,10 @@ CURRENT 记录当前任务地址；调度器的 `current` Box 持有实体，切
 - 线程退出只回收自己的线程记录与内核栈，清零自己的 `clear_child_tid` 并唤醒该地址上的一个等待者；组长先退出时组内其他线程继续运行，最后一个线程退出才登记组终态并产生 SIGCHLD。
 - 线程组退出由 exit_group 或默认动作为 Term/Core 的信号触发，与 Linux 的 `do_group_exit` 一致：登记组终态、删除组内全部线程记录、丢弃组内其他就绪与等待任务，当前任务随后切走。
 - 终态行积攒到任务时代结束统一输出，不混入用户程序的测试输出；
-  积攒预留失败时静默丢弃该行（终态汇总可能缺项，无日志、无计数）——
-  降级路径：异常退出可能被掩盖，需失败计数与上报。
+  `ExitReportLog` 维护 `total`/`abnormal_total`、`evicted`/`evicted_abnormal`
+  与 `dropped_oom`/`dropped_oom_abnormal` 计数，并零堆分配保底保留最近一条
+  OOM 丢弃终态（异常退出优先）；存在容量淘汰或预留失败时在时代末汇总上报并
+  写入 `dmesg`（含异常退出或 OOM 丢弃时同时 `warn!`），不再静默掩盖异常退出。
 - 终态为 `ExitInfo::{Exited(n), Signaled{sig, fault}}`：exit(n) 为
   `Exited(n)`；死于信号（kill/默认动作/致命异常映射，见 §4.5）为
   `Signaled`，fault 携带硬件异常细节供终态报告。wait status 编码：
