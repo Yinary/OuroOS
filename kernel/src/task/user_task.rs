@@ -2234,22 +2234,52 @@ fn timedwait_deadline(parent: Pid, ts_ptr: usize) -> Result<core::time::Duration
         .ok_or(Errno::Invalid)
 }
 
+/// 发送信号权限判定（对应 Linux `check_kill_permission` / `kill_ok_by_cred`）：
+/// 同线程组、具备 `CAP_KILL`、调用方 ruid/euid 匹配目标 ruid/suid，
+/// 或同会话内发送 `SIGCONT` 时允许。
+fn can_send_signal(
+    caller_tgid: Pid,
+    caller_sid: Pid,
+    caller_ruid: u32,
+    caller_euid: u32,
+    caller_has_cap_kill: bool,
+    target: &super::ProcessRecord,
+    sig: u32,
+) -> bool {
+    const SIGCONT: u32 = 18;
+    caller_tgid == target.pid
+        || caller_has_cap_kill
+        || caller_euid == target.creds.ruid
+        || caller_euid == target.creds.suid
+        || caller_ruid == target.creds.ruid
+        || caller_ruid == target.creds.suid
+        || (sig == SIGCONT && caller_sid == target.sid)
+}
+
 /// rt_sigqueueinfo(2)：向目标进程发送携带 siginfo 的信号。
-/// 校验保留 si_code、sig 范围与目标存在性；siginfo 按 _rt 布局解析。
+/// 校验保留 si_code、sig 范围、发送权限与目标存在性；siginfo 按 _rt 布局解析。
 /// 标准信号与实时信号统一位图登记（偏差登记 docs/ostd-contracts.md §4.5）。
 fn queue_info(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     // pid_t 32 位：截断后按符号解释。
     let pid = args[0] as u32 as i32;
     let sig = args[1] as u32;
     let mut raw = [0u8; 128];
-    let (sender_tgid, ok) = {
+    let (sender_tgid, sender_sid, sender_ruid, sender_euid, has_cap_kill, ok) = {
         let reg = REGISTRY.lock();
-        let tgid = reg.group(parent).map_or(parent, |r| r.pid);
-        let ok = reg
-            .group(parent)
+        let caller = reg.group(parent);
+        let (tgid, sid, ruid, euid, cap_kill) = caller.map_or((parent, 0, 0, 0, false), |r| {
+            (
+                r.pid,
+                r.sid,
+                r.creds.ruid,
+                r.creds.euid,
+                r.creds.has_cap(super::CAP_KILL),
+            )
+        });
+        let ok = caller
             .and_then(|r| r.space.as_ref())
             .is_some_and(|s| user_access::copy_from_user(s.as_space(), args[2], &mut raw).is_ok());
-        (tgid, ok)
+        (tgid, sid, ruid, euid, cap_kill, ok)
     };
     if !ok {
         return Err(Errno::Fault);
@@ -2262,32 +2292,50 @@ fn queue_info(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     if sig > 64 {
         return Err(Errno::Invalid);
     }
-    let target = pid as usize;
-    if sig == 0 {
-        let exists = REGISTRY
-            .lock()
-            .records
-            .iter()
-            .any(|r| r.pid == target && r.exit.is_none());
-        return if exists { Ok(0) } else { Err(Errno::NoProcess) };
+    if pid <= 0 {
+        return Err(Errno::NoProcess);
     }
-    send_signal(
-        target,
-        sig as u8,
-        SigInfoSlot {
-            code,
-            errno: i32::from_ne_bytes(raw[4..8].try_into().unwrap_or([0; 4])),
-            pid: u32::from_ne_bytes(raw[16..20].try_into().unwrap_or([0; 4])),
-            addr: usize::from_ne_bytes(raw[24..32].try_into().unwrap_or([0; 8])),
-            ..Default::default()
-        },
-    )
-    .map(|_| 0)
+    let target = pid as usize;
+    let mut locked = REGISTRY.lock();
+    let reg = &mut *locked;
+    let index = reg
+        .records
+        .iter()
+        .position(|r| r.pid == target && r.exit.is_none())
+        .ok_or(Errno::NoProcess)?;
+    if !can_send_signal(
+        sender_tgid,
+        sender_sid,
+        sender_ruid,
+        sender_euid,
+        has_cap_kill,
+        &reg.records[index],
+        sig,
+    ) {
+        return Err(Errno::Perm);
+    }
+    if sig == 0 {
+        return Ok(0);
+    }
+    let slot = SigInfoSlot {
+        code,
+        errno: i32::from_ne_bytes(raw[4..8].try_into().unwrap_or([0; 4])),
+        pid: u32::from_ne_bytes(raw[16..20].try_into().unwrap_or([0; 4])),
+        addr: usize::from_ne_bytes(raw[24..32].try_into().unwrap_or([0; 8])),
+        ..Default::default()
+    };
+    let blocked = reg
+        .threads
+        .iter()
+        .find(|t| t.tgid == target)
+        .map_or(0, |t| t.signal.blocked());
+    reg.records[index].signal.generate(sig as u8, slot, blocked);
+    sched::request_signal_wake();
+    Ok(0)
 }
 
-/// kill(2)/tgkill(2)：解析目标与信号并发送。pid>0 为目标进程，
-/// pid==0 为调用者所在进程组，pid<0 为进程组或全体进程；sig==0 仅查存在性。
-/// 偏差登记 docs/ostd-contracts.md §4.5。
+/// kill(2)/tkill(2)/tgkill(2)：按凭证与 CAP_KILL 鉴权后向目标发送信号。
+/// pid>0 为目标进程，pid==0 为调用者所在进程组，pid<0 为进程组或全体进程；sig==0 仅查存在性与权限。
 fn kill_or_tgkill(parent: Pid, nr: usize, args: [usize; 6]) -> Result<usize, Errno> {
     let sig_arg = if nr == sysnr::KILL || nr == sysnr::TKILL {
         args[1]
@@ -2301,7 +2349,17 @@ fn kill_or_tgkill(parent: Pid, nr: usize, args: [usize; 6]) -> Result<usize, Err
     }
     let mut locked = REGISTRY.lock();
     let reg = &mut *locked;
-    let sender_tgid = reg.group(parent).map_or(parent, |r| r.pid);
+    let (sender_tgid, sender_sid, caller_pgid, sender_ruid, sender_euid, has_cap_kill) = {
+        let caller = reg.group(parent).ok_or(Errno::NoProcess)?;
+        (
+            caller.pid,
+            caller.sid,
+            caller.pgid,
+            caller.creds.ruid,
+            caller.creds.euid,
+            caller.creds.has_cap(super::CAP_KILL),
+        )
+    };
     let slot = SigInfoSlot {
         // kill(2) 恒 SI_USER(=0)；tkill/tgkill 发内核保留码 SI_TKILL，si_pid 为发送者线程组号。
         code: if nr == sysnr::KILL { 0 } else { SI_TKILL },
@@ -2321,6 +2379,17 @@ fn kill_or_tgkill(parent: Pid, nr: usize, args: [usize; 6]) -> Result<usize, Err
         if reg.records[index].exit.is_some() {
             return Err(Errno::NoProcess);
         }
+        if !can_send_signal(
+            sender_tgid,
+            sender_sid,
+            sender_ruid,
+            sender_euid,
+            has_cap_kill,
+            &reg.records[index],
+            sig,
+        ) {
+            return Err(Errno::Perm);
+        }
         if sig == 0 {
             return Ok(0);
         }
@@ -2337,8 +2406,22 @@ fn kill_or_tgkill(parent: Pid, nr: usize, args: [usize; 6]) -> Result<usize, Err
         }
         let tid = tid as usize;
         let index = reg.group_index(tid).ok_or(Errno::NoProcess)?;
-        if reg.records[index].pid != tgid as usize || reg.thread(tid).is_none() {
+        if reg.records[index].pid != tgid as usize
+            || reg.records[index].exit.is_some()
+            || reg.thread(tid).is_none()
+        {
             return Err(Errno::NoProcess);
+        }
+        if !can_send_signal(
+            sender_tgid,
+            sender_sid,
+            sender_ruid,
+            sender_euid,
+            has_cap_kill,
+            &reg.records[index],
+            sig,
+        ) {
+            return Err(Errno::Perm);
         }
         if sig == 0 {
             return Ok(0);
@@ -2364,6 +2447,17 @@ fn kill_or_tgkill(parent: Pid, nr: usize, args: [usize; 6]) -> Result<usize, Err
             .group_index(target)
             .filter(|i| reg.records[*i].exit.is_none())
             .ok_or(Errno::NoProcess)?;
+        if !can_send_signal(
+            sender_tgid,
+            sender_sid,
+            sender_ruid,
+            sender_euid,
+            has_cap_kill,
+            &reg.records[index],
+            sig,
+        ) {
+            return Err(Errno::Perm);
+        }
         if sig == 0 {
             return Ok(0);
         }
@@ -2376,8 +2470,8 @@ fn kill_or_tgkill(parent: Pid, nr: usize, args: [usize; 6]) -> Result<usize, Err
         reg.records[index].signal.generate(sig as u8, slot, blocked);
         return Ok(0);
     }
-    let caller_pgid = reg.group(parent).map(|r| r.pgid).ok_or(Errno::NoProcess)?;
-    let mut hits = 0usize;
+    let mut permitted = false;
+    let mut denied = false;
     for r in reg.records.iter_mut() {
         if r.exit.is_some() {
             continue;
@@ -2385,12 +2479,24 @@ fn kill_or_tgkill(parent: Pid, nr: usize, args: [usize; 6]) -> Result<usize, Err
         let matched = if pid == 0 {
             r.pgid == caller_pgid
         } else if pid == -1 {
-            r.pid != init && r.pid != parent
+            r.pid != init && r.pid != sender_tgid
         } else {
             r.pgid == -(pid as i64) as usize
         };
         if matched {
-            hits += 1;
+            if !can_send_signal(
+                sender_tgid,
+                sender_sid,
+                sender_ruid,
+                sender_euid,
+                has_cap_kill,
+                r,
+                sig,
+            ) {
+                denied = true;
+                continue;
+            }
+            permitted = true;
             if sig != 0 {
                 let blocked = reg
                     .threads
@@ -2401,10 +2507,12 @@ fn kill_or_tgkill(parent: Pid, nr: usize, args: [usize; 6]) -> Result<usize, Err
             }
         }
     }
-    if hits == 0 {
-        Err(Errno::NoProcess)
-    } else {
+    if permitted {
         Ok(0)
+    } else if denied {
+        Err(Errno::Perm)
+    } else {
+        Err(Errno::NoProcess)
     }
 }
 
@@ -2688,7 +2796,7 @@ fn pidfd_send_signal(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     }
     let mut locked = REGISTRY.lock();
     let reg = &mut *locked;
-    let (caller_tgid, caller_ruid, caller_euid, target_ref, user_info) = {
+    let (caller_tgid, caller_sid, caller_ruid, caller_euid, caller_cap_kill, target_ref, user_info) = {
         let caller = reg.group(parent).ok_or(Errno::NoProcess)?;
         let fs = caller.fs.as_ref().ok_or(Errno::NoProcess)?;
         // Linux pidfd_send_signal 接受 pidfd_open 与 /proc/<pid>（含 /proc/self）目录 FD；
@@ -2710,8 +2818,10 @@ fn pidfd_send_signal(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
         };
         (
             caller.pid,
+            caller.sid,
             caller.creds.ruid,
             caller.creds.euid,
+            caller.creds.has_cap(super::CAP_KILL),
             target_ref,
             user_info,
         )
@@ -2727,14 +2837,15 @@ fn pidfd_send_signal(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     }
     .ok_or(Errno::NoProcess)?;
     let target_pid = reg.records[target_idx].pid;
-    let target_creds = &reg.records[target_idx].creds;
-    let allowed = caller_tgid == target_pid
-        || caller_euid == 0
-        || caller_euid == target_creds.ruid
-        || caller_euid == target_creds.suid
-        || caller_ruid == target_creds.ruid
-        || caller_ruid == target_creds.suid;
-    if !allowed {
+    if !can_send_signal(
+        caller_tgid,
+        caller_sid,
+        caller_ruid,
+        caller_euid,
+        caller_cap_kill,
+        &reg.records[target_idx],
+        sig,
+    ) {
         return Err(Errno::Perm);
     }
     let slot = if let Some(raw) = user_info {
@@ -5018,6 +5129,16 @@ fn tgsigqueueinfo(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     }
     let mut locked = REGISTRY.lock();
     let reg = &mut *locked;
+    let (caller_tgid, caller_sid, caller_ruid, caller_euid, caller_cap_kill) = {
+        let caller = reg.group(parent).ok_or(Errno::NoProcess)?;
+        (
+            caller.pid,
+            caller.sid,
+            caller.creds.ruid,
+            caller.creds.euid,
+            caller.creds.has_cap(super::CAP_KILL),
+        )
+    };
     let Some(t_idx) = reg
         .threads
         .iter()
@@ -5032,6 +5153,17 @@ fn tgsigqueueinfo(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     else {
         return Err(Errno::NoProcess);
     };
+    if !can_send_signal(
+        caller_tgid,
+        caller_sid,
+        caller_ruid,
+        caller_euid,
+        caller_cap_kill,
+        &reg.records[g_idx],
+        sig,
+    ) {
+        return Err(Errno::Perm);
+    }
     if sig == 0 {
         return Ok(0);
     }
