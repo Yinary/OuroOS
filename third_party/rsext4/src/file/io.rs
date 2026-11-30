@@ -45,7 +45,7 @@ pub fn truncate_inode<B: BlockDevice>(
         return Err(Ext4Error::new(Errno::EFBIG));
     }
     let old_size = inode.size();
-    if inode.file_acl() != 0 || inode.i_flags & Ext4Inode::EXT4_HUGE_FILE_FL != 0 {
+    if inode.i_flags & Ext4Inode::EXT4_HUGE_FILE_FL != 0 {
         return Err(Ext4Error::unsupported());
     }
     let extents = inode.have_extend_header_and_use_extend();
@@ -119,7 +119,8 @@ pub fn truncate_inode<B: BlockDevice>(
                 .map(|r| u64::from(r.len))
                 .sum();
             let index_blocks = tree.external_node_blocks(device)?.len() as u64;
-            let sectors = (data_blocks + index_blocks) * (BLOCK_SIZE as u64 / 512);
+            let xattr_blocks = u64::from(inode.file_acl() != 0);
+            let sectors = (data_blocks + index_blocks + xattr_blocks) * (BLOCK_SIZE as u64 / 512);
             inode.i_blocks_lo = sectors as u32;
             inode.l_i_blocks_high = (sectors >> 32) as u16;
         }
@@ -133,8 +134,9 @@ pub fn truncate_inode<B: BlockDevice>(
                 *block = 0;
             }
         }
-        inode.i_blocks_lo = 0;
-        inode.l_i_blocks_high = 0;
+        let xattr_sectors = u64::from(inode.file_acl() != 0) * (BLOCK_SIZE as u64 / 512);
+        inode.i_blocks_lo = xattr_sectors as u32;
+        inode.l_i_blocks_high = (xattr_sectors >> 32) as u16;
     }
     inode.i_size_lo = length as u32;
     inode.i_size_high = (length >> 32) as u32;

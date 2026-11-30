@@ -66,3 +66,7 @@ Cargo 清单移除了随上游测试程序提供的目标。内核默认启用�
 - JBD2 日志自动恢复与两阶段重放（`fs/jbd2-recovery`）：
   1. `jbd2/jbd2.rs` 改为两阶段恢复（Pass 1 顺序扫描完整已提交事务并汇总跨事务 `revoke_map`，遇到未落盘 commit 块或 v3 校验不匹配时安全截断于上一已提交事务边界；Pass 2 按 `seq_le` 跳过被后续事务撤销的块，逐块校验 v3 tag crc32c 后恢复 `JOURNAL_ESCAPE` 并写回 home 块、刷盘并清零 `s_start`）；
   2. `ext4/mount.rs` 在重放与干净挂载路径统一校验 journal 超级块结构、crc32c 校验和及特性白名单，重放完成后重新加载元数据并重新持久化当前可写挂载会话的 `EXT4_FEATURE_INCOMPAT_RECOVER` 标志；只读降级路径放行 `INCOMPAT_RECOVER`（不重放）。
+- Ext4 落盘扩展属性块与用户标志持久化（`fs/ext4-xattr`）：
+  1. 新增 `xattr.rs`，实现标准外部扩展属性块（`i_file_acl`、`EXT4_XATTR_MAGIC=0xEA02_0000`、命名空间索引、条目/块哈希与 `METADATA_CSUM` crc32c 校验、共享块写时复制、`modify_via_journal` 日志写入及 `release_inode_xattr_block` 引用递减回收）；
+  2. 解除 `file/delete.rs`、`file/io.rs`（截断保留 `xattr` 扇区记账）与 `file/rename.rs` 对带外部扩展属性块 inode 的拒绝限制，并在 `free_inode` 中回收外部 xattr 块；
+  3. 提供 `get_inode_user_flags`/`set_inode_user_flags` 将 `FS_IMMUTABLE_FL`/`FS_APPEND_FL` 持久化至盘上 `inode.i_flags`。

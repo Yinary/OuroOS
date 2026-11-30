@@ -159,9 +159,12 @@ pub fn rename_entry<B: BlockDevice>(
         if inode.is_dir() && !is_dir_empty(fs, dev, &mut inode)? {
             return Err(Ext4Error::not_empty());
         }
-        if inode.file_acl() != 0
-            || (inode.blocks_count() != 0 && !inode.have_extend_header_and_use_extend())
-        {
+        let xattr_sectors = if inode.file_acl() == 0 {
+            0
+        } else {
+            (BLOCK_SIZE / 512) as u64
+        };
+        if inode.blocks_count() > xattr_sectors && !inode.have_extend_header_and_use_extend() {
             return Err(Ext4Error::unsupported());
         }
         if inode.i_links_count == 0 {

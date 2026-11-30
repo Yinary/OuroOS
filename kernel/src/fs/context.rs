@@ -1849,7 +1849,7 @@ impl Context {
                 crate::mm::user_access::copy_from_user(space, arg, &mut raw)
                     .map_err(|_| Errno::Fault)?;
                 let flags = u32::from_ne_bytes(raw);
-                fs::xattr::set_inode_flags(*ino, flags);
+                fs::xattr::set_inode_flags(*ino, flags)?;
             }
             return Ok(0);
         }
