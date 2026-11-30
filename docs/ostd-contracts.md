@@ -126,7 +126,7 @@
 | 5 | EscapeReason 有损（用户异常只剩 NoReason） | 已修：vendor 让 `run_user_task` 返回完整 TrapType |
 | 6 | la 无法表达撤 X（无 NX） | 团队决定不实现；translate 报实际权限 |
 | 7 | la 未分类异常在 HAL 层直接 panic | 分类器已修：新增 `TrapType::Unhandled` 交 OS；模拟器/中断见 #9/#10 |
-| 8 | 启动期一处 ptr::add 越界 | 已定位：polyhal 本体 percpu（rv，`percpu/mod.rs:88`）把 VIRT_ADDR_START 当字节偏移，数学正确但技术 UB；不在 vendor 范围，selftest 用 `-Zub-checks=no` 规避 |
+| 8 | 启动期一处 ptr::add 越界 | 已修：vendor `third_party/polyhal/src/components/percpu/mod.rs:88` 改用按位或直映 `(alloc(...) as usize | VIRT_ADDR_START) as *mut u8`，`selftest` 已移除 `-Zub-checks=no` 并启用完整 Rust UB 检查 |
 | 9 | la 非对齐模拟内部 panic / 裸用户访存 | 已修：HAL 只报告 BADV；OS 经用户地址空间权限校验后模拟原整数指令范围，失败终止用户任务 |
 | 10 | la 未知中断在 HAL 层 panic | 已修：返回 `TrapType::Irq` 交 OS；实际外设 IRQ 的应答与屏蔽仍待驱动接入 |
 | 11 | rv 未知 cause unwrap 与 LoadFault 地址特判 panic | 已修：未知 cause 报 `Unhandled`；LoadFault 统一作为用户或内核页错误交 OS 判来源 |
@@ -141,7 +141,7 @@ polyhal 与 polyhal-trap 0.4.0 整 crate vendor 至 `third_party/polyhal`
 polyhal-boot 仍走 crates.io。polyhal-trap 的补丁：#5 TrapType 直达、
 #7 Unhandled 转交、la `from_user` 补齐、la 非对齐事件交 OS 安全模拟、
 完整 FP 现场与显式用户返回状态、用户断点保留故障 PC。polyhal 的补丁：
-#13 rv 时钟频率读设备树。清单与升级回归见各目录 README；不得直接编辑
+#13 rv 时钟频率读设备树、#8 percpu 直映 `ptr::add` UB 修复。清单与升级回归见各目录 README；不得直接编辑
 `~/.cargo/registry`。上游 PR（MIT）待提。
 
 ## 3. task 契约
@@ -248,15 +248,14 @@ try_lock 失败即报告“持锁跨调度”。
 | 项 | 状态 |
 |---|---|
 | #5/#7 分类器 | vendor 已修；模拟器内部/未知中断见 §2 #9/#10 |
-| #8 polyhal percpu | 未修；selftest 用 `-Zub-checks=no` |
+| #8 polyhal percpu | 已修：vendor 修复直映指针算术，`selftest` 已移除 `-Zub-checks=no` |
 | la idle | 自旋等钟；Deadline 依赖硬件时钟读数，不阻塞正确性。取舍，理由待补，见 §4.4 |
 | 进程间输出交错 | 时间片在两次 `write` 之间到期时让出，另一进程的输出会插入同一行。basic 的 `test_pipe` 自带 `printf` 一行发三次 `write`，判分要求整行完整，本机出现率约 6%，每次少 3 分。暂不处理 |
 
 | 欠账 | 现状 / 计划 |
 |---|---|
 | pipe/子进程唤醒的精确订阅 | 单管道阻塞读写已改为按管道实例号定向唤醒（`WaitReason::PipeId`，16 槽无锁原子队列，槽满退回全局广播）；`ppoll`/`pselect6`、套接字与子进程退出仍用宽松匹配 + Mesa 重执行，新增状态变化须补 `request_pipe_wake`/`request_pipe_id_wake` |
-| 锁序图 | lockdep 式环检测 |
-| polyhal 本体 vendor | 修 #8；la idle 封装 |
+| polyhal 本体 vendor | la idle 封装（#8 已修） |
 
 **非目标：SMP/多核不做。** 单核下保留 !Send/LocalSpace、percpu、
 全量 TLB flush 等不变量。若重开多核，须重审 TLB shootdown、调度器
@@ -585,7 +584,7 @@ restart_syscall(219) 精确重启。
 | 入口 | 内容 |
 |---|---|
 | `make run-rv` / `make run-la` | 默认以 release 内核无盘启动 QEMU，运行七个演示任务（kthread A/B、hello、sched×2、check、ill）；官方原盘判分见下方 test 入口 |
-| `make selftest-rv` / `make selftest-la` | 构建 selftest 内核；启动该产物时启用 debug 断言、lock_debug、LOG=info 及额外 OOM 注入；polyhal #8 需 `-Zub-checks=no` |
+| `make selftest-rv` / `make selftest-la` | 构建 selftest 内核；启动该产物时启用 debug 断言、完整 Rust UB 检查、lock_debug（含运行时锁序环检测）、LOG=info 及动态堆/OOM 注入自检 |
 | `make test-rv` / `make test-la` | 官方原盘八组验收（basic/busybox/lua/libcbench × musl/glibc）：官方 QEMU 命令、原版 judge 判分、每轮干净盘副本；`make test-setup` 准备评测器与原盘 |
 | `tests/file_mapping.rs` | 用仓库固定的 Rust 执行 `rustc --edition=2021 --test tests/file_mapping.rs -o /tmp/ouro-file-mapping && /tmp/ouro-file-mapping`，覆盖缓存写回失败、重试与引用释放。 |
 | `tests/fs_stat.py --metadata` | `make all` 后执行 `python3 tests/fs_stat.py --metadata --output target/fs-validation/metadata`，验证双架构 128/256 字节 inode 的创建掩码、fork/exec、NOW/OMIT、FD/链接时间更新与落盘；只读版本先构建相应 feature，添加 --readonly 并指定独立输出目录，结束后恢复默认内核 |

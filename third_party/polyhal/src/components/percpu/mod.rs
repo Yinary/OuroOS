@@ -85,7 +85,9 @@ pub fn set_local_thread_pointer(cpu_id: usize) {
     // Get initial per-CPU data area
     let alloc_size = __stop_percpu as usize - __start_percpu as usize + PERCPU_RESERVED;
     // Alloc PerCPU Area
-    let dst = unsafe { crate::mem::alloc(alloc_size).add(VIRT_ADDR_START) };
+    // OuroOS patch: 物理地址经按位或映射到内核直映区，避免将高半区 VIRT_ADDR_START
+    // 传入 ptr::add 触发 isize::MAX 越界与跨对象回绕 UB（docs/ostd-contracts.md §2.2 #8）。
+    let dst = (unsafe { crate::mem::alloc(alloc_size) as usize } | VIRT_ADDR_START) as *mut u8;
 
     let tp = percpu_area_init(cpu_id, unsafe { dst.add(PERCPU_RESERVED) });
     unsafe {
