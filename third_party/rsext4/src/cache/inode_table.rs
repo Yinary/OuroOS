@@ -173,7 +173,7 @@ impl InodeCache {
         let inode_size = self.inode_size;
         // Use a local buffer to avoid the BlockDev single-block buffer,
         // which is shared mutable state that would serialize concurrent reads.
-        let mut buf = alloc::vec![0u8; crate::config::BLOCK_SIZE];
+        let mut buf = crate::error::try_vec_zeroed(crate::config::BLOCK_SIZE)?;
         block_dev.read_blocks(&mut buf, block_num, 1)?;
 
         if offset + inode_size > buf.len() {
@@ -514,7 +514,7 @@ impl InodeCache {
         offset: usize,
         data: &[u8],
     ) -> Ext4Result<()> {
-        let mut buf = alloc::vec![0u8; crate::config::BLOCK_SIZE];
+        let mut buf = crate::error::try_vec_zeroed(crate::config::BLOCK_SIZE)?;
         block_dev.read_blocks(&mut buf, block_num, 1)?;
         let end = offset
             .checked_add(data.len())
@@ -535,7 +535,7 @@ impl InodeCache {
         while idx < dirty_inodes.len() {
             let (_, _, block_num, ..) = dirty_inodes[idx];
 
-            let mut buf = alloc::vec![0u8; crate::config::BLOCK_SIZE];
+            let mut buf = crate::error::try_vec_zeroed(crate::config::BLOCK_SIZE)?;
             block_dev.read_blocks(&mut buf, block_num, 1)?;
 
             while idx < dirty_inodes.len() && dirty_inodes[idx].2 == block_num {

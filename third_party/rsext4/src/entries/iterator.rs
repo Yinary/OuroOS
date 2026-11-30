@@ -24,7 +24,12 @@ impl<'a> Ext4DirEntryInfo<'a> {
         let name_len = data[6] as usize;
         let file_type = data[7];
 
-        if rec_len < 8 || name_len > 255 || data.len() < 8 + name_len {
+        if rec_len < 8
+            || (rec_len & 3) != 0
+            || name_len > 255
+            || (rec_len as usize) < 8 + name_len
+            || data.len() < 8 + name_len
+        {
             return None;
         }
 
@@ -77,7 +82,7 @@ impl<'a> Iterator for DirEntryIterator<'a> {
             }
 
             let rec_len = u16::from_le_bytes([remaining[4], remaining[5]]);
-            if rec_len < 8 || rec_len as usize > remaining.len() {
+            if rec_len < 8 || (rec_len & 3) != 0 || rec_len as usize > remaining.len() {
                 return None;
             }
 

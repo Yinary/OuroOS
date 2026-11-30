@@ -259,6 +259,8 @@ pub fn get_file_inode<B: BlockDevice>(
                             "dir block checksum mismatch: ino={} blk_idx={} phys={}",
                             current_ino_num, idx, phys.1
                         );
+                        // OuroOS patch: 线性目录块校验和失败时拒绝继续解析。
+                        return Err(Ext4Error::corrupted());
                     }
 
                     if let Some(entry) = classic_dir::find_entry(block_data, target)

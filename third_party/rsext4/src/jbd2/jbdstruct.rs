@@ -1,9 +1,29 @@
 //! Core JBD2 on-disk and in-memory data structures.
 
 use alloc::{boxed::Box, vec::Vec};
-use core::convert::TryInto;
 
 use crate::{bmalloc::AbsoluteBN, config::*, endian::*};
+
+#[inline]
+fn be_u16(bytes: &[u8], off: usize) -> u16 {
+    bytes
+        .get(off..off + 2)
+        .map_or(0, |s| u16::from_be_bytes([s[0], s[1]]))
+}
+
+#[inline]
+fn be_u32(bytes: &[u8], off: usize) -> u32 {
+    bytes
+        .get(off..off + 4)
+        .map_or(0, |s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+#[inline]
+fn be_u64(bytes: &[u8], off: usize) -> u64 {
+    bytes.get(off..off + 8).map_or(0, |s| {
+        u64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+    })
+}
 pub const JOURNAL_FILE_INODE: u64 = 8;
 /// ext4 reserves inode 8 for the journal file.
 pub const JBD2_MAGIC: u32 = 0xC03B_3998u32; // jbd2 magic number (on-disk big-endian)
@@ -56,9 +76,9 @@ impl Default for JournalHeaderS {
 
 impl DiskFormat for JournalHeaderS {
     fn from_disk_bytes(bytes: &[u8]) -> Self {
-        let h_magic = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
-        let h_blocktype = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
-        let h_sequence = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
+        let h_magic = be_u32(bytes, 0);
+        let h_blocktype = be_u32(bytes, 4);
+        let h_sequence = be_u32(bytes, 8);
         JournalHeaderS {
             h_magic,
             h_blocktype,
@@ -143,43 +163,49 @@ impl Default for JournalSuperBllockS {
 impl DiskFormat for JournalSuperBllockS {
     fn from_disk_bytes(bytes: &[u8]) -> Self {
         // expect 1024 bytes
-        let s_header = JournalHeaderS::from_disk_bytes(&bytes[0..12]);
+        let s_header = JournalHeaderS::from_disk_bytes(bytes.get(0..12).unwrap_or(&[]));
 
-        let s_blocksize = u32::from_be_bytes(bytes[12..16].try_into().unwrap());
-        let s_maxlen = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
-        let s_first = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+        let s_blocksize = be_u32(bytes, 12);
+        let s_maxlen = be_u32(bytes, 16);
+        let s_first = be_u32(bytes, 20);
 
-        let s_sequence = u32::from_be_bytes(bytes[24..28].try_into().unwrap());
-        let s_start = u32::from_be_bytes(bytes[28..32].try_into().unwrap());
-        let s_errno = u32::from_be_bytes(bytes[32..36].try_into().unwrap());
+        let s_sequence = be_u32(bytes, 24);
+        let s_start = be_u32(bytes, 28);
+        let s_errno = be_u32(bytes, 32);
 
-        let s_feature_compat = u32::from_be_bytes(bytes[36..40].try_into().unwrap());
-        let s_feature_incompat = u32::from_be_bytes(bytes[40..44].try_into().unwrap());
-        let s_feature_ro_compat = u32::from_be_bytes(bytes[44..48].try_into().unwrap());
+        let s_feature_compat = be_u32(bytes, 36);
+        let s_feature_incompat = be_u32(bytes, 40);
+        let s_feature_ro_compat = be_u32(bytes, 44);
 
         let mut s_uuid = [0u8; 16];
-        s_uuid.copy_from_slice(&bytes[48..64]);
+        if let Some(src) = bytes.get(48..64) {
+            s_uuid.copy_from_slice(src);
+        }
 
-        let s_nr_users = u32::from_be_bytes(bytes[64..68].try_into().unwrap());
-        let s_dynsuper = u32::from_be_bytes(bytes[68..72].try_into().unwrap());
-        let s_max_transaction = u32::from_be_bytes(bytes[72..76].try_into().unwrap());
-        let s_max_trans_data = u32::from_be_bytes(bytes[76..80].try_into().unwrap());
+        let s_nr_users = be_u32(bytes, 64);
+        let s_dynsuper = be_u32(bytes, 68);
+        let s_max_transaction = be_u32(bytes, 72);
+        let s_max_trans_data = be_u32(bytes, 76);
 
-        let s_checksum_type = bytes[80];
+        let s_checksum_type = bytes.get(80).copied().unwrap_or(0);
         let mut s_padding2 = [0u8; 3];
-        s_padding2.copy_from_slice(&bytes[81..84]);
+        if let Some(src) = bytes.get(81..84) {
+            s_padding2.copy_from_slice(src);
+        }
 
         let mut s_padding = [0u32; 42];
         let mut off = 84usize;
         for elem in &mut s_padding {
-            *elem = u32::from_be_bytes(bytes[off..off + 4].try_into().unwrap());
+            *elem = be_u32(bytes, off);
             off += 4;
         }
 
-        let s_checksum = u32::from_be_bytes(bytes[0xFC..0x100].try_into().unwrap());
+        let s_checksum = be_u32(bytes, 0xFC);
 
         let mut s_users = [0u8; 16 * 48];
-        s_users.copy_from_slice(&bytes[0x100..0x100 + 16 * 48]);
+        if let Some(src) = bytes.get(0x100..0x100 + 16 * 48) {
+            s_users.copy_from_slice(src);
+        }
 
         JournalSuperBllockS {
             s_header,
@@ -255,9 +281,9 @@ pub struct JournalBlockTagS {
 
 impl DiskFormat for JournalBlockTagS {
     fn from_disk_bytes(bytes: &[u8]) -> Self {
-        let t_blocknr = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
-        let t_checksum = u16::from_be_bytes(bytes[4..6].try_into().unwrap());
-        let t_flags = u16::from_be_bytes(bytes[6..8].try_into().unwrap());
+        let t_blocknr = be_u32(bytes, 0);
+        let t_checksum = be_u16(bytes, 4);
+        let t_flags = be_u16(bytes, 6);
         JournalBlockTagS {
             t_blocknr,
             t_checksum,
@@ -285,10 +311,10 @@ pub struct JournalBlockTag3S {
 
 impl DiskFormat for JournalBlockTag3S {
     fn from_disk_bytes(bytes: &[u8]) -> Self {
-        let t_blocknr = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
-        let t_flags = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
-        let t_blocknr_high = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
-        let t_checksum = u32::from_be_bytes(bytes[12..16].try_into().unwrap());
+        let t_blocknr = be_u32(bytes, 0);
+        let t_flags = be_u32(bytes, 4);
+        let t_blocknr_high = be_u32(bytes, 8);
+        let t_checksum = be_u32(bytes, 12);
         JournalBlockTag3S {
             t_blocknr,
             t_flags,
@@ -313,7 +339,7 @@ pub struct Jbd2JournalBlockTail {
 
 impl DiskFormat for Jbd2JournalBlockTail {
     fn from_disk_bytes(bytes: &[u8]) -> Self {
-        let t_checksum = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
+        let t_checksum = be_u32(bytes, 0);
         Jbd2JournalBlockTail { t_checksum }
     }
 
@@ -333,8 +359,8 @@ pub struct Jbd2JournalRevokeHeadS {
 
 impl DiskFormat for Jbd2JournalRevokeHeadS {
     fn from_disk_bytes(bytes: &[u8]) -> Self {
-        let r_header = JournalHeaderS::from_disk_bytes(&bytes[0..12]);
-        let r_count = u32::from_be_bytes(bytes[12..16].try_into().unwrap());
+        let r_header = JournalHeaderS::from_disk_bytes(bytes.get(0..12).unwrap_or(&[]));
+        let r_count = be_u32(bytes, 12);
         Jbd2JournalRevokeHeadS { r_header, r_count }
     }
 
@@ -352,7 +378,7 @@ pub struct Jbd2JournalRevokeTail {
 
 impl DiskFormat for Jbd2JournalRevokeTail {
     fn from_disk_bytes(bytes: &[u8]) -> Self {
-        let r_checksum = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
+        let r_checksum = be_u32(bytes, 0);
         Jbd2JournalRevokeTail { r_checksum }
     }
 
@@ -376,21 +402,23 @@ pub struct CommitHeader {
 
 impl DiskFormat for CommitHeader {
     fn from_disk_bytes(bytes: &[u8]) -> Self {
-        let h_header = JournalHeaderS::from_disk_bytes(&bytes[0..12]);
-        let h_chksum_type = bytes[12];
-        let h_chksum_size = bytes[13];
+        let h_header = JournalHeaderS::from_disk_bytes(bytes.get(0..12).unwrap_or(&[]));
+        let h_chksum_type = bytes.get(12).copied().unwrap_or(0);
+        let h_chksum_size = bytes.get(13).copied().unwrap_or(0);
         let mut h_padding = [0u8; 2];
-        h_padding.copy_from_slice(&bytes[14..16]);
+        if let Some(src) = bytes.get(14..16) {
+            h_padding.copy_from_slice(src);
+        }
 
         let mut h_chksum = [0u32; 8];
         let mut off = 16usize;
         for elem in &mut h_chksum {
-            *elem = u32::from_be_bytes(bytes[off..off + 4].try_into().unwrap());
+            *elem = be_u32(bytes, off);
             off += 4;
         }
 
-        let h_commit_sec = u64::from_be_bytes(bytes[48..56].try_into().unwrap());
-        let h_commit_nsec = u32::from_be_bytes(bytes[56..60].try_into().unwrap());
+        let h_commit_sec = be_u64(bytes, 48);
+        let h_commit_nsec = be_u32(bytes, 56);
 
         CommitHeader {
             h_header,

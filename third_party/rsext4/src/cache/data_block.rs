@@ -89,7 +89,7 @@ impl DataBlockCache {
         block_dev: &mut Jbd2Dev<B>,
         block_num: AbsoluteBN,
     ) -> Ext4Result<Vec<u8>> {
-        let mut buf = alloc::vec![0u8; self.block_size];
+        let mut buf = crate::error::try_vec_zeroed(self.block_size)?;
         block_dev.read_blocks(&mut buf, block_num, 1)?;
         Ok(buf)
     }
@@ -301,7 +301,7 @@ impl DataBlockCache {
             _ => None,
         };
 
-        let data = alloc::vec![0u8; inner.block_size];
+        let data = crate::error::try_vec_zeroed(inner.block_size)?;
         let mut cached = CachedBlock::new(data, block_num);
         cached.dirty = true;
 
@@ -622,7 +622,7 @@ impl DataBlockCache {
                 .get_mut(&block_num)
                 .ok_or(Ext4Error::corrupted())?;
             f(&mut cached.data);
-            let mut snapshot = alloc::vec::Vec::with_capacity(BLOCK_SIZE);
+            let mut snapshot = crate::error::try_vec_with_capacity(BLOCK_SIZE)?;
             snapshot.extend_from_slice(&cached.data[..]);
             snapshot
         };
@@ -705,7 +705,7 @@ impl DataBlockCache {
         if data.len() == block_size {
             return block_dev.write_blocks(data, block_num, 1, false);
         }
-        let mut buf = alloc::vec![0u8; block_size];
+        let mut buf = crate::error::try_vec_zeroed(block_size)?;
         block_dev.read_blocks(&mut buf, block_num, 1)?;
         let len = core::cmp::min(data.len(), block_size);
         buf[..len].copy_from_slice(&data[..len]);

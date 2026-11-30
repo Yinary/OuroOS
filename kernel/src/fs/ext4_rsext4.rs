@@ -310,6 +310,7 @@ fn error(err: Ext4Error) -> Errno {
         Ext4Errno::ENOSPC => Errno::NoSpace,
         Ext4Errno::EEXIST => Errno::Exists,
         Ext4Errno::ENOTEMPTY => Errno::NotEmpty,
+        Ext4Errno::EBUSY => Errno::Busy,
         Ext4Errno::EMLINK => Errno::TooManyLinks,
         Ext4Errno::ENAMETOOLONG => Errno::NameTooLong,
         Ext4Errno::EFBIG => Errno::FileTooBig,

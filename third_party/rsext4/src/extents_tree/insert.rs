@@ -317,8 +317,10 @@ impl<'a> ExtentTree<'a> {
                 // Bubble the right node's first logical block and physical block
                 // up to the parent.
                 let split_key = match &right_node {
-                    ExtentNode::Leaf { entries, .. } => entries[0].ee_block,
-                    _ => unreachable!(),
+                    ExtentNode::Leaf { entries, .. } => {
+                        entries.first().ok_or_else(Ext4Error::corrupted)?.ee_block
+                    }
+                    _ => return Err(Ext4Error::corrupted()),
                 };
 
                 Ok(Some(SplitInfo {
@@ -447,8 +449,10 @@ impl<'a> ExtentTree<'a> {
 
                     // Bubble the new right child up to the parent.
                     let split_key = match &right_node {
-                        ExtentNode::Index { entries, .. } => entries[0].ei_block,
-                        _ => unreachable!(),
+                        ExtentNode::Index { entries, .. } => {
+                            entries.first().ok_or_else(Ext4Error::corrupted)?.ei_block
+                        }
+                        _ => return Err(Ext4Error::corrupted()),
                     };
 
                     Ok(Some(SplitInfo {

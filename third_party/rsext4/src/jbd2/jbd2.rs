@@ -1,6 +1,6 @@
 //! JBD2 transaction commit and replay logic.
 
-use alloc::{collections::BTreeSet, vec, vec::Vec};
+use alloc::{collections::BTreeSet, vec::Vec};
 
 use log::{debug, info, warn};
 
@@ -198,11 +198,10 @@ impl JBD2DEVSYSTEM {
                         );
                         return None;
                     }
-                    block_high = u32::from_be_bytes(
-                        desc_buf[off..off + JBD2_TAG_BLOCKNR_HIGH_SIZE]
-                            .try_into()
-                            .unwrap(),
-                    );
+                    let raw_hi: [u8; 4] = desc_buf[off..off + JBD2_TAG_BLOCKNR_HIGH_SIZE]
+                        .try_into()
+                        .ok()?;
+                    block_high = u32::from_be_bytes(raw_hi);
                     off += JBD2_TAG_BLOCKNR_HIGH_SIZE;
                 }
 
@@ -277,11 +276,11 @@ impl JBD2DEVSYSTEM {
             }
 
             let block = if entry_size == 8 {
-                u64::from_be_bytes(revoke_buf[off..off + 8].try_into().unwrap())
+                let raw: [u8; 8] = revoke_buf[off..off + 8].try_into().ok()?;
+                u64::from_be_bytes(raw)
             } else {
-                u64::from(u32::from_be_bytes(
-                    revoke_buf[off..off + 4].try_into().unwrap(),
-                ))
+                let raw: [u8; 4] = revoke_buf[off..off + 4].try_into().ok()?;
+                u64::from(u32::from_be_bytes(raw))
             };
             blocks.push(AbsoluteBN::new(block));
             off += entry_size;
@@ -722,7 +721,9 @@ impl JBD2DEVSYSTEM {
                     while pos < committed.len() {
                         let run_start = pos;
                         let mut run_end = pos + 1;
+                        const MAX_REPLAY_RUN_BLOCKS: usize = 16;
                         while run_end < committed.len()
+                            && run_end - run_start < MAX_REPLAY_RUN_BLOCKS
                             && committed[run_end].2.raw()
                                 == committed[run_end - 1].2.raw().saturating_add(1)
                         {
@@ -731,7 +732,13 @@ impl JBD2DEVSYSTEM {
 
                         let run_len = run_end - run_start;
                         let first_journal = committed[run_start].2;
-                        let mut data = vec![0u8; run_len * BLOCK_SIZE];
+                        let Ok(mut data) = crate::error::try_vec_zeroed(run_len * BLOCK_SIZE)
+                        else {
+                            return ReplayScan::Incomplete {
+                                restart_rel: start_rel,
+                                records,
+                            };
+                        };
                         if let Err(e) = block_dev.read(&mut data, first_journal, run_len as u32) {
                             debug!(
                                 "[JBD2 replay] read committed meta run failed: start_idx={} \
@@ -975,20 +982,19 @@ impl JBD2DEVSYSTEM {
 
 /// Debug helper that dumps the journal inode and journal superblock.
 pub fn dump_journal_inode<B: BlockDevice>(fs: &mut Ext4FileSystem, block_dev: &mut Jbd2Dev<B>) {
-    let journal_ino = InodeNumber::new(8).expect("valid journal inode number");
-    let mut indo = fs
-        .get_inode_by_num(block_dev, journal_ino)
-        .expect("journal");
-    let datablock = resolve_inode_block(block_dev, &mut indo, 0)
-        .unwrap()
-        .unwrap();
-    let journal_data = fs
-        .datablock_cache
-        .get_or_load(block_dev, datablock)
-        .unwrap()
-        .data
-        .clone();
-    let sb = JournalSuperBllockS::from_disk_bytes(&journal_data);
+    let Ok(journal_ino) = InodeNumber::new(8) else {
+        return;
+    };
+    let Ok(mut indo) = fs.get_inode_by_num(block_dev, journal_ino) else {
+        return;
+    };
+    let Ok(Some(datablock)) = resolve_inode_block(block_dev, &mut indo, 0) else {
+        return;
+    };
+    let Ok(cached) = fs.datablock_cache.get_or_load(block_dev, datablock) else {
+        return;
+    };
+    let sb = JournalSuperBllockS::from_disk_bytes(&cached.data);
     debug!("Journal Superblock:{sb:?}");
     debug!("Journal Inode:{indo:?}");
 }
