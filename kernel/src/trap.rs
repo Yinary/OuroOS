@@ -123,7 +123,7 @@ fn kernel_interrupt(ctx: &mut TrapFrame, trap_type: TrapType) {
         }
         TrapType::SysCall | TrapType::Absorbed | TrapType::Unknown => {}
         TrapType::Irq(_) | TrapType::SupervisorExternal => {
-            log::warn!("unhandled irq: {:?}", trap_type);
+            crate::hal::irq::dispatch_external();
         }
         TrapType::StorePageFault(_)
         | TrapType::LoadPageFault(_)

@@ -228,6 +228,9 @@ unsafe fn init_rv() {
         0x1000_0000,
         V | R | W | A | D | G,
     );
+    for pa in [0x0c00_0000, 0x0c20_0000] {
+        write_leaf(&io_l1, pa >> 21, pa, V | R | W | A | D | G);
+    }
     write_table(&root, 256, io_l1.raw());
 
     // 切换前软件走表自检
@@ -265,6 +268,9 @@ unsafe fn init_rv() {
     }
     // 大页区、MMIO 与无效区
     check(ram_top - PAGE_SIZE, V | R | W | A | D | G);
+    for pa in [0x0c00_0000, 0x0c20_0000] {
+        check(pa, V | R | W | A | D | G);
+    }
     check(0x1000_0000, V | R | W | A | D | G); // MMIO
     check(RV_GOLDFISH_RTC_PA, V | R | W | A | D | G); // Goldfish RTC
     assert_eq!(leaf_at(root, va(0)), None); // 直映物理零页不映射
