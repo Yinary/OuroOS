@@ -86,14 +86,44 @@ fn read_leaf(page: usize) -> usize {
 }
 
 /// 将窗口 VA（或普通直映 VA）转换为 DMA 物理地址；调用方保证缓冲存活且物理连续。
-pub(crate) fn dma_address(va: usize) -> usize {
-    if !(WINDOW_BASE..WINDOW_BASE + WINDOW_SIZE).contains(&va) {
-        return va & !VIRT_ADDR_START;
+pub(crate) fn contiguous_dma(va: usize, len: usize) -> Option<usize> {
+    let end = va.checked_add(len.checked_sub(1)?)?;
+    let window = WINDOW_BASE..WINDOW_BASE + WINDOW_SIZE;
+    if !window.contains(&va) {
+        return (va >= VIRT_ADDR_START && !(va < WINDOW_BASE && end >= WINDOW_BASE))
+            .then_some(va & !VIRT_ADDR_START);
     }
-    // guard 页叶项为 0，断言拦截栈边界外的 DMA。
-    let pte = read_leaf((va - WINDOW_BASE) / PAGE_SIZE);
-    assert_ne!(pte, 0, "DMA outside a live stack page");
-    arch::address(pte).raw() + va % PAGE_SIZE
+    if !window.contains(&end) {
+        return None;
+    }
+    let first = (va - WINDOW_BASE) / PAGE_SIZE;
+    let last = (end - WINDOW_BASE) / PAGE_SIZE;
+    let pte = read_leaf(first);
+    if pte == 0 {
+        return None;
+    }
+    let base = arch::address(pte).raw();
+    for index in first + 1..=last {
+        let pte = read_leaf(index);
+        if pte == 0 || arch::address(pte).raw() != base + (index - first) * PAGE_SIZE {
+            return None;
+        }
+    }
+    Some(base + va % PAGE_SIZE)
+}
+
+#[cfg(debug_assertions)]
+/// 在从未运行的独占栈槽中颠倒两个栈页，验证跨物理段的中转路径。
+pub(crate) fn with_fragmented_test_buffer(f: impl FnOnce(&mut [u8])) {
+    let stack = KernelStack::new(2).unwrap();
+    let i = stack.slot + 1;
+    let (a, b) = (read_leaf(i), read_leaf(i + 1));
+    set_leaf(i, b);
+    set_leaf(i + 1, a);
+    let boundary = stack.top() - PAGE_SIZE;
+    arch::flush_tlb_range(boundary - PAGE_SIZE, 2);
+    // SAFETY: 此槽从未交给调度器，512 字节全在上述两个独占页内；Drop 将撤销两个叶项。
+    f(unsafe { core::slice::from_raw_parts_mut((boundary - 256) as *mut u8, 512) });
 }
 
 /// 建立共享窗口页表与内核根表项；须在第一个地址空间/内核栈之前调用。
