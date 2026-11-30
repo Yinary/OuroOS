@@ -8,9 +8,8 @@ use alloc::{
     vec::Vec,
 };
 use core::time::Duration;
-use spin::Mutex;
 
-use crate::syscall::Errno;
+use crate::{sync::DebugMutex, syscall::Errno};
 
 pub const AF_UNSPEC: u16 = 0;
 pub const AF_UNIX: u16 = 1;
@@ -496,7 +495,7 @@ impl NetState {
     }
 }
 
-static NET: Mutex<NetState> = Mutex::new(NetState::new());
+static NET: DebugMutex<NetState> = DebugMutex::new("NET", NetState::new());
 
 /// 创建新的 AF_INET 套接字。
 pub fn create(sock_type: SockType) -> Result<SocketId, Errno> {

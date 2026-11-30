@@ -471,13 +471,13 @@ restart_syscall(219) 精确重启。
 | 项 | 约定 |
 |---|---|
 | 前提 | 任务时代内核态关中断；单核无合法持锁等待；lock_debug 下 try_lock 失败即报告 bug |
-| 检查 | DebugMutex 的 percpu 持锁深度及切换入口零深度检查始终启用；lock_debug 额外跟踪锁名/获取点（`#[track_caller]`） |
-| 锁序 | SCHED→FRAME；REGISTRY→{FRAME, EXIT_REPORTS, PROC_TABLE, UTS_NAMES, SHM_TABLE, MSG_TABLE, SEM_TABLE, 打开文件 Handle, ROOT/MOUNTS/PAGES, NET}；Handle→{ROOT, MOUNTS, PAGES, NET}；PAGES→{ROOT, MOUNTS}；ROOT/MOUNTS→DISKS；SCHED→REGISTRY（信号唤醒 drain 与到期 ITIMER_REAL 触发的唯一嵌套方向，反向路径已核查不存在） |
-| 反向 | 任何路径不得反向持有；fs/drivers 的 `spin::Mutex` 不受 DebugMutex 深度检查保护 |
+| 检查 | DebugMutex 的 percpu 持锁深度及切换入口零深度检查始终启用；`lock_debug` 档额外启用零堆分配运行时锁序环检测（Lockdep，维护 64 锁类邻接位图与传递闭包，O(1) 热路径校验、检测同锁类重入与任意长度锁序环并还原最短环路，支持非 LIFO 交错释放）及持锁栈/获取点/持有者 id 报告，并在启动期运行隔离自检 |
+| 锁序 | SCHED→FRAME；REGISTRY→{FRAME, EXIT_REPORTS, PROC_TABLE, UTS_NAMES, SHM_TABLE, MSG_TABLE, SEM_TABLE, MQUEUES, MEMFDS, DEVICE_NODES, FILE_LOCKS, 打开文件 Handle, ROOT/FAT_MOUNTS/EXT2_MOUNTS/PAGES, NET}；Handle→{ROOT, FAT_MOUNTS, EXT2_MOUNTS, PAGES, NET}；PAGES→{ROOT, FAT_MOUNTS, EXT2_MOUNTS}；ROOT/FAT_MOUNTS/EXT2_MOUNTS→DISKS；SCHED→{REGISTRY, PROC_TABLE}（信号唤醒 drain、到期定时器触发与阻塞态同步的唯一嵌套方向，反向路径已核查不存在） |
+| 反向 | 任何路径不得反向持有；上述 18 把核心全局锁全部受 `DebugMutex` 深度检查与 `lock_debug` 运行时环检测保护（仅极底层帧分配器与每对象 `Handle` 等细粒度锁保留 `spin::Mutex`） |
 | 唤醒 | 事件方不直接取 SCHED；用无锁原子标志，在调度边界消费。futex 的唤醒与重排队在注册表锁外按锁内算好的键执行 |
 | 锁外析构 | 退出路径的 space/fs Drop 在 REGISTRY 锁外完成；exec 目前是例外 |
-| 已知缺口 | 持有者 id 只更新不报告；dispatch 持 REGISTRY 做磁盘 I/O；exec 在 REGISTRY 锁内析构旧空间 |
-| 欠账 | 锁序图（lockdep 式环检测）；SMP 化时全面重审 |
+| 已知缺口 | dispatch 持 REGISTRY 做磁盘 I/O；exec 在 REGISTRY 锁内析构旧空间 |
+| 欠账 | SMP 化时全面重审 |
 
 ## 6. fs 与块设备
 

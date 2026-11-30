@@ -97,6 +97,7 @@ fn rust_main(hartid: usize) {
     };
 
     // 孵化用户任务。
+    sync::self_test();
     task::init();
     let disk_init = if user_images::TEST_ELF.is_empty() {
         fs::context::Context::new()

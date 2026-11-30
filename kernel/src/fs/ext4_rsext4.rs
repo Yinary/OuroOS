@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::block_cache::BlockCache;
-use crate::{drivers, syscall::Errno};
+use crate::{drivers, sync::DebugMutex, syscall::Errno};
 use alloc::{string::String, vec::Vec};
 use rsext4::{
     bmalloc::{AbsoluteBN, InodeNumber},
@@ -11,9 +11,8 @@ use rsext4::{
     BlockDevice, Ext4Error, Ext4FileSystem, Ext4Result, Ext4Timestamp, Jbd2Dev, MountOptions,
     BLOCK_SIZE,
 };
-use spin::Mutex;
 
-static ROOT: Mutex<Option<Volume>> = Mutex::new(None);
+static ROOT: DebugMutex<Option<Volume>> = DebugMutex::new("ROOT", None);
 const WRITABLE: bool = !cfg!(feature = "rsext4-readonly");
 
 struct Partition {

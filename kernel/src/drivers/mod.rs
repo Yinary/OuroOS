@@ -1,11 +1,10 @@
 //! VirtIO 块设备与物理 DMA 适配；两个平台的总线枚举集中在此。
 //! 使用 virtio-drivers 0.7.5（MIT），来源见 docs/third-party.md。
 pub mod rtc;
-use crate::mm::frame;
+use crate::{mm::frame, sync::DebugMutex};
 use alloc::vec::Vec;
 use core::ptr::NonNull;
 use polyhal::{consts::VIRT_ADDR_START, PhysAddr};
-use spin::Mutex;
 use virtio_drivers::{device::blk::VirtIOBlk, BufferDirection, Hal};
 
 // 平台总线不同，仅驱动边界选择传输类型。
@@ -14,7 +13,7 @@ type Bus = virtio_drivers::transport::mmio::MmioTransport;
 #[cfg(target_arch = "loongarch64")]
 type Bus = virtio_drivers::transport::pci::PciTransport;
 type Disk = VirtIOBlk<Dma, Bus>;
-static DISKS: Mutex<Vec<Disk>> = Mutex::new(Vec::new());
+static DISKS: DebugMutex<Vec<Disk>> = DebugMutex::new("DISKS", Vec::new());
 
 /// 块层错误：设备不存在、范围非法、内存不足或设备 I/O 失败。
 #[derive(Debug, Clone, Copy)]
