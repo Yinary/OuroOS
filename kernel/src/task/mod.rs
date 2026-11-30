@@ -228,14 +228,56 @@ impl PidFdState {
     }
 }
 
+/// 进程资源使用统计（供 `getrusage`、`wait4`、`waitid` 与 `/proc/<pid>/stat` 共用）。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RusageStats {
+    pub user_ns: u64,
+    pub system_ns: u64,
+    /// 历史最大常驻集大小（KiB，对应 `ru_maxrss`；子进程聚合取最大值）。
+    pub max_rss_kib: u64,
+    /// 次缺页数（对应 `ru_minflt`；子进程聚合求和）。
+    pub minflt: u64,
+    /// 主缺页数（对应 `ru_majflt`；子进程聚合求和）。
+    pub majflt: u64,
+}
+
+/// `/proc/<pid>/stat` 所需的只读快照统计（由 `REGISTRY` 持锁点单向同步至 `PROC_TABLE`）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcStatSnapshot {
+    pub minflt: u64,
+    pub cminflt: u64,
+    pub majflt: u64,
+    pub cmajflt: u64,
+    /// 用户态 CPU 时间（100 Hz tick = ns / 10_000_000）。
+    pub utime: u64,
+    /// 内核态 CPU 时间（100 Hz tick）。
+    pub stime: u64,
+    /// 已收割子进程用户态 CPU 时间（100 Hz tick）。
+    pub cutime: u64,
+    /// 已收割子进程内核态 CPU 时间（100 Hz tick）。
+    pub cstime: u64,
+    /// 线程组当前线程数（僵尸或已无活跃线程时按 1 兜底）。
+    pub num_threads: usize,
+    /// 虚拟地址空间映射总字节数（`/proc/<pid>/stat` 字段 23）。
+    pub vsize: u64,
+    /// 当前驻留物理页数（`/proc/<pid>/stat` 字段 24）。
+    pub rss: usize,
+}
+
 /// 进程注册表条目：Task 之外的全部资源与终态。
 /// 生命周期：wait 成功收割即删除；孤儿过继 init，运行时间累归丢弃。
 /// 表内只存活跃进程与未被收割的僵尸。
 pub struct ProcessRecord {
     user_ns: u64,
     system_ns: u64,
+    max_rss_kib: u64,
+    minflt: u64,
+    majflt: u64,
     child_user_ns: u64,
     child_system_ns: u64,
+    child_max_rss_kib: u64,
+    child_minflt: u64,
+    child_majflt: u64,
     fs: Option<crate::fs::context::Context>,
     /// 信号状态（模型见 signal 模块）。
     pub signal: SignalGroup,
@@ -284,6 +326,60 @@ pub struct ProcessRecord {
     pub personality: u32,
     /// pidfd_open(2) 按需创建的进程实例句柄，退出时置位并唤醒 poll/epoll。
     pub pidfd_state: Option<Arc<PidFdState>>,
+}
+
+impl ProcessRecord {
+    /// 当前进程自身的资源使用统计（`RUSAGE_SELF` / `RUSAGE_THREAD`）。
+    pub(crate) fn self_rusage(&self) -> RusageStats {
+        let (sp_max_rss, sp_minflt, sp_majflt) = self
+            .space
+            .as_ref()
+            .map(|s| {
+                let sp = s.as_space();
+                (sp.max_rss_kib(), sp.minflt(), sp.majflt())
+            })
+            .unwrap_or((0, 0, 0));
+        RusageStats {
+            user_ns: self.user_ns,
+            system_ns: self.system_ns,
+            max_rss_kib: self.max_rss_kib.max(sp_max_rss),
+            minflt: self.minflt.saturating_add(sp_minflt),
+            majflt: self.majflt.saturating_add(sp_majflt),
+        }
+    }
+
+    /// 已收割子进程累计的资源使用统计（`RUSAGE_CHILDREN`）。
+    pub(crate) fn children_rusage(&self) -> RusageStats {
+        RusageStats {
+            user_ns: self.child_user_ns,
+            system_ns: self.child_system_ns,
+            max_rss_kib: self.child_max_rss_kib,
+            minflt: self.child_minflt,
+            majflt: self.child_majflt,
+        }
+    }
+
+    /// 进程自身及其全部已收割子进程的总资源使用统计（用于 `wait4`/`waitid` 回写及向上归属父进程）。
+    pub(crate) fn total_rusage(&self) -> RusageStats {
+        let own = self.self_rusage();
+        RusageStats {
+            user_ns: own.user_ns.saturating_add(self.child_user_ns),
+            system_ns: own.system_ns.saturating_add(self.child_system_ns),
+            max_rss_kib: own.max_rss_kib.max(self.child_max_rss_kib),
+            minflt: own.minflt.saturating_add(self.child_minflt),
+            majflt: own.majflt.saturating_add(self.child_majflt),
+        }
+    }
+
+    /// 收割子进程后把子进程总资源归并到当前进程的 `RUSAGE_CHILDREN` 统计：
+    /// CPU 时间与缺页计数求和，`ru_maxrss` 取最大值。
+    pub(crate) fn absorb_child(&mut self, child: RusageStats) {
+        self.child_user_ns = self.child_user_ns.saturating_add(child.user_ns);
+        self.child_system_ns = self.child_system_ns.saturating_add(child.system_ns);
+        self.child_max_rss_kib = self.child_max_rss_kib.max(child.max_rss_kib);
+        self.child_minflt = self.child_minflt.saturating_add(child.minflt);
+        self.child_majflt = self.child_majflt.saturating_add(child.majflt);
+    }
 }
 
 /// 线程记录：线程私有的信号状态与 prctl 属性。地址空间等组级资源在 ProcessRecord。
@@ -410,6 +506,8 @@ pub(crate) struct ProcEntry {
     pub no_new_privs: bool,
     /// PR_SET_TIMERSLACK 当前值（/proc/<pid>/timerslack_ns）。
     pub timer_slack_ns: u64,
+    /// `/proc/<pid>/stat` 统计快照（缺页、CPU tick、线程数、虚存与常驻页）。
+    pub stats: ProcStatSnapshot,
 }
 static PROC_TABLE: DebugMutex<alloc::vec::Vec<ProcEntry>> =
     DebugMutex::new("PROC_TABLE", alloc::vec::Vec::new());
@@ -437,7 +535,66 @@ pub(crate) fn proc_table_push(pid: Pid, name: &'static str, ppid: Pid, user: boo
         ids: [0; 8],
         no_new_privs: false,
         timer_slack_ns: DEFAULT_TIMER_SLACK_NS,
+        stats: ProcStatSnapshot {
+            num_threads: 1,
+            ..ProcStatSnapshot::default()
+        },
     });
+}
+
+/// 更新快照中的 `/proc/<pid>/stat` 统计字段。
+pub(crate) fn proc_table_set_stats(pid: Pid, stats: ProcStatSnapshot) {
+    if let Some(e) = PROC_TABLE.lock().iter_mut().find(|e| e.pid as Pid == pid) {
+        e.stats = stats;
+    }
+}
+
+/// FS 读接口：按 pid 取 `/proc/<pid>/stat` 统计快照。
+pub fn proc_table_stats(pid: u32) -> Option<ProcStatSnapshot> {
+    PROC_TABLE
+        .lock()
+        .iter()
+        .find(|e| e.pid == pid)
+        .map(|e| e.stats)
+}
+
+/// 调用方已持 `REGISTRY` 锁时，将指定进程/线程所属线程组的最新统计同步到 `PROC_TABLE`。
+/// 遵循单向锁序 `REGISTRY -> PROC_TABLE`。
+fn proc_sync_stats_holding(reg: &Registry, pid: Pid) {
+    let Some(rec) = reg.group(pid) else {
+        return;
+    };
+    let own = rec.self_rusage();
+    let (vsize, rss) = rec
+        .space
+        .as_ref()
+        .map(|s| {
+            let sp = s.as_space();
+            (sp.vsize_bytes(), sp.rss_pages())
+        })
+        .unwrap_or((0, 0));
+    let num_threads = reg
+        .threads
+        .iter()
+        .filter(|t| t.tgid == rec.pid)
+        .count()
+        .max(1);
+    proc_table_set_stats(
+        rec.pid,
+        ProcStatSnapshot {
+            minflt: own.minflt,
+            cminflt: rec.child_minflt,
+            majflt: own.majflt,
+            cmajflt: rec.child_majflt,
+            utime: own.user_ns / 10_000_000,
+            stime: own.system_ns / 10_000_000,
+            cutime: rec.child_user_ns / 10_000_000,
+            cstime: rec.child_system_ns / 10_000_000,
+            num_threads,
+            vsize,
+            rss,
+        },
+    );
 }
 
 /// 更新快照中的进程名（PR_SET_NAME / execve / fork 继承时同步）。
@@ -710,8 +867,14 @@ mod registry {
             pidfd_state: None,
             user_ns: 0,
             system_ns: 0,
+            max_rss_kib: 0,
+            minflt: 0,
+            majflt: 0,
             child_user_ns: 0,
             child_system_ns: 0,
+            child_max_rss_kib: 0,
+            child_minflt: 0,
+            child_majflt: 0,
             fs: None,
             signal: SignalGroup::new(),
         });
@@ -756,6 +919,7 @@ mod registry {
             no_new_privs,
             pipe_write_done: 0,
         });
+        proc_sync_stats_holding(reg, tgid);
     }
 
     /// 删除线程记录并判断线程组是否已全部退出。
@@ -768,6 +932,7 @@ mod registry {
         if remaining == 0 {
             return Some(exit);
         }
+        proc_sync_stats_holding(&reg, tgid);
         None
     }
 
@@ -798,18 +963,17 @@ mod registry {
                 }
             }
             if let Some(local) = rec.space.as_ref() {
-                local.as_space().deactivate();
+                let space = local.as_space();
+                rec.max_rss_kib = rec.max_rss_kib.max(space.max_rss_kib());
+                rec.minflt = rec.minflt.saturating_add(space.minflt());
+                rec.majflt = rec.majflt.saturating_add(space.majflt());
+                space.deactivate();
             }
             let init = INIT_PID.load(core::sync::atomic::Ordering::Relaxed);
             let orphan = rec.parent == init;
             // 先复制出后续要用的字段，避免与 rec 借用重叠。
             let parent_pid = rec.parent;
-            let (own_user, own_system, child_user, child_system) = (
-                rec.user_ns,
-                rec.system_ns,
-                rec.child_user_ns,
-                rec.child_system_ns,
-            );
+            let exiting_total = rec.total_rusage();
             let chld_slot = SigInfoSlot {
                 code: match exit {
                     ExitInfo::Exited(_) => CLD_EXITED,
@@ -825,14 +989,15 @@ mod registry {
             };
             let exit_sig = rec.exit_signal;
             let taken = (rec.space.take(), rec.fs.take());
+            proc_sync_stats_holding(&reg, pid);
             if had_itimer {
                 recompute_next_itimer(&reg);
             }
             // 自动收割（IGN/SA_NOCLDWAIT）与退出信号通知解耦：前者决定
             // 是否留僵尸并入父时间，通知统一经 generate 按处置过滤。
             // 全程持 REGISTRY 锁内联完成。
-            let auto_reap = if orphan {
-                false
+            let (auto_reap, sync_parent) = if orphan {
+                (false, None)
             } else {
                 let parent_tgid = reg.thread(parent_pid).map_or(parent_pid, |t| t.tgid);
                 let parent_blocked = reg.thread(parent_pid).map_or(0, |t| t.signal.blocked());
@@ -846,12 +1011,7 @@ mod registry {
                         let auto_reap = exit_sig == SIGCHLD
                             && (d.handler == SIG_IGN || d.flags & SA_NOCLDWAIT != 0);
                         if auto_reap {
-                            parent.child_user_ns = parent
-                                .child_user_ns
-                                .saturating_add(own_user.saturating_add(child_user));
-                            parent.child_system_ns = parent
-                                .child_system_ns
-                                .saturating_add(own_system.saturating_add(child_system));
+                            parent.absorb_child(exiting_total);
                         }
                         if exit_sig != 0 {
                             let sig_d = parent.signal.disposition(exit_sig);
@@ -859,12 +1019,15 @@ mod registry {
                                 parent.signal.generate(exit_sig, chld_slot, parent_blocked);
                             }
                         }
-                        auto_reap
+                        (auto_reap, auto_reap.then_some(parent_tgid))
                     }
                     // 父记录不在表（如内核任务父为 0）：维持现状，不通知。
-                    None => false,
+                    None => (false, None),
                 }
             };
+            if let Some(parent_tgid) = sync_parent {
+                proc_sync_stats_holding(&reg, parent_tgid);
+            }
             // 向上寻找最近的存活 child_subreaper 祖先；找不到则过继 init。
             let mut reparent_to = init;
             let mut cursor = reg.thread(parent_pid).map_or(parent_pid, |t| t.tgid);
@@ -990,23 +1153,20 @@ mod registry {
         drop(taken);
     }
 
-    /// wait 成功后收割：从表中删除记录并返回子进程的时间累计归属。
-    /// 返回（pid, user_ns, system_ns）。
-    pub fn reap_child(parent: Pid, target: Pid) -> Option<(u64, u64)> {
+    /// wait 成功后收割：从表中删除记录并返回子进程（含其已收割后代）的总资源使用统计。
+    pub fn reap_child(parent: Pid, target: Pid) -> Option<RusageStats> {
         let mut reg = REGISTRY.lock();
         let i = reg
             .records
             .iter()
             .position(|r| r.pid == target && r.parent == parent && r.exit.is_some())?;
         let rec = reg.records.remove(i);
+        let total = rec.total_rusage();
         reg.remove_thread(target);
         maybe_shrink_vec(&mut reg.records, 32);
         maybe_shrink_vec(&mut reg.threads, 32);
         proc_table_remove_all(|p| p == target as u32);
-        Some((
-            rec.user_ns.saturating_add(rec.child_user_ns),
-            rec.system_ns.saturating_add(rec.child_system_ns),
-        ))
+        Some(total)
     }
 
     /// 注册表是否还有活跃（未退出）进程（init 自身除外）。

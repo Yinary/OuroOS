@@ -336,15 +336,36 @@ pub(super) fn pid_stat(pid: u32) -> Result<String, Errno> {
         })
         .filter(|s| !s.is_empty())
         .unwrap_or(name);
+    let stats = crate::task::proc_table_stats(pid).unwrap_or_default();
     let mut out = String::new();
-    out.try_reserve(256).map_err(|_| Errno::NoMem)?;
+    out.try_reserve(320).map_err(|_| Errno::NoMem)?;
+    // 字段 1..=24 按 proc(5) 顺序输出：
+    // 1 pid, 2 (comm), 3 state, 4 ppid, 5 pgrp, 6 session, 7..9 tty_nr/tpgid/flags,
+    // 10..13 minflt/cminflt/majflt/cmajflt, 14..17 utime/stime/cutime/cstime (100 Hz),
+    // 18..19 priority/nice, 20 num_threads, 21..22 itrealvalue/starttime,
+    // 23 vsize (bytes), 24 rss (pages)；字段 25..=53 补零（共 53 字段）。
     let _ = write!(
         out,
-        "{} ({}) {} {} {} {}",
-        pid, comm, state as char, ppid, pgid, sid
+        "{} ({}) {} {} {} {} 0 0 0 {} {} {} {} {} {} {} {} 0 0 {} 0 0 {} {}",
+        pid,
+        comm,
+        state as char,
+        ppid,
+        pgid,
+        sid,
+        stats.minflt,
+        stats.cminflt,
+        stats.majflt,
+        stats.cmajflt,
+        stats.utime,
+        stats.stime,
+        stats.cutime,
+        stats.cstime,
+        stats.num_threads.max(1),
+        stats.vsize,
+        stats.rss,
     );
-    // 字段 7..53 全部补零；comm 含空格的场景按 proc(5) 无需转义
-    for _ in 7..=53 {
+    for _ in 25..=53 {
         out.push_str(" 0");
     }
     out.push('\n');

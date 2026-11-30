@@ -171,6 +171,10 @@ pub struct UserAddressSpace {
     defer_map_population: bool,
     lock_future: bool,
     lock_onfault: bool,
+    rss_pages: Cell<usize>,
+    max_rss_kib: Cell<u64>,
+    minflt: Cell<u64>,
+    majflt: Cell<u64>,
     local_only: PhantomData<*mut ()>,
 }
 fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<(), MapError> {
@@ -203,6 +207,63 @@ fn end_of_unmap(start: usize, count: usize) -> Result<usize, MapError> {
     Ok(end)
 }
 impl UserAddressSpace {
+    /// 同步计算当前精确驻留物理页数，并更新历史最大常驻集峰值（KiB）。
+    pub fn sync_rss(&self) -> usize {
+        let mut count = self.pending.borrow().len();
+        for p in &self.pages {
+            let resident = match &*p.backing() {
+                Backing::Private(_) => true,
+                Backing::File(f) => f.addr().is_some(),
+                frame => frame.addr().is_some(),
+            };
+            if resident {
+                count += 1;
+            }
+        }
+        self.rss_pages.set(count);
+        let kib = (count as u64).saturating_mul((PAGE_SIZE / 1024) as u64);
+        if kib > self.max_rss_kib.get() {
+            self.max_rss_kib.set(kib);
+        }
+        count
+    }
+
+    #[inline]
+    fn note_rss_inc(&self) {
+        let n = self.rss_pages.get().saturating_add(1);
+        self.rss_pages.set(n);
+        let kib = (n as u64).saturating_mul((PAGE_SIZE / 1024) as u64);
+        if kib > self.max_rss_kib.get() {
+            self.max_rss_kib.set(kib);
+        }
+    }
+
+    /// 虚拟地址空间映射总字节数（供 `/proc/<pid>/stat` 的 vsize 字段）。
+    pub fn vsize_bytes(&self) -> u64 {
+        self.areas.iter().map(|a| (a.end - a.start) as u64).sum()
+    }
+
+    /// 当前驻留物理页数（4 KiB 页，供 `/proc/<pid>/stat` 的 rss 字段）。
+    pub fn rss_pages(&self) -> usize {
+        self.rss_pages.get()
+    }
+
+    /// 历史最大常驻集大小（KiB，对应 `getrusage` 的 `ru_maxrss`）。
+    pub fn max_rss_kib(&self) -> u64 {
+        let cur = (self.rss_pages.get() as u64).saturating_mul((PAGE_SIZE / 1024) as u64);
+        self.max_rss_kib.get().max(cur)
+    }
+
+    /// 次缺页计数（匿名按需零页、写时复制与共享匿名缺页，对应 `ru_minflt`）。
+    pub fn minflt(&self) -> u64 {
+        self.minflt.get()
+    }
+
+    /// 主缺页计数（文件后备首次调页，对应 `ru_majflt`）。
+    pub fn majflt(&self) -> u64 {
+        self.majflt.get()
+    }
+
     /// 进程内存资源限额；索引依次为 DATA、STACK、MEMLOCK、AS。
     pub fn memory_limit(&self, resource: usize) -> Option<[usize; 2]> {
         let i = match resource {
@@ -575,12 +636,18 @@ impl UserAddressSpace {
             let Backing::AnonymousShared(shared) = &*page.backing() else {
                 return Err(MapError::NotMapped);
             };
-            return shared.fault(|pa| {
+            let was_res = shared.addr().is_some();
+            shared.fault(|pa| {
                 self.pt
                     .borrow_mut()
                     .map(page_va, pa, area.flags)
                     .map_err(Into::into)
-            });
+            })?;
+            self.minflt.set(self.minflt.get().saturating_add(1));
+            if !was_res {
+                self.note_rss_inc();
+            }
+            return Ok(());
         }
         if area.kind == AreaKind::File {
             let page = self.page_at(page_va).ok_or(MapError::NotMapped)?;
@@ -594,6 +661,8 @@ impl UserAddressSpace {
                     return Err(e.into());
                 }
                 super::fence_icache();
+                self.majflt.set(self.majflt.get().saturating_add(1));
+                self.note_rss_inc();
             } else {
                 let shared = file.is_cow_shared();
                 let split = shared && required.contains(MappingFlags::W);
@@ -614,6 +683,7 @@ impl UserAddressSpace {
                 }
                 if split || leaf.is_none() {
                     super::fence_icache();
+                    self.minflt.set(self.minflt.get().saturating_add(1));
                 }
             }
             return Ok(());
@@ -632,6 +702,9 @@ impl UserAddressSpace {
                     .borrow_mut()
                     .map(page_va, frame.addr(), area.flags)?;
                 pending.push(Page::new(page_va, Backing::Private(frame)));
+                drop(pending);
+                self.minflt.set(self.minflt.get().saturating_add(1));
+                self.note_rss_inc();
                 return Ok(());
             }
             let pending = self.pending.borrow();
@@ -660,6 +733,7 @@ impl UserAddressSpace {
                     }
                     if split || leaf.is_none() {
                         super::fence_icache();
+                        self.minflt.set(self.minflt.get().saturating_add(1));
                     }
                     return Ok(());
                 }
@@ -687,6 +761,10 @@ impl UserAddressSpace {
             defer_map_population: false,
             lock_future: false,
             lock_onfault: false,
+            rss_pages: Cell::new(0),
+            max_rss_kib: Cell::new(0),
+            minflt: Cell::new(0),
+            majflt: Cell::new(0),
             local_only: PhantomData,
         })
     }
@@ -911,6 +989,7 @@ impl UserAddressSpace {
             p.va < start || p.va >= end || !matches!(&*p.backing(), Backing::Private(_))
         });
         super::fence_icache();
+        self.sync_rss();
         Ok(())
     }
 
@@ -1494,6 +1573,7 @@ impl UserAddressSpace {
         for att in &child.shm_attachments {
             super::shm::on_fork_attach(att.shmid);
         }
+        child.sync_rss();
         super::fence_icache();
         Ok(child)
     }
@@ -1910,6 +1990,7 @@ impl UserAddressSpace {
                 i += 1;
             }
         }
+        self.sync_rss();
     }
     /// 只翻译合法用户地址；PROT_NONE/未映射返回 None。
     pub fn translate(&self, va: usize) -> Option<(PhysAddr, MappingFlags)> {

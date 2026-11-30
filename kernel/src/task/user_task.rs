@@ -104,6 +104,7 @@ pub fn spawn_user(name: &'static str, elf: &[u8]) -> Result<Pid, SpawnError> {
     {
         let reg = REGISTRY.lock();
         proc_sync_holding(&reg.records, pid);
+        super::proc_sync_stats_holding(&reg, pid);
     }
     sched::enqueue(task);
     Ok(pid)
@@ -223,13 +224,20 @@ pub fn user_task_entry() -> ! {
             kernel_start = crate::time::monotonic();
             {
                 let mut reg = REGISTRY.lock();
-                if let Some(rec) = reg.group_mut(pid) {
+                let sync_ticks = if let Some(rec) = reg.group_mut(pid) {
+                    let old_ticks = rec.user_ns / 10_000_000;
                     rec.user_ns = rec.user_ns.saturating_add(
                         kernel_start
                             .saturating_sub(user_start)
                             .as_nanos()
                             .min(u64::MAX as u128) as u64,
                     );
+                    rec.user_ns / 10_000_000 != old_ticks
+                } else {
+                    false
+                };
+                if sync_ticks {
+                    super::proc_sync_stats_holding(&reg, pid);
                 }
             }
             match trap_type {
@@ -239,6 +247,7 @@ pub fn user_task_entry() -> ! {
                         // dispatch 在 REGISTRY 锁内取空间与 fs 上下文；
                         // 进程级调用（process_call 会再取 REGISTRY）
                         // 必须在锁外执行，非重入锁不可重入。
+                        let syscall_nr = frame[TrapFrameArgs::SYSCALL];
                         let flow = {
                             let mut locked = REGISTRY.lock();
                             let reg = &mut *locked;
@@ -248,7 +257,7 @@ pub fn user_task_entry() -> ! {
                                 .space
                                 .as_mut()
                                 .expect("running user task lost its space");
-                            match reg.threads.iter_mut().find(|t| t.tid == pid) {
+                            let flow = match reg.threads.iter_mut().find(|t| t.tid == pid) {
                                 Some(thread) => crate::syscall::dispatch(
                                     &mut frame,
                                     pid,
@@ -259,7 +268,20 @@ pub fn user_task_entry() -> ! {
                                     thread,
                                 ),
                                 None => Flow::Continue,
+                            };
+                            if matches!(
+                                syscall_nr,
+                                sysnr::BRK
+                                    | sysnr::MMAP
+                                    | sysnr::MUNMAP
+                                    | sysnr::MREMAP
+                                    | sysnr::MADVISE
+                                    | sysnr::SHMAT
+                                    | sysnr::SHMDT
+                            ) {
+                                super::proc_sync_stats_holding(reg, pid);
                             }
+                            flow
                         };
                             // 恰好推进一次 syscall PC；Wait 不推（醒来重执行重查），
                             // SigReturn 现场已恢复，SEPC 无需推进。
@@ -356,7 +378,8 @@ pub fn user_task_entry() -> ! {
                         } | polyhal::pagetable::MappingFlags::U;
                         let result = {
                             let reg = REGISTRY.lock();
-                            reg.group(pid)
+                            let res = reg
+                                .group(pid)
                                 .and_then(|r| r.space.as_ref())
                                 .ok_or(crate::mm::address_space::MapError::NotMapped)
                                 .and_then(|s| {
@@ -373,7 +396,11 @@ pub fn user_task_entry() -> ! {
                                         Some((_, flags)) if flags.contains(access) => Ok(()),
                                         _ => Err(crate::mm::address_space::MapError::PermissionDenied),
                                     }
-                                })
+                                });
+                            if res.is_ok() {
+                                super::proc_sync_stats_holding(&reg, pid);
+                            }
+                            res
                         };
                         if result.is_ok() { Action::Continue } else {
                             use crate::mm::address_space::MapError;
@@ -441,8 +468,15 @@ pub fn user_task_entry() -> ! {
                 .as_nanos()
                 .min(u64::MAX as u128) as u64;
             let mut reg = REGISTRY.lock();
-            if let Some(rec) = reg.group_mut(pid) {
+            let sync_ticks = if let Some(rec) = reg.group_mut(pid) {
+                let old_ticks = rec.system_ns / 10_000_000;
                 rec.system_ns = rec.system_ns.saturating_add(spent);
+                rec.system_ns / 10_000_000 != old_ticks
+            } else {
+                false
+            };
+            if sync_ticks {
+                super::proc_sync_stats_holding(&reg, pid);
             }
         }
         // 借用已结束，在此做调度决策
@@ -1728,7 +1762,7 @@ fn process_call(
                                 r.pid == wanted as usize
                             }
                     };
-                    let (ready, has_children, status, reaped_pid) = {
+                    let (ready, has_children, status, reaped_pid, child_rusage) = {
                         let reg = REGISTRY.lock();
                         let ready = reg
                             .records
@@ -1744,40 +1778,50 @@ fn process_call(
                                 ExitInfo::Signaled { sig, .. } => sig as u32,
                             })
                         });
+                        let rusage = ready.map(|i| reg.records[i].total_rusage());
                         (
                             ready,
                             has_children,
                             status,
                             ready.map(|i| reg.records[i].pid),
+                            rusage,
                         )
                     };
                     if ready.is_some() {
                         let child_pid = reaped_pid.expect("ready implies pid");
-                        let copied = args[1] == 0 || {
+                        let ru_bytes = encode_rusage(child_rusage.expect("ready implies rusage"));
+                        let copied = (args[1] == 0 && args[3] == 0) || {
                             let reg = REGISTRY.lock();
                             reg.group(parent)
                                 .and_then(|r| r.space.as_ref())
                                 .is_some_and(|s| {
-                                    crate::mm::user_access::copy_to_user(
-                                        s.as_space(),
-                                        args[1],
-                                        &status.expect("ready implies status").to_ne_bytes(),
-                                    )
-                                    .is_ok()
+                                    let sp = s.as_space();
+                                    let status_ok = args[1] == 0
+                                        || crate::mm::user_access::copy_to_user(
+                                            sp,
+                                            args[1],
+                                            &status.expect("ready implies status").to_ne_bytes(),
+                                        )
+                                        .is_ok();
+                                    let rusage_ok = args[3] == 0
+                                        || crate::mm::user_access::copy_to_user(
+                                            sp, args[3], &ru_bytes,
+                                        )
+                                        .is_ok();
+                                    status_ok && rusage_ok
                                 })
                         };
                         if !copied {
-                            // 状态指针非法：孩子已收割（Linux 也是收割优先）
                             Err(Errno::Fault)
                         } else {
-                            // 收割即删，运行时间累计归父进程
-                            let (user, system) = super::registry::reap_child(parent, child_pid)
+                            // 收割即删，子进程资源统计累计归父进程（时间与缺页求和，ru_maxrss 取最大）
+                            let stats = super::registry::reap_child(parent, child_pid)
                                 .expect("child exists");
                             let mut reg = REGISTRY.lock();
                             if let Some(rec) = reg.group_mut(parent) {
-                                rec.child_user_ns = rec.child_user_ns.saturating_add(user);
-                                rec.child_system_ns = rec.child_system_ns.saturating_add(system);
+                                rec.absorb_child(stats);
                             }
+                            super::proc_sync_stats_holding(&reg, parent);
                             Ok(child_pid)
                         }
                     } else if has_children {
@@ -2660,24 +2704,23 @@ fn waitid(parent: Pid, frame: &mut TrapFrame, args: [usize; 6]) -> ProcessResult
                     }),
                 }
         };
-        let ready = reg
-            .records
-            .iter()
-            .position(|r| matches(r) && r.exit.is_some());
+        let want_exited = options & WEXITED != 0;
+        let ready = if want_exited {
+            reg.records
+                .iter()
+                .position(|r| matches(r) && r.exit.is_some())
+        } else {
+            None
+        };
         let any = reg.records.iter().any(matches);
         let ready = ready.and_then(|i| {
             let rec = reg.records.get(i)?;
-            Some((
-                rec.pid,
-                rec.exit?,
-                rec.user_ns.saturating_add(rec.child_user_ns),
-                rec.system_ns.saturating_add(rec.child_system_ns),
-            ))
+            Some((rec.pid, rec.exit?, rec.creds.ruid, rec.total_rusage()))
         });
         let nb = pidfd_target.is_some_and(|(_, nb)| nb);
         (ready, any, nb)
     };
-    if let Some((child_pid, exit, user_ns, system_ns)) = ready {
+    if let Some((child_pid, exit, child_ruid, child_rusage)) = ready {
         let mut data = [0u8; 128];
         data[0..4].copy_from_slice(&17u32.to_ne_bytes());
         let (code, status) = match exit {
@@ -2686,16 +2729,24 @@ fn waitid(parent: Pid, frame: &mut TrapFrame, args: [usize; 6]) -> ProcessResult
         };
         data[8..12].copy_from_slice(&code.to_ne_bytes());
         data[16..20].copy_from_slice(&(child_pid as u32).to_ne_bytes());
+        data[20..24].copy_from_slice(&child_ruid.to_ne_bytes());
         data[24..28].copy_from_slice(&status.to_ne_bytes());
-        data[32..40].copy_from_slice(&(user_ns / 10_000_000).to_ne_bytes());
-        data[40..48].copy_from_slice(&(system_ns / 10_000_000).to_ne_bytes());
-        if infop != 0 {
+        data[32..40].copy_from_slice(&(child_rusage.user_ns / 10_000_000).to_ne_bytes());
+        data[40..48].copy_from_slice(&(child_rusage.system_ns / 10_000_000).to_ne_bytes());
+        let rusage_ptr = args[4];
+        let ru_bytes = encode_rusage(child_rusage);
+        if infop != 0 || rusage_ptr != 0 {
             let copied = REGISTRY
                 .lock()
                 .group(parent)
                 .and_then(|r| r.space.as_ref())
                 .is_some_and(|s| {
-                    crate::mm::user_access::copy_to_user(s.as_space(), infop, &data).is_ok()
+                    let sp = s.as_space();
+                    let info_ok = infop == 0
+                        || crate::mm::user_access::copy_to_user(sp, infop, &data).is_ok();
+                    let ru_ok = rusage_ptr == 0
+                        || crate::mm::user_access::copy_to_user(sp, rusage_ptr, &ru_bytes).is_ok();
+                    info_ok && ru_ok
                 });
             if !copied {
                 frame[TrapFrameArgs::RET] = crate::syscall::to_abi(Err(Errno::Fault));
@@ -2704,12 +2755,12 @@ fn waitid(parent: Pid, frame: &mut TrapFrame, args: [usize; 6]) -> ProcessResult
         }
         if options & WNOWAIT == 0 {
             match super::registry::reap_child(parent, child_pid) {
-                Some((user, system)) => {
+                Some(stats) => {
                     let mut reg = REGISTRY.lock();
                     if let Some(rec) = reg.group_mut(parent) {
-                        rec.child_user_ns = rec.child_user_ns.saturating_add(user);
-                        rec.child_system_ns = rec.child_system_ns.saturating_add(system);
+                        rec.absorb_child(stats);
                     }
+                    super::proc_sync_stats_holding(&reg, parent);
                 }
                 None => {
                     frame[TrapFrameArgs::RET] = crate::syscall::to_abi(Err(Errno::NoChild));
@@ -2717,8 +2768,7 @@ fn waitid(parent: Pid, frame: &mut TrapFrame, args: [usize; 6]) -> ProcessResult
                 }
             }
         }
-        frame[TrapFrameArgs::RET] =
-            crate::syscall::to_abi(Ok(if infop == 0 { child_pid } else { 0 }));
+        frame[TrapFrameArgs::RET] = crate::syscall::to_abi(Ok(0));
         return ProcessResult::Done;
     }
     if !any {
@@ -3595,20 +3645,34 @@ fn nanosleep_rem_ptr(frame: &TrapFrame) -> usize {
     }
 }
 
+/// 将资源使用统计编码为 64 位 ABI 的 `struct rusage`（144 字节）：
+/// - `0..16`: `ru_utime` (`tv_sec`, `tv_usec`)
+/// - `16..32`: `ru_stime` (`tv_sec`, `tv_usec`)
+/// - `32..40`: `ru_maxrss` (KiB)
+/// - `64..72`: `ru_minflt`
+/// - `72..80`: `ru_majflt`
+fn encode_rusage(stats: super::RusageStats) -> [u8; 144] {
+    let mut data = [0u8; 144];
+    data[0..8].copy_from_slice(&(stats.user_ns / 1_000_000_000).to_ne_bytes());
+    data[8..16].copy_from_slice(&((stats.user_ns % 1_000_000_000) / 1000).to_ne_bytes());
+    data[16..24].copy_from_slice(&(stats.system_ns / 1_000_000_000).to_ne_bytes());
+    data[24..32].copy_from_slice(&((stats.system_ns % 1_000_000_000) / 1000).to_ne_bytes());
+    data[32..40].copy_from_slice(&stats.max_rss_kib.to_ne_bytes());
+    data[64..72].copy_from_slice(&stats.minflt.to_ne_bytes());
+    data[72..80].copy_from_slice(&stats.majflt.to_ne_bytes());
+    data
+}
+
 fn get_rusage(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     let who = args[0] as u32 as i32;
     let reg = REGISTRY.lock();
     let rec = reg.group(parent).ok_or(Errno::NoProcess)?;
-    let (user, system) = match who {
-        0 | 1 => (rec.user_ns, rec.system_ns),
-        -1 => (rec.child_user_ns, rec.child_system_ns),
+    let stats = match who {
+        0 | 1 => rec.self_rusage(),
+        -1 => rec.children_rusage(),
         _ => return Err(Errno::Invalid),
     };
-    let mut data = [0u8; 144];
-    data[0..8].copy_from_slice(&(user / 1_000_000_000).to_ne_bytes());
-    data[8..16].copy_from_slice(&((user % 1_000_000_000) / 1000).to_ne_bytes());
-    data[16..24].copy_from_slice(&(system / 1_000_000_000).to_ne_bytes());
-    data[24..32].copy_from_slice(&((system % 1_000_000_000) / 1000).to_ne_bytes());
+    let data = encode_rusage(stats);
     rec.space
         .as_ref()
         .ok_or(Errno::NoProcess)
@@ -4619,6 +4683,7 @@ fn fork_user(
         let mut locked = REGISTRY.lock();
         let reg = &mut *locked;
         proc_sync_holding(&reg.records, pid);
+        super::proc_sync_stats_holding(reg, pid);
         if flags & CLONE_CHILD_CLEARTID != 0 && child_tid != 0 {
             if let Some(thread) = reg.thread_mut(pid) {
                 thread.clear_child_tid = child_tid;
