@@ -305,6 +305,8 @@ pub struct ThreadRecord {
     pub default_timer_slack_ns: u64,
     /// PR_SET_NO_NEW_PRIVS：置位后不可撤销，跨 fork/clone/exec 继承。
     pub no_new_privs: bool,
+    /// 阻塞管道大块写入跨挂起重启时的已写字节数（仅在返回 WouldBlock 保留 syscall PC 时非零）。
+    pub pipe_write_done: usize,
 }
 
 /// 注册表本体。pid 0 保留（"无任务"标识）。
@@ -723,6 +725,7 @@ mod registry {
             timer_slack_ns: DEFAULT_TIMER_SLACK_NS,
             default_timer_slack_ns: DEFAULT_TIMER_SLACK_NS,
             no_new_privs: false,
+            pipe_write_done: 0,
         });
     }
 
@@ -750,6 +753,7 @@ mod registry {
             timer_slack_ns,
             default_timer_slack_ns: timer_slack_ns,
             no_new_privs,
+            pipe_write_done: 0,
         });
     }
 
