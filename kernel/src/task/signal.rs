@@ -286,11 +286,20 @@ impl AltStack {
     }
 }
 
+/// 共享的每信号处置表类型（供 `CLONE_SIGHAND` 跨进程共享与 `execve` 锁外预分配解绑）。
+pub type SharedDispositions = alloc::sync::Arc<spin::Mutex<[SignalDisposition; 65]>>;
+
+/// 预分配一份独立的默认信号处置表（供 `execve` 提交前在 `REGISTRY` 锁外调用）。
+pub fn prepare_exec_dispositions() -> Result<SharedDispositions, Errno> {
+    alloc::sync::Arc::try_new(spin::Mutex::new([SignalDisposition::default(); 65]))
+        .map_err(|_| Errno::NoMem)
+}
+
 /// 信号组的信号状态。
 #[derive(Debug)]
 pub struct SignalGroup {
-    /// 每信号处置表，下标即信号号；[0] 恒为默认值。
-    disposition: [SignalDisposition; 65],
+    /// 每信号处置表，下标即信号号；[0] 恒为默认值；经 `Arc` 支持 `CLONE_SIGHAND` 共享。
+    disposition: SharedDispositions,
     /// 已到达未投递的信号位图（1..=31 标准信号位合并，32..=64 与 `rt_queue` 同步）。
     pending: SignalSet,
     /// 标准信号（1..=31）信息槽，仅在对应 pending 位有效时解释。
@@ -301,17 +310,19 @@ pub struct SignalGroup {
 
 impl Clone for SignalGroup {
     fn clone(&self) -> Self {
+        let copy = *self.disposition.lock();
         Self {
-            disposition: self.disposition,
+            disposition: alloc::sync::Arc::new(spin::Mutex::new(copy)),
             pending: self.pending,
             info: self.info,
             rt_queue: self.rt_queue.clone(),
         }
     }
 
-    /// 就地拷贝各字段。
+    /// 就地拷贝各字段（独立副本，不共享处置表）。
     fn clone_from(&mut self, source: &Self) {
-        self.disposition.copy_from_slice(&source.disposition);
+        let copy = *source.disposition.lock();
+        self.disposition = alloc::sync::Arc::new(spin::Mutex::new(copy));
         self.pending = source.pending;
         self.info.copy_from_slice(&source.info);
         self.rt_queue.clone_from(&source.rt_queue);
@@ -322,18 +333,21 @@ impl SignalGroup {
     /// 全部处置为 DFL、pending 为空的新状态。
     pub fn new() -> Self {
         Self {
-            disposition: [SignalDisposition::default(); 65],
+            disposition: alloc::sync::Arc::new(spin::Mutex::new(
+                [SignalDisposition::default(); 65],
+            )),
             pending: 0,
             info: [SigInfoSlot::default(); 32],
             rt_queue: VecDeque::new(),
         }
     }
 
-    /// execve 后的状态重置：处置恢复 DFL（SIG_IGN 保持）、flags/mask
-    /// 清除；pending/info/rt_queue 保持不变。
-    pub fn reset_for_exec(&mut self) {
-        // 下标 0 不是合法信号，不在重置范围。
-        for d in &mut self.disposition[1..] {
+    /// execve 后的状态重置：若处置表与他人共享（`CLONE_SIGHAND`），切换至预分配的独立副本后再重置；
+    /// 处置恢复 DFL（SIG_IGN 保持）、flags/mask 清除；pending/info/rt_queue 保持不变。
+    /// 返回需要锁外 Drop 的旧处置表句柄（如有）。
+    pub fn reset_for_exec_with(&mut self, fresh: SharedDispositions) -> Option<SharedDispositions> {
+        let mut next = *self.disposition.lock();
+        for d in &mut next[1..] {
             let keep_ign = d.handler == SIG_IGN;
             *d = SignalDisposition {
                 handler: if keep_ign { SIG_IGN } else { SIG_DFL },
@@ -341,6 +355,13 @@ impl SignalGroup {
                 mask: 0,
             };
         }
+        *fresh.lock() = next;
+        Some(core::mem::replace(&mut self.disposition, fresh))
+    }
+
+    /// 返回当前处置表内核对象标识（供 `kcmp(KCMP_SIGHAND)` 使用）。
+    pub fn sighand_id(&self) -> usize {
+        alloc::sync::Arc::as_ptr(&self.disposition) as usize
     }
 }
 
@@ -436,14 +457,14 @@ impl SignalGroup {
     /// 设置信号 sig 的处置；sig 不在 1..=64 时不修改任何状态。
     pub fn set_disposition(&mut self, sig: u8, d: SignalDisposition) {
         if (1..=64).contains(&sig) {
-            self.disposition[sig as usize] = d;
+            self.disposition.lock()[sig as usize] = d;
         }
     }
 
     /// 返回信号 sig 的处置；sig 不在 1..=64 时返回 DFL。
     pub fn disposition(&self, sig: u8) -> SignalDisposition {
         if (1..=64).contains(&sig) {
-            self.disposition[sig as usize]
+            self.disposition.lock()[sig as usize]
         } else {
             SignalDisposition::default()
         }
@@ -454,10 +475,20 @@ impl SignalGroup {
         self.pending
     }
 
-    /// fork(2) 后子进程的信号组状态：处置继承自父进程，
-    /// pending/info/rt_queue 清零。
+    /// fork(2) 后子进程的信号组状态：独立复制父进程处置表，pending/info/rt_queue 清零。
     pub fn fork_from(&mut self, parent: &SignalGroup) {
-        self.disposition.copy_from_slice(&parent.disposition);
+        let copy = *parent.disposition.lock();
+        *self.disposition.lock() = copy;
+        self.pending = 0;
+        for slot in &mut self.info {
+            *slot = SigInfoSlot::default();
+        }
+        self.rt_queue.clear();
+    }
+
+    /// clone(CLONE_SIGHAND) 后子进程的信号组状态：与父进程共享同一处置表，pending/info/rt_queue 清零。
+    pub fn share_from(&mut self, parent: &SignalGroup) {
+        self.disposition = alloc::sync::Arc::clone(&parent.disposition);
         self.pending = 0;
         for slot in &mut self.info {
             *slot = SigInfoSlot::default();

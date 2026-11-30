@@ -453,16 +453,21 @@ struct Descriptor {
     cloexec: bool,
 }
 
-/// 进程拥有 fd 表副本，共享打开文件描述，工作目录独立。
-pub struct Context {
+/// 进程文件系统属性（cwd 与 umask），经 `Arc<Mutex<_>>` 支持 `CLONE_FS` 跨进程共享。
+struct FsAttrs {
     cwd: Arc<DirectoryPath>,
-    fds: Vec<Option<Descriptor>>,
+    umask: u16,
+}
+
+/// 进程文件系统上下文：支持经 `CLONE_FILES` 共享描述符表、经 `CLONE_FS` 共享工作目录与 umask。
+pub struct Context {
+    fs_attrs: Arc<Mutex<FsAttrs>>,
+    fds: Arc<Mutex<Vec<Option<Descriptor>>>>,
     nofile_limit: [usize; 2],
     /// 本进程 RLIMIT_FSIZE 软限额（u64::MAX 表示无限）。
     fsize_limit: u64,
     /// 本进程 RLIMIT_LOCKS 软限额（u64::MAX 表示无限）。
     locks_limit: u64,
-    umask: u16,
     /// 本进程最近一次 execve 的绝对路径（/proc/self/exe 的目标，proc(5)）。
     /// 内核内嵌启动的程序没有盘上路径，保持为空串。
     exe_path: String,
@@ -492,31 +497,77 @@ impl Context {
             }));
         }
         Ok(Self {
-            cwd: directory_path(string("/")?, None)?,
-            fds,
+            fs_attrs: crate::fs::try_arc(Mutex::new(FsAttrs {
+                cwd: directory_path(string("/")?, None)?,
+                umask: 0o022,
+            }))?,
+            fds: crate::fs::try_arc(Mutex::new(fds))?,
             nofile_limit: [FD_DEFAULT_SOFT, FD_DEFAULT_HARD],
             fsize_limit: u64::MAX,
             locks_limit: u64::MAX,
-            umask: 0o022,
             exe_path: String::new(),
             aio: super::aio::AioTable::new(),
         })
     }
-    /// fork 复制描述符表，保留共享偏移；AIO 上下文表不跨 fork 继承。
-    pub fn fork(&self) -> Result<Self, Errno> {
-        let mut fds = Vec::new();
-        fds.try_reserve(self.fds.len()).map_err(|_| Errno::NoMem)?;
-        fds.extend(self.fds.iter().cloned());
+    /// 按 `share_files`（`CLONE_FILES`）与 `share_fs`（`CLONE_FS`）派生子进程文件系统上下文；
+    /// AIO 上下文表不跨 fork/clone 继承。
+    pub fn clone_with(&self, share_files: bool, share_fs: bool) -> Result<Self, Errno> {
+        let fds = if share_files {
+            Arc::clone(&self.fds)
+        } else {
+            let guard = self.fds.lock();
+            let mut copy = Vec::new();
+            copy.try_reserve(guard.len()).map_err(|_| Errno::NoMem)?;
+            copy.extend(guard.iter().cloned());
+            drop(guard);
+            crate::fs::try_arc(Mutex::new(copy))?
+        };
+        let fs_attrs = if share_fs {
+            Arc::clone(&self.fs_attrs)
+        } else {
+            let guard = self.fs_attrs.lock();
+            let copy = FsAttrs {
+                cwd: guard.cwd.clone(),
+                umask: guard.umask,
+            };
+            drop(guard);
+            crate::fs::try_arc(Mutex::new(copy))?
+        };
         Ok(Self {
-            cwd: self.cwd.clone(),
+            fs_attrs,
             fds,
             nofile_limit: self.nofile_limit,
             fsize_limit: self.fsize_limit,
             locks_limit: self.locks_limit,
-            umask: self.umask,
             exe_path: self.exe_path.clone(),
             aio: super::aio::AioTable::new(),
         })
+    }
+    /// fork 复制描述符表与文件系统属性，保留共享打开文件描述；AIO 上下文表不跨 fork 继承。
+    #[allow(dead_code)]
+    pub fn fork(&self) -> Result<Self, Errno> {
+        self.clone_with(false, false)
+    }
+    /// 若描述符表与其他进程共享（`CLONE_FILES`），复制为独立私有副本（`CLOSE_RANGE_UNSHARE` 用）。
+    pub(crate) fn unshare_files(&mut self) -> Result<(), Errno> {
+        if Arc::strong_count(&self.fds) <= 1 {
+            return Ok(());
+        }
+        let guard = self.fds.lock();
+        let mut copy = Vec::new();
+        copy.try_reserve(guard.len()).map_err(|_| Errno::NoMem)?;
+        copy.extend(guard.iter().cloned());
+        drop(guard);
+        self.fds = crate::fs::try_arc(Mutex::new(copy))?;
+        Ok(())
+    }
+    /// 返回描述符表对象的稳定内核标识（供 `kcmp(KCMP_FILES)` 使用）。
+    pub(crate) fn files_id(&self) -> usize {
+        Arc::as_ptr(&self.fds) as usize
+    }
+    /// 返回文件系统属性对象（cwd/umask）的稳定内核标识（供 `kcmp(KCMP_FS)` 使用）。
+    pub(crate) fn fs_id(&self) -> usize {
+        Arc::as_ptr(&self.fs_attrs) as usize
     }
     /// 只读借用当前进程的异步 I/O 上下文表。
     pub(crate) fn aio(&self) -> &super::aio::AioTable {
@@ -610,19 +661,20 @@ impl Context {
     }
     /// 设置创建权限掩码，仅保存权限位并返回旧值。
     pub(crate) fn set_umask(&mut self, mask: usize) -> usize {
-        let previous = self.umask;
-        self.umask = mask as u16 & 0o777;
+        let mut attrs = self.fs_attrs.lock();
+        let previous = attrs.umask;
+        attrs.umask = mask as u16 & 0o777;
         previous as usize
     }
 
     /// 查询当前进程权限掩码。
     pub(crate) fn umask(&self) -> u16 {
-        self.umask
+        self.fs_attrs.lock().umask
     }
 
     /// 对新建文件和目录的请求权限应用当前进程掩码（保留特殊权限位 0o7000）。
     pub(crate) fn creation_mode(&self, mode: usize) -> u16 {
-        mode as u16 & 0o7777 & !self.umask
+        mode as u16 & 0o7777 & !self.fs_attrs.lock().umask
     }
 
     /// 查询目录 FD 对应的规范路径（AT_FDCWD 返回当前工作目录）；无效 FD 返回 EBADF，非目录返回 ENOTDIR。
@@ -637,6 +689,7 @@ impl Context {
     /// 查询 FD 的 FD_CLOEXEC 标志（内部辅助）。
     pub(crate) fn is_cloexec(&self, fd: usize) -> bool {
         self.fds
+            .lock()
             .get(fd)
             .and_then(Option::as_ref)
             .is_some_and(|d| d.cloexec)
@@ -645,6 +698,7 @@ impl Context {
     /// 取得打开文件引用，无效 FD 返回 EBADF。
     pub(crate) fn get(&self, fd: usize) -> Result<Handle, Errno> {
         self.fds
+            .lock()
             .get(fd)
             .and_then(|f| f.as_ref().map(|d| d.handle.clone()))
             .ok_or(Errno::BadF)
@@ -679,23 +733,23 @@ impl Context {
                 Errno::TooManyFiles
             });
         }
-        let search_end = self.fds.len().min(limit);
-        if let Some(i) = (minimum..search_end).find(|&i| self.fds[i].is_none()) {
-            self.fds[i] = Some(Descriptor {
+        let mut fds = self.fds.lock();
+        let search_end = fds.len().min(limit);
+        if let Some(i) = (minimum..search_end).find(|&i| fds[i].is_none()) {
+            fds[i] = Some(Descriptor {
                 handle: file,
                 cloexec,
             });
             return Ok(i);
         }
-        let i = minimum.max(self.fds.len());
+        let i = minimum.max(fds.len());
         if i >= limit {
             return Err(Errno::TooManyFiles);
         }
-        self.fds
-            .try_reserve(i + 1 - self.fds.len())
-            .map_err(|_| Errno::NoMem)?;
-        self.fds.resize_with(i, || None);
-        self.fds.push(Some(Descriptor {
+        let need = i + 1 - fds.len();
+        fds.try_reserve(need).map_err(|_| Errno::NoMem)?;
+        fds.resize_with(i, || None);
+        fds.push(Some(Descriptor {
             handle: file,
             cloexec,
         }));
@@ -705,6 +759,7 @@ impl Context {
     /// 查询 FD_CLOEXEC；无效描述符返回 EBADF。
     pub(crate) fn descriptor_flags(&self, fd: usize) -> Result<usize, Errno> {
         self.fds
+            .lock()
             .get(fd)
             .and_then(Option::as_ref)
             .map(|d| usize::from(d.cloexec))
@@ -713,8 +768,8 @@ impl Context {
 
     /// 设置本描述符的 FD_CLOEXEC，忽略其他位；无效描述符返回 EBADF。
     pub(crate) fn set_descriptor_flags(&mut self, fd: usize, flags: usize) -> Result<usize, Errno> {
-        let descriptor = self
-            .fds
+        let mut fds = self.fds.lock();
+        let descriptor = fds
             .get_mut(fd)
             .and_then(Option::as_mut)
             .ok_or(Errno::BadF)?;
@@ -803,7 +858,8 @@ impl Context {
         }
         if input.is_empty() && empty {
             if dir as isize == -100 {
-                if let Some(ino) = self.cwd.ino {
+                let cwd_ino = self.fs_attrs.lock().cwd.ino;
+                if let Some(ino) = cwd_ino {
                     return fs::metadata::metadata(ino);
                 }
                 return fs::query(&self.cwd()?, true);
@@ -862,13 +918,16 @@ impl Context {
 
     /// 返回当前工作目录路径。已删名的目录返回 ENOENT。
     pub(crate) fn cwd(&self) -> Result<String, Errno> {
-        self.cwd.path()
+        let cwd = self.fs_attrs.lock().cwd.clone();
+        cwd.path()
     }
 
     /// 持有调用方已验证的工作目录。根目录无需额外保留。
     pub(crate) fn set_cwd(&mut self, path: String, ino: u32) -> Result<(), Errno> {
         let retained = (path != "/" && !fs::vfs::is_fat(ino)).then_some(ino);
-        self.cwd = directory_path(path, retained)?;
+        let new_cwd = directory_path(path, retained)?;
+        let old = core::mem::replace(&mut self.fs_attrs.lock().cwd, new_cwd);
+        drop(old);
         Ok(())
     }
 
@@ -1371,16 +1430,18 @@ impl Context {
         if to >= self.fd_limit() {
             return Err(Errno::BadF);
         }
-        if to >= self.fds.len() {
-            self.fds
-                .try_reserve(to + 1 - self.fds.len())
-                .map_err(|_| Errno::NoMem)?;
-            self.fds.resize_with(to + 1, || None);
-        }
-        let replaced = self.fds[to].replace(Descriptor {
-            handle: file,
-            cloexec,
-        });
+        let replaced = {
+            let mut fds = self.fds.lock();
+            if to >= fds.len() {
+                let need = to + 1 - fds.len();
+                fds.try_reserve(need).map_err(|_| Errno::NoMem)?;
+                fds.resize_with(to + 1, || None);
+            }
+            fds[to].replace(Descriptor {
+                handle: file,
+                cloexec,
+            })
+        };
         if let Some(old) = replaced {
             let (key, maybe_mq) = {
                 let guard = old.handle.lock();
@@ -1404,6 +1465,7 @@ impl Context {
     pub(crate) fn close(&mut self, fd: usize, tgid: u32) -> Result<(), Errno> {
         let desc = self
             .fds
+            .lock()
             .get_mut(fd)
             .ok_or(Errno::BadF)?
             .take()
@@ -1437,19 +1499,23 @@ impl Context {
         if first > last {
             return Err(Errno::Invalid);
         }
-        if first >= self.fds.len() {
+        let len = self.fds.lock().len();
+        if first >= len {
             return Ok(0);
         }
-        let end = last.min(self.fds.len() - 1);
+        let end = last.min(len - 1);
         if cloexec_only {
-            for slot in &mut self.fds[first..=end] {
+            let mut fds = self.fds.lock();
+            let stop = end.min(fds.len().saturating_sub(1));
+            for slot in &mut fds[first..=stop] {
                 if let Some(desc) = slot.as_mut() {
                     desc.cloexec = true;
                 }
             }
         } else {
             for fd in first..=end {
-                if self.fds[fd].is_some() {
+                let is_open = self.fds.lock().get(fd).is_some_and(Option::is_some);
+                if is_open {
                     let _ = self.close(fd, tgid);
                 }
             }
@@ -1463,7 +1529,7 @@ impl Context {
         queue: &Arc<Mutex<crate::ipc::mqueue::PosixMQueue>>,
         tgid: usize,
     ) {
-        let still_open = self.fds.iter().flatten().any(
+        let still_open = self.fds.lock().iter().flatten().any(
             |d| matches!(&d.handle.lock().kind, Kind::MQueue(other) if Arc::ptr_eq(other, queue)),
         );
         if !still_open {
@@ -1716,10 +1782,13 @@ impl Context {
             return Err(Errno::IsDir);
         }
         let mut entries = Vec::new();
-        for (idx, slot) in self.fds.iter().enumerate() {
-            if slot.is_some() {
-                entries.try_reserve(1).map_err(|_| Errno::NoMem)?;
-                entries.push(idx);
+        {
+            let fds = self.fds.lock();
+            for (idx, slot) in fds.iter().enumerate() {
+                if slot.is_some() {
+                    entries.try_reserve(1).map_err(|_| Errno::NoMem)?;
+                    entries.push(idx);
+                }
             }
         }
         let file = OpenFile {
@@ -2147,7 +2216,7 @@ impl Context {
         let wfd = match self.install(w, flags & 0x80000 != 0) {
             Ok(fd) => fd,
             Err(e) => {
-                self.fds[rfd] = None;
+                self.fds.lock()[rfd] = None;
                 return Err(e);
             }
         };
@@ -4416,7 +4485,7 @@ pub struct ExecGarbage {
 impl Context {
     /// 返回当前 FD 槽位长度（供 `exec` 在可失败段为 `ExecGarbage` 预留容量）。
     pub fn fd_slots(&self) -> usize {
-        self.fds.len()
+        self.fds.lock().len()
     }
 }
 
@@ -4434,7 +4503,8 @@ pub fn prepare_close_exec(slots: usize) -> Result<ExecGarbage, Errno> {
 /// `garbage`，待调用方解锁后再统一 Drop。
 pub fn commit_close_exec(ctx: &mut Context, garbage: &mut ExecGarbage) {
     core::mem::swap(&mut ctx.aio, &mut garbage.aio);
-    for fd in &mut ctx.fds {
+    let mut fds = ctx.fds.lock();
+    for fd in fds.iter_mut() {
         if fd.as_ref().is_some_and(|d| d.cloexec) {
             if let Some(entry) = fd.take() {
                 if garbage.fds.len() < garbage.fds.capacity() {

@@ -1942,16 +1942,17 @@ fn process_call(
                 Ok(done)
             } else if args[0] & CLONE_THREAD != 0 {
                 fork_thread(parent, frame, args[0], args[1], args[2], tls, child_tid)
-            } else if args[0] & CLONE_VFORK != 0 {
-                match fork_vfork(parent, frame, args[0], args[1], args[2], child_tid) {
-                    Ok(pid) => {
+            } else {
+                match fork_clone(
+                    parent, frame, args[0], args[1], args[2], tls, child_tid, None,
+                ) {
+                    Ok((pid, true)) => {
                         *vfork_child = Some(pid);
                         return ProcessResult::Wait(WaitReason::Vfork(pid));
                     }
+                    Ok((pid, false)) => Ok(pid),
                     Err(e) => Err(e),
                 }
-            } else {
-                fork_user(parent, frame, args[0], args[1], args[2], child_tid, None)
             }
         }
         sysnr::FUTEX => {
@@ -3473,20 +3474,42 @@ fn kcmp_call(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
             core::cmp::Ordering::Greater => 2,
         }
     };
-    if kind == KCMP_FILE {
-        let fd1 = args[3] as u32 as i32;
-        let fd2 = args[4] as u32 as i32;
-        if fd1 < 0 || fd2 < 0 {
-            return Err(Errno::BadF);
+    const KCMP_VM: i32 = 1;
+    const KCMP_FILES: i32 = 2;
+    const KCMP_FS: i32 = 3;
+    const KCMP_SIGHAND: i32 = 4;
+    match kind {
+        KCMP_FILE => {
+            let fd1 = args[3] as u32 as i32;
+            let fd2 = args[4] as u32 as i32;
+            if fd1 < 0 || fd2 < 0 {
+                return Err(Errno::BadF);
+            }
+            let h1 = t1.fs.as_ref().ok_or(Errno::BadF)?.get(fd1 as usize)?;
+            let h2 = t2.fs.as_ref().ok_or(Errno::BadF)?.get(fd2 as usize)?;
+            Ok(cmp_order(
+                alloc::sync::Arc::as_ptr(&h1) as usize,
+                alloc::sync::Arc::as_ptr(&h2) as usize,
+            ))
         }
-        let h1 = t1.fs.as_ref().ok_or(Errno::BadF)?.get(fd1 as usize)?;
-        let h2 = t2.fs.as_ref().ok_or(Errno::BadF)?.get(fd2 as usize)?;
-        return Ok(cmp_order(
-            alloc::sync::Arc::as_ptr(&h1) as usize,
-            alloc::sync::Arc::as_ptr(&h2) as usize,
-        ));
+        KCMP_VM => {
+            let a = t1.space.as_ref().ok_or(Errno::NoProcess)?.id();
+            let b = t2.space.as_ref().ok_or(Errno::NoProcess)?.id();
+            Ok(cmp_order(a, b))
+        }
+        KCMP_FILES => {
+            let a = t1.fs.as_ref().ok_or(Errno::NoProcess)?.files_id();
+            let b = t2.fs.as_ref().ok_or(Errno::NoProcess)?.files_id();
+            Ok(cmp_order(a, b))
+        }
+        KCMP_FS => {
+            let a = t1.fs.as_ref().ok_or(Errno::NoProcess)?.fs_id();
+            let b = t2.fs.as_ref().ok_or(Errno::NoProcess)?.fs_id();
+            Ok(cmp_order(a, b))
+        }
+        KCMP_SIGHAND => Ok(cmp_order(t1.signal.sighand_id(), t2.signal.sighand_id())),
+        _ => Ok(cmp_order(t1.pid, t2.pid)),
     }
-    Ok(cmp_order(t1.pid, t2.pid))
 }
 
 /// pidfd_getfd(2)：复制目标进程指定 FD 的打开文件描述到调用进程（强制置位 FD_CLOEXEC）。
@@ -5075,78 +5098,68 @@ fn clone3_call(
         )?;
         return Ok((tid, false));
     }
-    if flags_usize & CLONE_VFORK != 0 {
-        let pid = fork_vfork(
-            parent,
-            frame,
-            flags_usize | (exit_signal as usize),
-            child_sp,
-            parent_tid,
-            child_tid,
-        )?;
-        return Ok((pid, true));
-    }
-    let pid = fork_user(
+    fork_clone(
         parent,
         frame,
         flags_usize,
         child_sp,
         parent_tid,
+        tls,
         child_tid,
         Some(exit_signal as u8),
-    )?;
-    Ok((pid, false))
-}
-
-/// 创建独立地址空间的子进程，保留父现场，子进程从下一条指令返回零。
-/// `override_exit_sig` 为 `Some(sig)` 时来自 `clone3(2)` 或 `vfork`，否则取 `flags & 0xff`（要求 SIGCHLD）。
-fn fork_user(
-    parent: Pid,
-    frame: &TrapFrame,
-    flags: usize,
-    stack: usize,
-    parent_tid: usize,
-    child_tid: usize,
-    override_exit_sig: Option<u8>,
-) -> Result<usize, Errno> {
-    fork_user_ext(
-        parent,
-        frame,
-        flags,
-        stack,
-        parent_tid,
-        child_tid,
-        override_exit_sig,
-        false,
     )
 }
 
+/// 通用 `clone(2)` / `clone3(2)` 进程派生：独立支持 `CLONE_VM`、`CLONE_FILES`、`CLONE_FS`、
+/// `CLONE_SIGHAND` 与 `CLONE_VFORK` 任意合法组合，保留父现场并按需挂起父进程。
 #[allow(clippy::too_many_arguments)]
-fn fork_user_ext(
+fn fork_clone(
     parent: Pid,
     frame: &TrapFrame,
     flags: usize,
     stack: usize,
     parent_tid: usize,
+    tls: usize,
     child_tid: usize,
     override_exit_sig: Option<u8>,
-    share_vm: bool,
-) -> Result<usize, Errno> {
-    let allowed = 0xff | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID | CLONE_PARENT_SETTID;
+) -> Result<(usize, bool), Errno> {
+    let allowed_flags = CLONE_VM
+        | CLONE_FS
+        | CLONE_FILES
+        | CLONE_SIGHAND
+        | CLONE_VFORK
+        | CLONE_SYSVSEM
+        | CLONE_SETTLS
+        | CLONE_PARENT_SETTID
+        | CLONE_CHILD_CLEARTID
+        | CLONE_DETACHED
+        | CLONE_CHILD_SETTID;
     let exit_sig = match override_exit_sig {
         Some(sig) => {
-            if flags & !(CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID | CLONE_PARENT_SETTID) != 0 {
+            if flags & !allowed_flags != 0 || sig > 64 {
                 return Err(Errno::Invalid);
             }
             sig
         }
         None => {
-            if flags & !allowed != 0 || flags & 0xff != 17 {
+            if flags & !(0xff | allowed_flags) != 0 {
                 return Err(Errno::Invalid);
             }
-            17
+            let sig = (flags & 0xff) as u8;
+            if sig > 64 {
+                return Err(Errno::Invalid);
+            }
+            sig
         }
     };
+    if flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0 {
+        return Err(Errno::Invalid);
+    }
+    let share_vm = flags & CLONE_VM != 0;
+    let share_files = flags & CLONE_FILES != 0;
+    let share_fs = flags & CLONE_FS != 0;
+    let share_sighand = flags & CLONE_SIGHAND != 0;
+    let is_vfork = flags & CLONE_VFORK != 0;
     if flags & CLONE_PARENT_SETTID != 0 {
         let reg = REGISTRY.lock();
         let space = reg
@@ -5190,7 +5203,7 @@ fn fork_user_ext(
         reg.group(parent)
             .and_then(|r| r.fs.as_ref())
             .ok_or(Errno::NoProcess)?
-            .fork()?
+            .clone_with(share_files, share_fs)?
     };
     // 两架构 TrapFrame 的 Copy 派生不同，Clone 是共同接口。
     #[allow(clippy::clone_on_copy)]
@@ -5199,6 +5212,9 @@ fn fork_user_ext(
     child_frame[TrapFrameArgs::RET] = 0;
     if stack != 0 {
         child_frame[TrapFrameArgs::SP] = stack;
+    }
+    if flags & CLONE_SETTLS != 0 {
+        child_frame[TrapFrameArgs::TLS] = tls;
     }
     let pid = super::registry::alloc_pid();
     let (policy, priority, nice, sched_flags, sched_dl) =
@@ -5244,11 +5260,19 @@ fn fork_user_ext(
             match pi.cmp(&ci) {
                 core::cmp::Ordering::Less => {
                     let (head, tail) = reg.records.split_at_mut(ci);
-                    tail[0].signal.fork_from(&head[pi].signal);
+                    if share_sighand {
+                        tail[0].signal.share_from(&head[pi].signal);
+                    } else {
+                        tail[0].signal.fork_from(&head[pi].signal);
+                    }
                 }
                 core::cmp::Ordering::Greater => {
                     let (head, tail) = reg.records.split_at_mut(pi);
-                    head[ci].signal.fork_from(&tail[0].signal);
+                    if share_sighand {
+                        head[ci].signal.share_from(&tail[0].signal);
+                    } else {
+                        head[ci].signal.fork_from(&tail[0].signal);
+                    }
                 }
                 core::cmp::Ordering::Equal => {}
             }
@@ -5376,48 +5400,12 @@ fn fork_user_ext(
     };
     super::keyring::inc_session_ref(inherited_session_kr);
     sched::enqueue(task);
-    Ok(pid)
+    Ok((pid, is_vfork))
 }
 
 /// 创建共享地址空间与文件表的新线程：退出信号必须为 0，必须同时带 CLONE_THREAD、
 /// CLONE_SIGHAND 与 CLONE_VM；另接受 CLONE_FS、CLONE_FILES、CLONE_SYSVSEM、
 /// CLONE_SETTLS 与三个 tid 标志，CLONE_DETACHED 按 Linux 忽略。
-/// vfork：子进程经引用计数与父进程共享同一地址空间（CLONE_VM | CLONE_VFORK），
-/// 父进程挂起到子进程 execve（替换自身空间）或退出（释放引用）后唤醒。
-fn fork_vfork(
-    parent: Pid,
-    frame: &TrapFrame,
-    flags: usize,
-    stack: usize,
-    parent_tid: usize,
-    child_tid: usize,
-) -> Result<Pid, Errno> {
-    let allowed = 0xff
-        | CLONE_VM
-        | CLONE_VFORK
-        | CLONE_PARENT_SETTID
-        | CLONE_CHILD_CLEARTID
-        | CLONE_CHILD_SETTID;
-    let exit_sig = (flags & 0xff) as u8;
-    if exit_sig > 64
-        || flags & (CLONE_VM | CLONE_VFORK) != (CLONE_VM | CLONE_VFORK)
-        || flags & !allowed != 0
-    {
-        return Err(Errno::Invalid);
-    }
-    let inner = flags & (CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID | CLONE_PARENT_SETTID);
-    fork_user_ext(
-        parent,
-        frame,
-        inner,
-        stack,
-        parent_tid,
-        child_tid,
-        Some(exit_sig),
-        true,
-    )
-}
-
 fn fork_thread(
     parent: Pid,
     frame: &TrapFrame,
