@@ -123,7 +123,7 @@ impl Ext4InodeMetadataUpdate {
             uid,
             gid,
             ctime: Some(Ext4TimeSpec::Now),
-            clear_suid_sgid_on_chown: true,
+            clear_suid_sgid_on_chown: uid.is_some() || gid.is_some(),
             ..Default::default()
         }
     }

@@ -112,6 +112,18 @@ pub fn mkdir_in_parent<B: BlockDevice>(
     name: &str,
     mode: u16,
 ) -> Ext4Result<InodeNumber> {
+    mkdir_in_parent_with_owner(device, fs, parent, name, mode, (0, 0))
+}
+
+/// 在指定父目录下创建子目录并设置属主/属组（父目录含 S_ISGID 时继承属组与 S_ISGID）。
+pub fn mkdir_in_parent_with_owner<B: BlockDevice>(
+    device: &mut Jbd2Dev<B>,
+    fs: &mut Ext4FileSystem,
+    parent: InodeNumber,
+    name: &str,
+    mode: u16,
+    (uid, gid): (u32, u32),
+) -> Ext4Result<InodeNumber> {
     if fs.readonly {
         return Err(Ext4Error::read_only());
     }
@@ -133,7 +145,12 @@ pub fn mkdir_in_parent<B: BlockDevice>(
         Err(e) if e.code == Errno::ENOENT => {}
         Err(e) => return Err(e),
     }
-    create_directory(device, fs, (parent, dir), name, mode, (0, 0))
+    let (child_mode, child_gid) = if dir.i_mode & Ext4Inode::S_ISGID != 0 {
+        (mode | Ext4Inode::S_ISGID, dir.gid())
+    } else {
+        (mode, gid)
+    };
+    create_directory(device, fs, (parent, dir), name, child_mode, (uid, child_gid))
 }
 
 fn create_directory<B: BlockDevice>(

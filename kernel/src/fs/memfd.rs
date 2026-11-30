@@ -316,6 +316,25 @@ pub fn chmod(ino: u32, mode: u16) -> Result<(), Errno> {
     Ok(())
 }
 
+/// 修改 memfd 属主与属组（None 保留对应字段；改属主/属组时按常规语义清除 setuid/setgid 位）。
+pub fn set_owner(ino: u32, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
+    let mut table = MEMFDS.lock();
+    let entry = table.get_mut(&ino).ok_or(Errno::BadF)?;
+    if let Some(u) = uid {
+        entry.uid = u;
+    }
+    if let Some(g) = gid {
+        entry.gid = g;
+    }
+    if uid.is_some() || gid.is_some() {
+        entry.mode &= !0o4000;
+        if entry.mode & 0o0010 != 0 {
+            entry.mode &= !0o2000;
+        }
+    }
+    Ok(())
+}
+
 /// fallocate(2) 内存文件处理：支持默认扩展、KEEP_SIZE、PUNCH_HOLE|KEEP_SIZE 与 ZERO_RANGE，
 /// 并严格校验 F_SEAL_GROW / F_SEAL_WRITE / F_SEAL_FUTURE_WRITE。
 pub fn fallocate(ino: u32, mode: u32, offset: usize, len: usize) -> Result<(), Errno> {

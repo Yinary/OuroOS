@@ -98,7 +98,12 @@ pub fn dispatch(
             match fs::query(&canonical, false) {
                 Ok(_) => Err(Errno::Exists),
                 Err(Errno::NoEntry) => {
-                    fs::create(p, &name, 0x4000 | ctx.creation_mode(a[2]))?;
+                    fs::create(
+                        p,
+                        &name,
+                        0x4000 | ctx.creation_mode(a[2]),
+                        (credentials.fsuid, credentials.fsgid),
+                    )?;
                     Ok(0)
                 }
                 Err(e) => Err(e),
@@ -119,8 +124,8 @@ pub fn dispatch(
         }
         sysnr::FACCESSAT => access_check_common(ctx, space, a, 0, credentials),
         sysnr::FCHOWNAT | sysnr::FCHOWN => chown(nr, ctx, space, a, credentials),
-        sysnr::FCHMOD => fchmod(ctx, space, a),
-        sysnr::FCHMODAT => fchmodat(ctx, space, a),
+        sysnr::FCHMOD => fchmod(ctx, a, credentials),
+        sysnr::FCHMODAT => fchmodat(ctx, space, a, credentials),
         sysnr::MKNODAT => mknodat(ctx, space, a, credentials),
         sysnr::FACCESSAT2 => access_check_common(ctx, space, a, a[3] as u32, credentials),
         sysnr::IOCTL => ioctl(ctx, space, a),
@@ -1295,8 +1300,15 @@ fn chown(
         let ino = if empty && path.is_empty() && dir != AT_FDCWD {
             fd_inode(dir as usize, true)?
         } else {
-            ctx.query(dir as usize, &path, empty, flags & AT_SYMLINK_NOFOLLOW == 0)?
-                .inode_handle()
+            ctx.query_path_with_credentials(
+                dir as usize,
+                &path,
+                empty,
+                flags & AT_SYMLINK_NOFOLLOW == 0,
+                credentials,
+            )?
+            .1
+            .inode_handle()
         };
         (ino, id(a[2]), id(a[3]))
     };
@@ -2207,28 +2219,23 @@ fn access_check_common(
 }
 
 /// fchmod(2)（fd, mode）：按已打开对象改权限位。fd 以 inode 身份生效，
-/// rename/unlink 后仍有效；目标无后备 inode（管道/procfs）时 ENOENT。
-fn fchmod(ctx: &Context, space: &UserAddressSpace, a: [usize; 6]) -> Result<usize, Errno> {
-    ctx.fchmod_fd(a[0], a[1], space)
+/// rename/unlink 后仍有效；O_PATH 返回 EBADF，目标无后备 inode 时 ENOENT。
+fn fchmod(ctx: &Context, a: [usize; 6], credentials: &Credentials) -> Result<usize, Errno> {
+    ctx.fchmod_fd(a[0] as u32 as usize, a[1], credentials)
 }
 
 /// fchmodat(2)（dirfd, path, mode）：按路径改权限位，跟随符号链接。
-/// 第四个参数不读取；FAT 卷返回 ENOTSUP。
-fn fchmodat(ctx: &Context, space: &UserAddressSpace, a: [usize; 6]) -> Result<usize, Errno> {
-    let path = ctx.path(a[0], &user_string(space, a[1])?)?;
-    let ino = fs::lookup(&path)?;
-    apply_chmod(path.as_str(), ino, a[2])
-}
-
-/// chmod 公共实现：mode 保留 07777（含 setuid/setgid/sticky），类型位由
-/// inode 持有；普通文件、目录与命名管道可改。
-fn apply_chmod(path: &str, ino: u32, mode: usize) -> Result<usize, Errno> {
-    let (cur_mode, ..) = fs::stat(ino)?;
-    if !matches!(cur_mode & 0xf000, 0x8000 | 0x4000 | 0x1000) {
-        return Err(Errno::Invalid);
-    }
-    fs::chmod_by_ino(ino, path, mode as u16 & 0o7777)?;
-    Ok(0)
+/// 第四个参数不读取；FAT/Ext2 卷返回 ENOTSUP。
+fn fchmodat(
+    ctx: &Context,
+    space: &UserAddressSpace,
+    a: [usize; 6],
+    credentials: &Credentials,
+) -> Result<usize, Errno> {
+    let dir = a[0] as u32 as i32 as isize as usize;
+    let input = user_string(space, a[1])?;
+    let (path, info) = ctx.query_path_with_credentials(dir, &input, false, true, credentials)?;
+    fs::chmod_apply(path.as_str(), info.inode_handle(), a[2], credentials)
 }
 
 /// Linux mknodat：创建普通或特殊节点；设备节点要求特权，/dev 块设备保留注册语义。

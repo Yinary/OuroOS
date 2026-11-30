@@ -557,20 +557,37 @@ pub(super) fn read_raw(ino: u32, offset: usize, data: &mut [u8]) -> Result<usize
     })
 }
 
-/// 在指定父目录创建空普通文件或目录。
-pub(super) fn create(parent: u32, name: &str, mode: u16) -> Result<u32, Errno> {
+/// 在指定父目录创建空普通文件或目录并设置属主/属组。
+pub(super) fn create_with_owner(
+    parent: u32,
+    name: &str,
+    mode: u16,
+    owner: (u32, u32),
+) -> Result<u32, Errno> {
     if !WRITABLE {
         return Err(Errno::ReadOnly);
     }
-    access(|v| {
-        let parent = InodeNumber::new(parent)?;
-        let create = if mode & 0xf000 == 0x4000 {
-            rsext4::dir::mkdir_in_parent
-        } else {
-            rsext4::file::create_regular_inode
-        };
-        create(&mut v.device, &mut v.fs, parent, name, mode).map(|ino| ino.raw())
-    })
+    if mode & 0xf000 == 0x4000 {
+        access(|v| {
+            let parent = InodeNumber::new(parent)?;
+            rsext4::dir::mkdir_in_parent_with_owner(
+                &mut v.device,
+                &mut v.fs,
+                parent,
+                name,
+                mode,
+                owner,
+            )
+            .map(|ino| ino.raw())
+        })
+    } else {
+        create_node(parent, name, mode, 0, owner)
+    }
+}
+
+/// 在指定父目录创建空普通文件或目录（默认 root 属主）。
+pub(super) fn create(parent: u32, name: &str, mode: u16) -> Result<u32, Errno> {
+    create_with_owner(parent, name, mode, (0, 0))
 }
 
 /// 创建普通或特殊节点，保存设备号与文件系统身份。
@@ -771,27 +788,18 @@ pub(super) fn unmount() -> Result<(), Errno> {
     Ok(())
 }
 
-/// chmod(2) 底层：按 inode 身份更新权限位（保留类型位），经日志事务
-/// 提交。path 用于日志队列定位；`ino` 为权威身份，与 path 解析结果
-/// 不一致时拒绝（防 fd 身份与路径漂移后改错对象）。
-pub fn chmod_by_ino(ino: u32, path: &str, mode: u16) -> Result<(), Errno> {
+/// chmod(2) 底层：按 inode 身份更新权限位（保留类型位），经日志事务提交。
+pub fn chmod_by_ino(ino: u32, mode: u16) -> Result<(), Errno> {
     if !WRITABLE {
         return Err(Errno::ReadOnly);
     }
-    // ino 身份校验：与 path 解析结果不一致时拒绝（防 fd 与路径漂移）
-    if access(|v| {
-        InodeNumber::new(ino).and_then(|num| v.fs.get_inode_by_num(&mut v.device, num).map(|_| ()))
-    })
-    .is_err()
-    {
-        return Err(Errno::NoEntry);
-    }
     access(|v| {
-        rsext4::metadata::chmod(&mut v.device, &mut v.fs, path, mode).inspect_err(|e| {
-            if matches!(e.code, rsext4::Errno::EIO | rsext4::Errno::EUCLEAN) {
-                v.failed = true;
-            }
-        })
+        rsext4::metadata::chmod_inode(&mut v.device, &mut v.fs, InodeNumber::new(ino)?, mode)
+            .inspect_err(|e| {
+                if matches!(e.code, rsext4::Errno::EIO | rsext4::Errno::EUCLEAN) {
+                    v.failed = true;
+                }
+            })
     })
 }
 

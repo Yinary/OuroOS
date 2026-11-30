@@ -877,6 +877,24 @@ impl Context {
             .map(|(_, info)| info)
     }
 
+    /// 按文件系统凭证解析路径并校验沿途目录搜索权限；空路径配合 `empty` 时查询 dirfd。
+    pub(crate) fn query_path_with_credentials(
+        &self,
+        dir: usize,
+        input: &str,
+        empty: bool,
+        follow: bool,
+        credentials: &crate::task::Credentials,
+    ) -> Result<(String, fs::Metadata), Errno> {
+        if input.is_empty() {
+            if !empty {
+                return Err(Errno::NoEntry);
+            }
+            return Ok((String::new(), self.query(dir, input, true, follow)?));
+        }
+        self.link_path(dir, input, follow, credentials)
+    }
+
     fn link_path(
         &self,
         dir: usize,
@@ -1467,16 +1485,20 @@ impl Context {
     }
 
     /// fchmod(2)（fd, mode）：按已打开对象的 inode 身份改权限位，
-    /// rename/unlink 后仍有效；非 inode FD 返回 ENOENT（fd 无权限位语义）。
+    /// rename/unlink 后仍有效；O_PATH 返回 EBADF，非 inode FD 返回 EINVAL/ENOENT。
     pub(crate) fn fchmod_fd(
         &self,
         fd: usize,
         mode: usize,
-        space: &crate::mm::address_space::UserAddressSpace,
+        credentials: &crate::task::Credentials,
     ) -> Result<usize, Errno> {
+        const O_PATH: usize = 0x200000;
         let handle = self.get(fd)?;
         let (ino, path) = {
             let f = handle.lock();
+            if f.status_flags() & O_PATH != 0 {
+                return Err(Errno::BadF);
+            }
             match &f.kind {
                 Kind::Inode { ino, path, .. } => {
                     if f.detached_directory() {
@@ -1488,7 +1510,7 @@ impl Context {
                 _ => return Err(Errno::NoEntry),
             }
         };
-        super::chmod_apply(path.as_str(), ino, mode, space)
+        super::chmod_apply(path.as_str(), ino, mode, credentials)
     }
 
     /// ioctl(2) 的设备分派：当前仅 RTC 设备支持 RTC_RD_TIME（读硬件

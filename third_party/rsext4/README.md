@@ -23,7 +23,8 @@ OuroOS 随库维护以下补丁。
 - 大目录硬链接性能。单卷缓存一个线性大目录的名称指纹，命中后核对原始目录项，最多 131072 个槽位。分配失败回退扫描；插入优先尝试上次成功的逻辑块。满块只读检查；删除保留可核验的候选指纹，重命名、目录 inode 修改和回滚使索引失效。
 
 - 按父目录 inode 移除空目录名。更新父目录链接数和被移除目录的链接数，复用目录块与 inode 回滚，以及无引用时的 inode 回收。
-- 按 inode 修改归属。新增 `metadata::chown_inode`，路径和 FD 共用现有属主、属组、ctime 和校验和更新。
+- 按 inode 修改归属。新增 `metadata::chown_inode`，路径和 FD 共用现有属主、属组、ctime 和校验和更新；`clear_setid_bits_for_chown` 保留目录位并在无 `S_IXGRP` 时保留强制锁 `S_ISGID`。
+- 按 inode 修改权限位。新增 `metadata::chmod_inode`，使 `fchmod` 真正按 inode 身份更新权限位而不依赖旧路径（支持已删名、已重命名与 FIFO 节点）；新增 `dir::mkdir_in_parent_with_owner` 写入创建者属主/属组并继承父目录 `S_ISGID`。
 - 按 inode 更新时间。新增 `metadata::utimens_inode`，复用已有时间字段、校验和与元数据更新流程，供 FD 和符号链接操作使用；双方均 Omit 时不写入，只读卷拒绝实际更新。
 
 - 按父 inode 重命名。新增 `file::rename_entry` 与旧目标延迟回收接口，路径版 rename/mv 复用；替换时不先删除目标，校验类型与空目录，更新父目录链接数及 `..`。失败恢复保存的目录块和 inode，插入失败撤销已发布名称，已扩容空间保留作目录容量；不保证掉电原子性。外部 xattr 或有块的旧式映射目标暂拒绝替换。
