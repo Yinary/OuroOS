@@ -135,6 +135,8 @@ pub(crate) struct DirEntry<'a> {
 
 /// 初始化 Ext4 根卷；无磁盘时允许继续启动。
 pub fn init() -> Result<(), Errno> {
+    #[cfg(debug_assertions)]
+    locks::self_test();
     ext4::init()
 }
 

@@ -316,6 +316,8 @@ pub enum Errno {
     NoDevice,
     TooManyFiles,
     Range,
+    /// EDEADLK: 检测到 POSIX 记录锁死锁环。
+    Deadlock,
     NameTooLong,
     Loop,
     CrossDevice,
@@ -417,6 +419,7 @@ impl Errno {
             Self::NoDevice => 19,
             Self::TooManyFiles => 24,
             Self::Range => 34,
+            Self::Deadlock => 35,
             Self::NameTooLong => 36,
             Self::Loop => 40,
             Self::CrossDevice => 18,
@@ -612,8 +615,10 @@ pub enum UnlockedFlow {
 }
 
 /// 在 `REGISTRY` 锁外分发文件、磁盘、网络与内存映射类系统调用。
+#[allow(clippy::too_many_arguments)]
 pub fn dispatch_unlocked(
     cx: &mut TrapFrame,
+    tid: usize,
     tgid: usize,
     space: &mut UserAddressSpace,
     fs: &mut crate::fs::context::Context,
@@ -732,6 +737,7 @@ pub fn dispatch_unlocked(
                 space,
                 fs,
                 credentials,
+                tid as u32,
                 tgid as u32,
                 pipe_write_done,
                 &mut sigpipe,

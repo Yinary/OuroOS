@@ -305,7 +305,7 @@ try_lock 失败即报告“持锁跨调度”。
 | ioctl | 支持 `/dev/misc/rtc` 的 `RTC_RD_TIME` 、块设备的 BLKGETSIZE64 与管道/普通文件的 `FIONREAD`（`0x541B`，返回当前可读字节数 `i32`；cmd 按 `unsigned int` 截断比较）；其余命令与设备一律 ENOTTY | 终端 TCGETS/TCWINSZ、FIONBIO 等未实现（more 依赖的 isatty 降级为非终端） | 未实现 |
 | read/write/readv/writev | 小读写（≤256 字节）使用栈缓冲免锁，大读写复用单槽 64 KiB 可失败堆缓冲区；向量描述符先复制到内核，最多 1024 项，总长度超过 ssize_t 返回 EINVAL；每次最多搬运 0x7ffff000 字节；遇短传输、EOF 或错误停止，已有进展时返回已完成长度 | 用户缓冲区按页交付，读只推进实际交付的偏移；完整调用持有打开文件锁；OOM 返回 ENOMEM，零长度不分配数据缓冲区 | 无偏差 |
 | pread64/pwrite64/preadv/pwritev | 指定独立偏移，不修改共享文件偏移；负偏移 EINVAL，流式对象 ESPIPE；rv64/la64 原始向量定位 ABI 使用完整 pos_l，忽略 pos_h；O_APPEND 下定位写仍追加，与 Linux 已知行为一致 | Ext4 文件超限 EFBIG 独立于参数过长 E2BIG；部分错误仍按已完成字节数返回；`preadv2/pwritev2` 见下方专行 | 无偏差 |
-| fcntl / flock | 支持 F_DUPFD/F_DUPFD_CLOEXEC、F_GETFD/F_SETFD、F_GETFL/F_SETFL、F_GETPIPE_SZ/F_SETPIPE_SZ，以及 POSIX 记录锁（F_GETLK/F_SETLK/F_SETLKW，归属线程组，关闭同文件任一 FD 或进程退出自动释放）、OFD 记录锁（F_OFD_GETLK/F_OFD_SETLK/F_OFD_SETLKW，归属打开文件描述，最后引用关闭释放）与 BSD `flock(32)`（LOCK_SH/LOCK_EX/LOCK_UN/LOCK_NB，归属打开文件描述）；区间支持拆分与合并，阻塞冲突经调度器等待唤醒；从下界选最低空闲 FD，受进程 RLIMIT_NOFILE（默认软 1024 / 硬 4096）约束；cloexec 属于描述符，偏移与状态由 dup/fork 共享；F_SETPIPE_SZ 按页向上对齐并限 4 KiB..1 MiB，低于已缓冲字节数返回 EBUSY，非管道返回 EINVAL | F_SETFL 仅修改 O_APPEND/O_NONBLOCK，访问模式、创建与同步标志不变；请求 O_ASYNC/O_DIRECT/O_NOATIME 返回 EOPNOTSUPP 且不修改状态；未知命令返回 EINVAL；尚未实现死锁环检测（EDEADLK）、强制锁、F_SETLEASE 与异步通知 | 未实现：死锁环检测、强制锁、异步通知 |
+| fcntl / flock | 支持 F_DUPFD/F_DUPFD_CLOEXEC、F_GETFD/F_SETFD、F_GETFL/F_SETFL、F_GETPIPE_SZ/F_SETPIPE_SZ，以及 POSIX 记录锁（F_GETLK/F_SETLK/F_SETLKW，归属线程组，关闭同文件任一 FD 或进程退出自动释放，`F_SETLKW` 阻塞前经等待图 BFS 检环并立即返回 `EDEADLK`）、OFD 记录锁（F_OFD_GETLK/F_OFD_SETLK/F_OFD_SETLKW，归属打开文件描述，最后引用关闭释放）与 BSD `flock(32)`（LOCK_SH/LOCK_EX/LOCK_UN/LOCK_NB，归属打开文件描述）；区间支持拆分与合并，阻塞冲突经调度器等待唤醒；从下界选最低空闲 FD，受进程 RLIMIT_NOFILE（默认软 1024 / 硬 4096）约束；cloexec 属于描述符，偏移与状态由 dup/fork 共享；F_SETPIPE_SZ 按页向上对齐并限 4 KiB..1 MiB，低于已缓冲字节数返回 EBUSY，非管道返回 EINVAL | F_SETFL 仅修改 O_APPEND/O_NONBLOCK，访问模式、创建与同步标志不变；请求 O_ASYNC/O_DIRECT/O_NOATIME 返回 EOPNOTSUPP 且不修改状态；未知命令返回 EINVAL；尚未实现强制锁、F_SETLEASE 与异步通知 | 未实现：强制锁、异步通知 |
 | pipe | 默认容量 64 KiB（可经 F_SETPIPE_SZ 在 4 KiB..1 MiB 调整）；遵循 POSIX PIPE_BUF（4096 字节）原子写语义，阻塞模式下大块写持续等待直至写完请求字节数（跨挂起保留已写进度，中途遇信号打断返回已写字节数，中途读端全关发 SIGPIPE 并返回已写字节数）；`O_NONBLOCK` 模式下大块写按空闲空间部分写入或返回 EAGAIN；读路径通过 `VecDeque::as_slices` 批量切片拷贝；读空或无空间时按实例定向等待；总长不超过 4 KiB 的 writev 合并后写入，空间不足不写入前缀；无读者返回 EPIPE | SIGPIPE 与 -EPIPE 并行产生同 Linux（§4.5，默认处置下写者死于信号、见不到 EPIPE）；运行期 VecDeque 扩容的不可失败分配仍待处理；复制失败只消费已交付数据 | 欠账：扩容的不可失败分配 |
 | wait4 | pid>0 指定孩子，-1 等任意孩子，0 等本进程组的孩子，<-1 等进程组 -pid 的孩子（pid==INT_MIN 返回 ESRCH）；无僵尸则阻塞，无孩子 ECHILD；WNOHANG 支持；status 按 ExitInfo：正常 `(code&255)<<8`、死于信号 `sig`；rusage 非空时写出被收割子进程及其已收割后代的总 CPU 时间、`ru_maxrss`、`ru_minflt`、`ru_majflt`（无效指针返 EFAULT） | 语义接近；无 core 位 | 未实现：core 位 |
 | setpgid/getpgid/setsid/getsid | fork 继承进程组与会话，exec 保留；setpgid 只能作用于自身或尚未 exec 的同会话孩子，目标组须在同一会话，会话首领不能改组；setsid 以调用者为首领建立新会话与新进程组，调用者已是进程组首领时 EPERM | 无控制终端；孤儿进程组向停止成员发 SIGHUP/SIGCONT 的规则未实现 | 未实现：控制终端与孤儿进程组规则 |
@@ -398,7 +398,7 @@ FS 通过 `fs::mapping` 注册 MM 映射钩子：注册后，长度改变先由 
 
 | 类别 | 缺口 |
 |---|---|
-| 基础调用 | 终端 `ioctl`（`TCGETS`/`TCWINSZ` 等）返回 `ENOTTY`；文件锁死锁环检测（`EDEADLK`）与异步通知未实现 |
+| 基础调用 | 终端 `ioctl`（`TCGETS`/`TCWINSZ` 等）返回 `ENOTTY`；文件锁强制锁与异步通知未实现 |
 | 信号残余 | 停止/继续状态机、RT 排队、core 位等偏差与欠账集中登记 §4.5 |
 | ELF（动态库） | 内核不加载 DT_NEEDED 库（由用户态解释器完成）；`dlopen` 复杂场景待进一步覆盖 |
 | mm | 用户可捕获的 `SIGBUS` 文件后备故障信号处理器；用户页执行禁止（NX）；通用读写页缓存与换出 |

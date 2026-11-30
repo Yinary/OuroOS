@@ -267,6 +267,7 @@ pub fn user_task_entry() -> ! {
                                     let (space, fs, pipe_write_done) = lease.parts_mut();
                                     match crate::syscall::dispatch_unlocked(
                                         &mut frame,
+                                        pid,
                                         tgid,
                                         space,
                                         fs,
@@ -569,6 +570,9 @@ pub fn user_task_entry() -> ! {
                             break;
                         }
                     }
+                }
+                if frame[TrapFrameArgs::SYSCALL] == sysnr::FCNTL {
+                    crate::fs::locks::clear_waiter(pid as u32);
                 }
             }
             Action::Continue => sched::resume_check(),
