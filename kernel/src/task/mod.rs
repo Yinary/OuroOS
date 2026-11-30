@@ -3,6 +3,7 @@
 //! 完整契约见 docs/ostd-contracts.md §3。
 
 pub(crate) mod futex;
+pub(crate) mod keyring;
 pub mod sched;
 pub mod signal;
 // Issue 指定的 `task/mod.rs` + `task/task.rs` 布局会自然形成同名子模块。
@@ -326,6 +327,8 @@ pub struct ProcessRecord {
     pub personality: u32,
     /// pidfd_open(2) 按需创建的进程实例句柄，退出时置位并唤醒 poll/epoll。
     pub pidfd_state: Option<Arc<PidFdState>>,
+    /// 进程级密钥环槽（进程密钥环、会话密钥环与默认 reqkey 策略，零堆分配）。
+    pub keyring: keyring::ProcessKeyrings,
 }
 
 impl ProcessRecord {
@@ -404,6 +407,8 @@ pub struct ThreadRecord {
     pub no_new_privs: bool,
     /// 阻塞管道大块写入跨挂起重启时的已写字节数（仅在返回 WouldBlock 保留 syscall PC 时非零）。
     pub pipe_write_done: usize,
+    /// 线程私有密钥环 serial（0 表示尚未创建，零堆分配）。
+    pub thread_keyring: i32,
 }
 
 /// 注册表本体。pid 0 保留（"无任务"标识）。
@@ -865,6 +870,7 @@ mod registry {
             ioprio: 0,
             personality: 0,
             pidfd_state: None,
+            keyring: keyring::ProcessKeyrings::default(),
             user_ns: 0,
             system_ns: 0,
             max_rss_kib: 0,
@@ -890,6 +896,7 @@ mod registry {
             default_timer_slack_ns: DEFAULT_TIMER_SLACK_NS,
             no_new_privs: false,
             pipe_write_done: 0,
+            thread_keyring: 0,
         });
     }
 
@@ -918,6 +925,7 @@ mod registry {
             default_timer_slack_ns: timer_slack_ns,
             no_new_privs,
             pipe_write_done: 0,
+            thread_keyring: 0,
         });
         proc_sync_stats_holding(reg, tgid);
     }
@@ -925,14 +933,22 @@ mod registry {
     /// 删除线程记录并判断线程组是否已全部退出。
     /// 返回 Some 表示这是组内最后一个线程，调用方接着按组退出处理。
     pub fn record_thread_exit(tid: Pid, exit: ExitInfo) -> Option<ExitInfo> {
-        let mut reg = REGISTRY.lock();
-        let tgid = reg.thread(tid)?.tgid;
-        reg.remove_thread(tid);
-        let remaining = reg.threads.iter().filter(|t| t.tgid == tgid).count();
-        if remaining == 0 {
+        let (thread_kr, group_done) = {
+            let mut reg = REGISTRY.lock();
+            let thread = reg.thread(tid)?;
+            let tgid = thread.tgid;
+            let thread_kr = thread.thread_keyring;
+            reg.remove_thread(tid);
+            let remaining = reg.threads.iter().filter(|t| t.tgid == tgid).count();
+            if remaining != 0 {
+                proc_sync_stats_holding(&reg, tgid);
+            }
+            (thread_kr, remaining == 0)
+        };
+        keyring::on_thread_exit(thread_kr);
+        if group_done {
             return Some(exit);
         }
-        proc_sync_stats_holding(&reg, tgid);
         None
     }
 
@@ -988,7 +1004,8 @@ mod registry {
                 ..Default::default()
             };
             let exit_sig = rec.exit_signal;
-            let taken = (rec.space.take(), rec.fs.take());
+            let proc_kr = core::mem::take(&mut rec.keyring);
+            let taken = (rec.space.take(), rec.fs.take(), proc_kr);
             proc_sync_stats_holding(&reg, pid);
             if had_itimer {
                 recompute_next_itimer(&reg);
@@ -1147,10 +1164,11 @@ mod registry {
             debug_assert!(!orphan || reg.records.iter().all(|r| r.pid != pid));
             taken
         };
-        // 锁外释放该进程持有的全部 POSIX 记录锁与 POSIX 消息队列通知，再 Drop 地址空间与 FD 表。
+        // 锁外释放该进程持有的全部 POSIX 记录锁、POSIX 消息队列通知与密钥环引用，再 Drop 地址空间与 FD 表。
         crate::fs::locks::release_process_locks(pid as u32);
         crate::ipc::mqueue::on_process_exit(pid);
-        drop(taken);
+        keyring::on_process_exit(taken.2);
+        drop((taken.0, taken.1));
     }
 
     /// wait 成功后收割：从表中删除记录并返回子进程（含其已收割后代）的总资源使用统计。

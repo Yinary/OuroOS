@@ -1844,6 +1844,9 @@ fn process_call(
         sysnr::PIDFD_OPEN => pidfd_open(parent, args),
         sysnr::PIDFD_SEND_SIGNAL => pidfd_send_signal(parent, args),
         sysnr::PIDFD_GETFD => pidfd_getfd(parent, args),
+        sysnr::ADD_KEY => super::keyring::sys_add_key(parent, args),
+        sysnr::REQUEST_KEY => super::keyring::sys_request_key(parent, args),
+        sysnr::KEYCTL => super::keyring::sys_keyctl(parent, args),
         sysnr::GETRUSAGE => get_rusage(parent, args),
         sysnr::SCHED_SETSCHEDULER => sched_setscheduler(parent, args),
         sysnr::SCHED_SETPARAM => sched_setparam(parent, args),
@@ -4609,6 +4612,7 @@ fn fork_user(
                 membarrier_registered,
                 ioprio,
                 personality,
+                parent_keyring,
             ) = {
                 let p = &reg.records[pi];
                 (
@@ -4623,6 +4627,7 @@ fn fork_user(
                     p.membarrier_registered,
                     p.ioprio,
                     p.personality,
+                    p.keyring,
                 )
             };
             // 子进程继承备用栈，pending/info 清零；child_subreaper 按 prctl(2) 在 fork 时清零。
@@ -4643,6 +4648,12 @@ fn fork_user(
             child.membarrier_registered = membarrier_registered;
             child.ioprio = ioprio;
             child.personality = personality;
+            child.keyring = super::keyring::ProcessKeyrings {
+                process_keyring: 0,
+                session_keyring: parent_keyring.session_keyring,
+                auth_key: 0,
+                reqkey_defl: parent_keyring.reqkey_defl,
+            };
         }
         let parent_thread = reg.threads.iter().position(|t| t.tid == parent);
         let child_thread = reg.threads.iter().position(|t| t.tid == pid);
@@ -4682,7 +4693,7 @@ fn fork_user(
         super::proc_table_set_no_new_privs(pid, child_nnp);
         super::proc_table_set_timer_slack(pid, child_slack);
     }
-    {
+    let inherited_session_kr = {
         let mut locked = REGISTRY.lock();
         let reg = &mut *locked;
         proc_sync_holding(&reg.records, pid);
@@ -4701,7 +4712,9 @@ fn fork_user(
                 );
             }
         }
-    }
+        reg.group(pid).map_or(0, |r| r.keyring.session_keyring)
+    };
+    super::keyring::inc_session_ref(inherited_session_kr);
     sched::enqueue(task);
     Ok(pid)
 }
