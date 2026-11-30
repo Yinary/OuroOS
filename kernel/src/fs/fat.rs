@@ -1,12 +1,20 @@
 //! FAT 挂载卷与按路径访问；使用锁定的 rust-fatfs（MIT）。
+#![forbid(unsafe_code)]
+
 use crate::{drivers, syscall::Errno};
 use alloc::{string::String, vec::Vec};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use fatfs::{FileSystem, FsOptions, IoBase, IoError, Read, Seek, SeekFrom, Write};
 use spin::Mutex;
 static MOUNTS: Mutex<Vec<Mount>> = Mutex::new(Vec::new());
+static MOUNT_COUNT: AtomicUsize = AtomicUsize::new(0);
 static NEXT_DEVICE: AtomicU32 = AtomicU32::new(2);
 static NEXT: AtomicU32 = AtomicU32::new(0x8000_0000);
+
+/// 当前是否存在已挂载的 FAT 卷，用于无挂载时的无锁快路径。
+pub(super) fn has_mounts() -> bool {
+    MOUNT_COUNT.load(Ordering::Acquire) != 0
+}
 
 /// 判断路径本身或其子目录是否有挂载点。
 /// 挂载记录快照（/proc/mounts 用）：(设备名, 挂载点)
@@ -24,6 +32,9 @@ pub(super) fn mount_list() -> Vec<(String, String)> {
 }
 
 pub(super) fn contains_mount(path: &str) -> bool {
+    if !has_mounts() {
+        return false;
+    }
     MOUNTS.lock().iter().any(|m| {
         m.path == path
             || m.path
@@ -38,6 +49,7 @@ struct Node {
 }
 struct Mount {
     device: u64,
+    disk: usize,
     path: String,
     fs: FileSystem<Disk>,
     nodes: Vec<Node>,
@@ -136,16 +148,23 @@ pub fn mount(source: &str, target: &str) -> Result<(), Errno> {
     mounts.try_reserve(1).map_err(|_| Errno::NoMem)?;
     mounts.push(Mount {
         device: NEXT_DEVICE.fetch_add(1, Ordering::Relaxed) as u64,
+        disk: id,
         path: string(target)?,
         fs,
         nodes: Vec::new(),
     });
+    MOUNT_COUNT.store(mounts.len(), Ordering::Release);
     Ok(())
+}
+
+/// 检查是否有 FAT 卷挂载在指定块设备上。
+pub(super) fn uses_disk(disk: usize) -> bool {
+    MOUNTS.lock().iter().any(|m| m.disk == disk)
 }
 /// 挂载源解析：严格按设备名（/dev/vd<字母>[分区]）对应总线枚举的块
 /// 设备与分区，无任何内容/位置驱动的别名特判。缺失设备返回 NoDevice，
 /// 由调用者如实报告。
-fn resolve_source(source: &str) -> Result<(usize, usize), Errno> {
+pub(super) fn resolve_source(source: &str) -> Result<(usize, usize), Errno> {
     // 1) 常规设备名解析（/dev/vd<字母>[分区]，总线枚举顺序）
     let dev = source.strip_prefix("/dev/vd").ok_or(Errno::NoDevice)?;
     let b = dev.as_bytes();
@@ -176,6 +195,7 @@ pub fn unmount(target: &str) -> Result<(), Errno> {
         return Err(Errno::Busy);
     }
     let m = mounts.remove(i);
+    MOUNT_COUNT.store(mounts.len(), Ordering::Release);
     m.fs.unmount().map_err(error)
 }
 fn node(m: &mut Mount, path: &str) -> Result<u32, Errno> {
@@ -193,6 +213,9 @@ fn node(m: &mut Mount, path: &str) -> Result<u32, Errno> {
 }
 /// 若路径落入 FAT 挂载点，返回其虚拟 inode。
 pub fn lookup(path: &str) -> Result<Option<u32>, Errno> {
+    if !has_mounts() {
+        return Ok(None);
+    }
     let mut mounts = MOUNTS.lock();
     let Some(m) = mounts
         .iter_mut()
@@ -221,6 +244,7 @@ fn access<T>(ino: u32, f: impl FnOnce(&mut Mount, usize) -> Result<T, Errno>) ->
     }
     Err(Errno::NoEntry)
 }
+/// 查询 FAT 虚拟节点模式、字节长度、链接数与块计数。
 pub fn stat(ino: u32) -> Result<(u16, u64, u16, u64), Errno> {
     access(ino, |m, i| {
         let path = &m.nodes[i].path;
@@ -246,6 +270,7 @@ pub(super) fn metadata(ino: u32) -> Result<super::Metadata, Errno> {
         ..Default::default()
     })
 }
+/// 从 FAT 虚拟节点指定偏移读取字节到内核缓冲。
 pub fn read(ino: u32, offset: usize, out: &mut [u8]) -> Result<usize, Errno> {
     access(ino, |m, i| {
         let mut file = m.fs.root_dir().open_file(&m.nodes[i].path).map_err(error)?;
@@ -271,6 +296,7 @@ pub(super) fn filesystem_stats(ino: u32) -> Result<super::FileSystemStats, Errno
         })
     })
 }
+/// 向 FAT 虚拟节点指定偏移写入数据。
 pub fn write(ino: u32, offset: usize, data: &[u8]) -> Result<usize, Errno> {
     access(ino, |m, i| {
         let mut file = m.fs.root_dir().open_file(&m.nodes[i].path).map_err(error)?;
@@ -280,6 +306,7 @@ pub fn write(ino: u32, offset: usize, data: &[u8]) -> Result<usize, Errno> {
         Ok(n)
     })
 }
+/// 在 FAT 目录节点下创建普通文件并返回虚拟 inode。
 pub fn create(parent: u32, name: &str, mode: u16) -> Result<u32, Errno> {
     access(parent, |m, i| {
         let mut path = string(&m.nodes[i].path)?;
@@ -296,24 +323,28 @@ pub fn create(parent: u32, name: &str, mode: u16) -> Result<u32, Errno> {
         node(m, &path)
     })
 }
+/// 将 FAT 文件截断为零长度。
 pub fn truncate(ino: u32) -> Result<(), Errno> {
     access(ino, |m, i| {
         let mut file = m.fs.root_dir().open_file(&m.nodes[i].path).map_err(error)?;
         file.truncate().map_err(error)
     })
 }
+/// 递增 FAT 虚拟节点的打开引用计数。
 pub fn retain(ino: u32) -> Result<(), Errno> {
     access(ino, |m, i| {
         m.nodes[i].opens += 1;
         Ok(())
     })
 }
+/// 递减 FAT 虚拟节点的打开引用计数。
 pub fn release(ino: u32) {
     let _ = access(ino, |m, i| {
         m.nodes[i].opens = m.nodes[i].opens.saturating_sub(1);
         Ok(())
     });
 }
+/// 删除未被引用的 FAT 文件目录项。
 pub fn unlink(ino: u32) -> Result<(), Errno> {
     access(ino, |m, i| {
         if m.nodes[i].opens != 0 {

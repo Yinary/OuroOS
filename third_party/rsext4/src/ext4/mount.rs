@@ -62,8 +62,15 @@ impl Ext4FileSystem {
         self.block_allocator = BlockAllocator::new(&self.superblock);
         self.inode_allocator = InodeAllocator::new(&self.superblock);
         self.bitmap_cache = BitmapCache::create_default();
-        self.inodetable_cache =
+        let inode_cache =
             InodeCache::new(INODE_CACHE_MAX, Self::inode_cache_size(&self.superblock));
+        // OuroOS patch: 配置延迟 inode 校验种子，落盘编码前统一更新校验和。
+        if ext4_superblock_has_metadata_csum(&self.superblock) {
+            inode_cache.set_checksum_seed(Some(
+                crate::crc32c::ext4_crc32c_seed_from_superblock(&self.superblock),
+            ));
+        }
+        self.inodetable_cache = inode_cache;
         self.datablock_cache = DataBlockCache::new(DATABLOCK_CACHE_MAX, BLOCK_SIZE);
         Ok(())
     }
@@ -184,6 +191,12 @@ impl Ext4FileSystem {
         // Using a wrong inode size will make inode table offsets incorrect and may read zeroed inodes
         // (e.g. /dev becomes mode=0, then VFS mount fails with ENOTDIR).
         let inode_cache = InodeCache::new(INODE_CACHE_MAX, Self::inode_cache_size(&superblock));
+        // OuroOS patch: 配置延迟 inode 校验种子，落盘编码前统一更新校验和。
+        if ext4_superblock_has_metadata_csum(&superblock) {
+            inode_cache.set_checksum_seed(Some(
+                crate::crc32c::ext4_crc32c_seed_from_superblock(&superblock),
+            ));
+        }
         debug!("Inode cache initialized");
 
         let datablock_cache = DataBlockCache::new(DATABLOCK_CACHE_MAX, BLOCK_SIZE);
@@ -202,6 +215,7 @@ impl Ext4FileSystem {
             mounted: true,
             readonly: options.readonly,
             journal_sb_block_start: None,
+            directory_index: None,
         };
         // Dump the core topology once so later failures have useful context in
         // the logs.
@@ -303,8 +317,7 @@ impl Ext4FileSystem {
                         || j_sb.s_errno != 0
                         || j_sb.s_feature_compat != 0
                         || j_sb.s_feature_ro_compat != 0
-                        || incompat
-                            & !(JBD2_FEATURE_INCOMPAT_64BIT | JBD2_FEATURE_INCOMPAT_CSUM_V3)
+                        || incompat & !(JBD2_FEATURE_INCOMPAT_64BIT | JBD2_FEATURE_INCOMPAT_CSUM_V3)
                             != 0
                         || (has_64bit && !v3_csum)
                         || (v3_csum && j_sb.s_checksum_type != JBD2_CRC32C_CHKSUM)

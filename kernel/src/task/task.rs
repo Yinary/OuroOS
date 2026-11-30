@@ -7,7 +7,7 @@ use polyhal_trap::trapframe::TrapFrame;
 
 use crate::{
     config,
-    mm::{frame::FrameError, kstack::KernelStack},
+    mm::{address_space::FutexKey, frame::FrameError, kstack::KernelStack},
 };
 
 use super::{sched, user_task};
@@ -34,21 +34,60 @@ pub enum TaskState {
     Exited,
 }
 
+/// 调度器从等待队列中移除任务时记录结果，之后到达的事件不能覆盖它。
+#[derive(Clone, Copy)]
+pub(super) enum FutexEnd {
+    Notified,
+    TimedOut,
+}
+
 /// 任务挂起的原因；唤醒采用宽松匹配（醒来重查条件）而非精确订阅。
 /// 任何 pipe 状态变化唤醒全部 Pipe 等待者（单核惊群可忽略），
 /// 子进程退出唤醒全部 Children 等待者。
 #[derive(Clone, Copy, Debug)]
 pub enum WaitReason {
-    /// 绝对截止时间（nanosleep / rt_sigtimedwait）。
+    /// 绝对截止时间（nanosleep / clock_nanosleep）。
     Deadline(core::time::Duration),
+    /// rt_sigtimedwait 等待集合内信号（含已屏蔽信号）或截止时间。
+    SigTimedWait {
+        set: super::signal::SignalSet,
+        deadline: core::time::Duration,
+    },
     /// 等待子进程退出（waitpid 无可收割孩子）。
     Children,
-    /// 等待任意 pipe 可读/可写。
+    /// 等待任意 pipe/套接字可读或可写。
     Pipe,
+    /// 等待指定管道实例可读或可写，避免多管道场景下的惊群唤醒。
+    PipeId(u64),
     /// 等待任意可投递信号（rt_sigsuspend），仅经 WAKE_SIGNALS 通道唤醒。
     Signal,
     /// ppoll 同时等待管道变化或截止时间。
     PollUntil(core::time::Duration),
+    Futex {
+        key: FutexKey,
+        deadline: Option<core::time::Duration>,
+        bitset: u32,
+    },
+    /// vfork 的父进程等待子进程 exec 或退出。
+    Vfork(Pid),
+    /// 等待指定 System V IPC 对象（消息队列或信号量集）状态变化，可选单调截止时刻。
+    Ipc {
+        key: u64,
+        deadline: Option<core::time::Duration>,
+    },
+}
+
+impl WaitReason {
+    /// 带期限的等待原因返回其到期时刻。
+    pub fn deadline(&self) -> Option<core::time::Duration> {
+        match self {
+            WaitReason::Deadline(d)
+            | WaitReason::PollUntil(d)
+            | WaitReason::SigTimedWait { deadline: d, .. } => Some(*d),
+            WaitReason::Futex { deadline, .. } | WaitReason::Ipc { deadline, .. } => *deadline,
+            _ => None,
+        }
+    }
 }
 
 /// 单个任务。
@@ -57,12 +96,24 @@ pub struct Task {
     context: KContext,
     pub(super) body: Option<TaskBody>,
     pub(super) state: TaskState,
+    pub(super) futex_end: Option<FutexEnd>,
     pub(super) pid: Pid,
+    pub(super) tgid: Pid,
     /// 调试与日志用名。
     pub(super) name: &'static str,
-    /// 本时间片起点的 tick；由调度器在切入（promote）时刷新，
-    /// 用户任务在逃逸点比较 [`crate::TIMER_TICKS`] 与它决定让出。
-    pub(super) slice_tick: usize,
+    /// 本时间片的终点；由调度器在切入（promote）时刷新，
+    /// 用户任务回用户态前比较当前时间与它决定让出。
+    pub(super) slice_end: core::time::Duration,
+    /// 调度策略：0 其他、1 先进先出、2 轮转、3 批处理、5 空闲。
+    pub(super) policy: u8,
+    /// 实时策略的优先级 1 到 99；普通策略为 0。
+    pub(super) priority: i32,
+    /// 普通策略的谦让值，-20 到 19，越小越优先。
+    pub(super) nice: i32,
+    /// sched_setattr(2) 标志位（如 SCHED_FLAG_RESET_ON_FORK 等）。
+    pub(super) sched_flags: u64,
+    /// SCHED_DEADLINE 参数（runtime / deadline / period，纳秒）。
+    pub(super) sched_dl: [u64; 3],
     /// 内核栈（纯所有权字段，仅 Drop 生效，无读取方；下划线豁免
     /// dead_code 检查）。任务回收时最终释放。
     _kstack: KernelStack,
@@ -75,7 +126,12 @@ impl Task {
     }
 
     /// 创建内核任务。trampoline 从调度器读取 current 任务后调用入口。
-    pub fn new_kernel(pid: Pid, name: &'static str, entry: fn()) -> Result<Self, FrameError> {
+    pub fn new_kernel(
+        pid: Pid,
+        tgid: Pid,
+        name: &'static str,
+        entry: fn(),
+    ) -> Result<Self, FrameError> {
         let kstack = KernelStack::new(config::KSTACK_PAGES)?;
         let mut context = KContext::blank();
         context[KContextArgs::KSP] = kstack.top();
@@ -85,15 +141,27 @@ impl Task {
             context,
             body: Some(TaskBody::Kernel(entry)),
             state: TaskState::Ready,
+            futex_end: None,
             pid,
+            tgid,
             name,
-            slice_tick: 0,
+            slice_end: core::time::Duration::ZERO,
+            policy: 0,
+            priority: 0,
+            nice: 0,
+            sched_flags: 0,
+            sched_dl: [0; 3],
             _kstack: kstack,
         })
     }
 
     /// 创建用户任务。`frame` 必须已设置好入口 PC 与用户栈顶。
-    pub fn new_user(pid: Pid, name: &'static str, frame: TrapFrame) -> Result<Self, FrameError> {
+    pub fn new_user(
+        pid: Pid,
+        tgid: Pid,
+        name: &'static str,
+        frame: TrapFrame,
+    ) -> Result<Self, FrameError> {
         let kstack = KernelStack::new(config::KSTACK_PAGES)?;
         let mut context = KContext::blank();
         context[KContextArgs::KSP] = kstack.top();
@@ -103,9 +171,16 @@ impl Task {
             context,
             body: Some(TaskBody::User { frame, pid }),
             state: TaskState::Ready,
+            futex_end: None,
             pid,
+            tgid,
             name,
-            slice_tick: 0,
+            slice_end: core::time::Duration::ZERO,
+            policy: 0,
+            priority: 0,
+            nice: 0,
+            sched_flags: 0,
+            sched_dl: [0; 3],
             _kstack: kstack,
         })
     }

@@ -14,15 +14,32 @@ pub fn free_inode<B: BlockDevice>(
     inode_num: InodeNumber,
     inode: &mut Ext4Inode,
 ) -> Ext4Result<()> {
-    let mut used_blocks: Vec<AbsoluteBN> = extent_block_map(block_dev, inode, true)?
-        .into_values()
-        .collect();
-    if inode.have_extend_header_and_use_extend() {
-        used_blocks.extend(
-            ExtentTree::with_checksum(inode, &fs.superblock, inode_num)
-                .external_node_blocks(block_dev)?,
-        );
-    }
+    // OuroOS patch: fast symlinks store target bytes inline in i_block, never parse as block pointers.
+    let xattr_sectors = if inode.file_acl() == 0 {
+        0
+    } else {
+        (BLOCK_SIZE / 512) as u64
+    };
+    let no_data_blocks =
+        (inode.is_symlink() && inode.size() < 60 && inode.blocks_count() == xattr_sectors)
+            || matches!(
+                inode.i_mode & 0xf000,
+                Ext4Inode::S_IFIFO | Ext4Inode::S_IFCHR | Ext4Inode::S_IFBLK | Ext4Inode::S_IFSOCK
+            );
+    let mut used_blocks: Vec<AbsoluteBN> = if no_data_blocks {
+        Vec::new()
+    } else {
+        let mut blocks: Vec<AbsoluteBN> = extent_block_map(block_dev, inode, true)?
+            .into_values()
+            .collect();
+        if inode.have_extend_header_and_use_extend() {
+            blocks.extend(
+                ExtentTree::with_checksum(inode, &fs.superblock, inode_num)
+                    .external_node_blocks(block_dev)?,
+            );
+        }
+        blocks
+    };
     used_blocks.sort_unstable();
     used_blocks.dedup();
 
@@ -52,8 +69,8 @@ pub fn free_inode<B: BlockDevice>(
 }
 
 // OuroOS patch: leave inode reclamation to the caller that owns open references.
-/// Removes a regular file's directory entry and returns its remaining link count.
-pub fn unlink_regular_entry<B: BlockDevice>(
+/// 移除非目录 inode 的目录项，返回剩余链接数。
+pub fn unlink_file_entry<B: BlockDevice>(
     fs: &mut Ext4FileSystem,
     device: &mut Jbd2Dev<B>,
     parent: InodeNumber,
@@ -75,20 +92,49 @@ pub fn unlink_regular_entry<B: BlockDevice>(
     if inode.is_dir() {
         return Err(Ext4Error::is_dir());
     }
-    if !inode.is_file() {
+    // OuroOS patch: allow unlinking symlinks, FIFOs, devices, and sockets in addition to regular files.
+    if !matches!(
+        inode.i_mode & 0xf000,
+        Ext4Inode::S_IFREG
+            | Ext4Inode::S_IFLNK
+            | Ext4Inode::S_IFIFO
+            | Ext4Inode::S_IFCHR
+            | Ext4Inode::S_IFBLK
+            | Ext4Inode::S_IFSOCK
+    ) {
         return Err(Ext4Error::unsupported());
     }
-    let links = inode.i_links_count.checked_sub(1).ok_or_else(Ext4Error::corrupted)?;
+    let links = inode
+        .i_links_count
+        .checked_sub(1)
+        .ok_or_else(Ext4Error::corrupted)?;
     if links == 0
         && (inode.file_acl() != 0
             || (inode.blocks_count() != 0 && !inode.have_extend_header_and_use_extend()))
     {
         return Err(Ext4Error::unsupported());
     }
-    remove_named_entry_at(fs, device, parent, &dir, entry.phys, name.as_bytes())?;
-    fs.set_inode_links_count(device, ino, links)?;
-    fs.touch_parent_dir_for_entry_change(device, parent)?;
-    Ok(links)
+    let mut undo = super::rename::Undo::new()?;
+    undo.block(fs, device, entry.phys)?;
+    undo.inode(fs, device, ino)?;
+    undo.inode(fs, device, parent)?;
+    let index = fs
+        .directory_index
+        .take()
+        .filter(|index| index.parent == parent);
+    let result = (|| {
+        remove_named_entry_at(fs, device, parent, &dir, entry.phys, name.as_bytes())?;
+        fs.set_inode_links_count(device, ino, links)?;
+        fs.touch_parent_dir_for_entry_change(device, parent)?;
+        Ok(links)
+    })();
+    if result.is_err() {
+        undo.restore(fs, device).map_err(|_| Ext4Error::io())?;
+    } else {
+        // 删除后的指纹只会增加候选查询，命中仍由目录块中的名称确认。
+        fs.directory_index = index;
+    }
+    result
 }
 
 /// Remove a non-directory link from its parent directory.
@@ -253,6 +299,7 @@ fn try_remove_dentry_in_block<B: BlockDevice>(
     phys: AbsoluteBN,
     name_bytes: &[u8],
 ) -> Ext4Result<bool> {
+    fs.directory_index = None;
     let superblock = &fs.superblock;
     let mut removed = false;
     // OuroOS patch: 目录块经日志事务（与插入同路径），不直写 home
@@ -313,6 +360,11 @@ pub(crate) fn find_named_entry_in_parent<B: BlockDevice>(
     if !parent_inode.is_dir() {
         return Err(Ext4Error::not_dir());
     }
+    if let Some(result) =
+        crate::dir::index::cached_lookup(fs, block_dev, _parent_ino, parent_inode, name_bytes)
+    {
+        return result;
+    }
 
     if parent_inode.is_htree_indexed()
         && let Ok(result) = lookup_directory_entry(fs, block_dev, parent_inode, name_bytes)
@@ -327,12 +379,10 @@ pub(crate) fn find_named_entry_in_parent<B: BlockDevice>(
 
     let mut parent_inode = *parent_inode;
     for phys in parent_dir_data_blocks(fs, block_dev, &mut parent_inode)? {
-        let cached = match fs.datablock_cache.get_or_load(block_dev, phys) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let data = &cached.data[..BLOCK_SIZE];
-        if let Some((inode, file_type)) = find_dentry_in_dir_block(data, name_bytes) {
+        let cached = fs.datablock_cache.get_or_load(block_dev, phys)?;
+        if let Some((inode, file_type)) =
+            find_dentry_in_dir_block(&cached.data[..BLOCK_SIZE], name_bytes)
+        {
             let ino = InodeNumber::new(inode).map_err(|_| Ext4Error::corrupted())?;
             return Ok(ParentDirEntry {
                 ino,
@@ -359,6 +409,38 @@ pub(crate) fn remove_named_entry_at<B: BlockDevice>(
     } else {
         Err(Ext4Error::not_found())
     }
+}
+
+// OuroOS patch: 撤销插入，保留已初始化的目录扩容块。
+pub(super) fn rollback_entry_insert<B: BlockDevice>(
+    fs: &mut Ext4FileSystem,
+    dev: &mut Jbd2Dev<B>,
+    parent: InodeNumber,
+    child: InodeNumber,
+    name: &str,
+    original: &Ext4Inode,
+    attempted: &Ext4Inode,
+) -> Ext4Result<()> {
+    let current = fs.get_inode_by_num(dev, parent)?;
+    let grown = attempted.size() != current.size();
+    let dir = if grown { attempted } else { &current };
+    match find_named_entry_in_parent(fs, dev, parent, dir, name.as_bytes()) {
+        Ok(entry) if entry.ino == child => {
+            remove_named_entry_at(fs, dev, parent, dir, entry.phys, name.as_bytes())?;
+        }
+        Ok(_) => return Err(Ext4Error::corrupted()),
+        Err(e) if e.code == Errno::ENOENT && !grown => {}
+        Err(e) => return Err(e),
+    }
+    fs.modify_inode(dev, parent, |out| {
+        if grown {
+            *out = *attempted;
+        }
+        out.i_ctime = original.i_ctime;
+        out.i_ctime_extra = original.i_ctime_extra;
+        out.i_mtime = original.i_mtime;
+        out.i_mtime_extra = original.i_mtime_extra;
+    })
 }
 
 pub fn remove_inodeentry_from_parentdir<B: BlockDevice>(

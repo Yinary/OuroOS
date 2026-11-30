@@ -14,27 +14,24 @@ mod elf;
 mod entropy;
 mod fs;
 mod hal;
+mod ipc;
 mod lang_items;
 mod mm;
+mod net;
 mod sigframe;
 mod sync;
 mod syscall;
 mod task;
+mod time;
+mod timer;
 mod trap;
 
 use core::{
     hint::spin_loop,
     sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
 };
 
-use polyhal::{
-    common::get_cpu_num,
-    instruction::ebreak,
-    irq::IRQ,
-    println,
-    timer::{current_time, set_next_timer},
-};
+use polyhal::{common::get_cpu_num, instruction::ebreak, irq::IRQ, println};
 use polyhal_boot::define_entry;
 
 /// 构建时由 build.rs 生成的内嵌用户 ELF 镜像（user/hello 构建产物）。
@@ -69,14 +66,17 @@ fn rust_main(hartid: usize) {
         "trap self-check failed: breakpoint not delivered"
     );
 
-    // 打开中断并启动第一个 tick。
+    // 打开中断并启动定时器。
     IRQ::int_enable();
-    set_next_timer(current_time() + Duration::from_millis(config::TICK_MS));
+    timer::init();
 
     // 自检：时钟中断持续到达——等待 BOOT_TICKS 个 tick（每次启动）
     while TIMER_TICKS.load(Ordering::Relaxed) < config::BOOT_TICKS {
         spin_loop();
     }
+
+    // 墙钟与 RTC 的秒边界对齐一次。
+    time::align_realtime();
 
     // 自检（heap/帧分配/trap/时钟）全部通过
     let boot_line = alloc::format!(
@@ -90,8 +90,11 @@ fn rust_main(hartid: usize) {
     println!("{}", boot_line);
     dmesg::append(&boot_line);
 
-    // 任务时代基线：全部任务退出后帧统计必须回到这里（帧守恒断言）
-    let baseline = mm::frame::stats();
+    // 任务时代基线：全部任务退出后帧统计（含文件系统可回收缓存帧）必须回到这里
+    let baseline = {
+        let (total, free) = mm::frame::stats();
+        (total, free + fs::retained_frames())
+    };
 
     // 孵化用户任务。
     task::init();
@@ -126,9 +129,14 @@ fn rust_main(hartid: usize) {
             ("ill", user_images::ILL_ELF),
         ]
     };
+    let mut spawned = 0usize;
+    let mut no_entropy = false;
     for &(name, elf) in images {
         match task::spawn_user(name, elf) {
-            Ok(pid) => println!("[task] spawned {} as pid {}", name, pid),
+            Ok(pid) => {
+                spawned += 1;
+                println!("[task] spawned {} as pid {}", name, pid);
+            }
             // 空镜像（脱离 Makefile 构建时）或加载失败：报告后继续
             Err(task::SpawnError::Load(e)) => {
                 println!("[task] spawn {} failed: elf {:?}", name, e)
@@ -136,7 +144,19 @@ fn rust_main(hartid: usize) {
             Err(task::SpawnError::OutOfMemory) => {
                 println!("[task] spawn {} failed: out of memory", name)
             }
+            Err(task::SpawnError::NoEntropy) => {
+                no_entropy = true;
+                println!("[task] spawn {} failed: no boot entropy", name)
+            }
         }
+    }
+    if spawned == 0 && no_entropy {
+        log::error!("no user task spawned: boot entropy is unavailable");
+        #[cfg(not(feature = "rsext4-readonly"))]
+        if let Err(error) = fs::shutdown() {
+            log::error!("Ext4 shutdown failed: {:?}", error);
+        }
+        hal::shutdown();
     }
 
     // 进入任务时代：关中断、跑调度器到全部退出、汇总并断言帧守恒

@@ -1,4 +1,6 @@
 //! 文件映射持有 inode 和文件偏移。驻留页按需读入，截断使同一 inode 的所有旧页失效。
+#![forbid(unsafe_code)]
+
 use super::{address_space::MapError, frame::OwnedFrame};
 use crate::{fs, syscall::Errno};
 use alloc::{
@@ -80,27 +82,60 @@ pub(super) fn install_hooks() {
     fs::mapping::register(&MAPPING_HOOKS);
 }
 
-/// 清理已无驻留页的 inode 组，避免历史 inode 长期占用登记表。
-pub(crate) fn compact() {
-    let mut groups = RESIDENT.lock();
-    for group in groups.iter_mut() {
-        group.pages.retain(|p| p.strong_count() != 0);
+/// 清理目标 inode 的空登记组，避免每次解除映射都扫描全部 inode。
+pub(crate) fn compact_ino(ino: u32) {
+    compact_inos(&[ino]);
+}
+
+/// 批量清理一组 inode 在 `RESIDENT` 中的失效弱引用。
+pub(crate) fn compact_inos(inos: &[u32]) {
+    if inos.is_empty() {
+        return;
     }
-    groups.retain(|group| !group.pages.is_empty());
+    let mut groups = RESIDENT.lock();
+    for &ino in inos {
+        if let Ok(index) = groups.binary_search_by_key(&ino, |group| group.ino) {
+            let group = &mut groups[index];
+            group.pages.retain(|p| p.strong_count() != 0);
+            if group.pages.is_empty() {
+                groups.remove(index);
+            }
+        }
+    }
 }
 
 /// 与打开描述符无关的 inode 引用。
 pub(crate) struct MappingFile {
     ino: u32,
+    writable_shared: bool,
 }
 impl MappingFile {
-    pub(crate) fn new(ino: u32) -> Result<Arc<Self>, Errno> {
+    /// 为文件映射建立 inode 引用句柄，并记录共享可写状态。
+    pub(crate) fn new_for_map(ino: u32, writable_shared: bool) -> Result<Arc<Self>, Errno> {
         fs::retain(ino)?;
-        fs::try_arc(Self { ino })
+        if writable_shared && fs::memfd::is_memfd_ino(ino) {
+            fs::memfd::inc_writable_map(ino);
+        }
+        match fs::try_arc(Self {
+            ino,
+            writable_shared,
+        }) {
+            Ok(arc) => Ok(arc),
+            Err(e) => {
+                if writable_shared && fs::memfd::is_memfd_ino(ino) {
+                    fs::memfd::dec_writable_map(ino);
+                }
+                fs::release(ino);
+                Err(e)
+            }
+        }
     }
 }
 impl Drop for MappingFile {
     fn drop(&mut self) {
+        if self.writable_shared && fs::memfd::is_memfd_ino(self.ino) {
+            fs::memfd::dec_writable_map(self.ino);
+        }
         fs::release(self.ino);
     }
 }
@@ -177,6 +212,7 @@ pub(crate) struct FilePage {
     data: RefCell<Option<Arc<Resident>>>,
 }
 impl FilePage {
+    /// 构造指向指定文件偏移与映射模式的页描述。
     pub(crate) fn new(file: Arc<MappingFile>, offset: usize, mode: Mode) -> Self {
         Self {
             file,
@@ -185,6 +221,10 @@ impl FilePage {
             data: RefCell::new(None),
         }
     }
+    pub(super) fn identity(&self) -> (u32, usize) {
+        (self.file.ino, self.offset)
+    }
+
     pub(super) fn immediately_before(&self, next: &Self) -> bool {
         Arc::ptr_eq(&self.file, &next.file)
             && self.mode == next.mode
@@ -204,9 +244,19 @@ impl FilePage {
                 || matches!(&p.data, Data::Shared(page) if !page.is_valid())
         })
     }
+    /// 释放驻留页引用并回收空闲共享页，返回待压缩的 inode 号。
+    pub(super) fn release_deferred(&self) -> Option<u32> {
+        self.data.borrow_mut().take()?;
+        let ino = self.file.ino;
+        if matches!(self.mode, Mode::Shared { .. }) {
+            crate::fs::cache::release_idle(ino, self.offset);
+        }
+        Some(ino)
+    }
     pub(super) fn discard(&self) {
-        self.data.borrow_mut().take();
-        compact();
+        if let Some(ino) = self.release_deferred() {
+            compact_ino(ino);
+        }
     }
     pub(super) fn addr(&self) -> Option<PhysAddr> {
         self.data.borrow().as_ref().map(|p| p.data.addr())
@@ -222,18 +272,16 @@ impl FilePage {
         }
         let data = match self.mode {
             Mode::Private => {
-                let frame = OwnedFrame::new()?;
-                let mut buf = [0u8; 1024];
+                let mut frame = OwnedFrame::new()?;
                 let count = (length - self.offset as u64).min(PAGE_SIZE as u64) as usize;
                 let mut i = 0;
                 while i < count {
-                    let n = (count - i).min(buf.len());
-                    let n =
-                        fs::read(self.file.ino, self.offset + i, &mut buf[..n]).map_err(map_io)?;
+                    let n = frame.fill_range_with(i, count - i, |dst| {
+                        fs::read(self.file.ino, self.offset + i, dst).map_err(map_io)
+                    })?;
                     if n == 0 {
                         return Err(MapError::FileIo);
                     }
-                    frame.write(i, &buf[..n])?;
                     i += n;
                 }
                 Data::Private(frame)
@@ -246,23 +294,56 @@ impl FilePage {
         *self.data.borrow_mut() = Some(Resident::register(self.file.ino, self.offset, data)?);
         Ok(pa)
     }
+    /// 私有文件驻留页正由多个地址空间共享，写入前须执行写时复制。
+    pub(super) fn is_cow_shared(&self) -> bool {
+        self.mode == Mode::Private
+            && self
+                .data
+                .borrow()
+                .as_ref()
+                .is_some_and(|r| Arc::strong_count(r) > 1)
+    }
+    /// 为写时复制分配独占私有页副本并替换当前驻留项，返回新物理页地址。
+    pub(super) fn split_private(&self) -> Result<PhysAddr, MapError> {
+        let copy = {
+            let cur = self.data.borrow();
+            let Some(resident) = cur.as_ref() else {
+                return Err(MapError::NotMapped);
+            };
+            let Data::Private(src) = &resident.data else {
+                return Err(MapError::PermissionDenied);
+            };
+            let frame = OwnedFrame::new()?;
+            frame.copy_from(src);
+            Resident::register(self.file.ino, self.offset, Data::Private(frame))?
+        };
+        let pa = copy.data.addr();
+        *self.data.borrow_mut() = Some(copy);
+        Ok(pa)
+    }
     pub(super) fn fork(&self) -> Result<Self, MapError> {
         let child = Self::new(self.file.clone(), self.offset, self.mode);
         if let Some(parent) = self.data.borrow().as_ref() {
-            let copied = match &parent.data {
-                Data::Private(src) => {
-                    let frame = OwnedFrame::new()?;
-                    frame.copy_from(src);
-                    Resident::register(self.file.ino, self.offset, Data::Private(frame))?
-                }
-                Data::Shared(_) => parent.clone(),
-            };
-            *child.data.borrow_mut() = Some(copied);
+            // 私有与共享驻留页均直接共享 Arc；私有页在首次写入时由 split_private 拆分。
+            *child.data.borrow_mut() = Some(parent.clone());
         }
         Ok(child)
     }
+    /// 同步入口不区分共享映射是否可写；只读映射也要让后端决定错误。
     pub(super) fn writeback_start(&self) -> Option<(u32, usize)> {
-        matches!(self.mode, Mode::Shared { writable: true }).then_some((self.file.ino, self.offset))
+        match self.mode {
+            // 可写后端的同一缓存页也可能由另一个映射修改。
+            Mode::Shared { writable } if writable || !cfg!(feature = "rsext4-readonly") => {
+                Some((self.file.ino, self.offset))
+            }
+            _ => None,
+        }
+    }
+}
+impl Drop for FilePage {
+    fn drop(&mut self) {
+        // 释放残留共享页并清理 RESIDENT 登记。
+        self.discard();
     }
 }
 fn map_io(error: Errno) -> MapError {

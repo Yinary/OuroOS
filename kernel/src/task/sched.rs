@@ -7,26 +7,36 @@ use alloc::vec::Vec;
 use core::{
     cell::Cell,
     ptr::{addr_of, addr_of_mut},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use polyhal::kcontext::KContext;
 
 use crate::{
+    mm::address_space::FutexKey,
     sync::{self, DebugMutex},
-    TIMER_TICKS,
+    time::monotonic,
+    timer,
 };
 
 use super::{
     registry,
-    task::{Task, TaskBody, TaskState, WaitReason},
-    ExitInfo,
+    task::{FutexEnd, Pid, Task, TaskBody, TaskState, WaitReason},
+    ExitInfo, REGISTRY,
 };
 
 /// 当前任务地址（0 = idle）。以整数存址以满足 percpu 槽的 Send 要求。
 /// 单核 + 内核关中断下仅被调度器与当前任务自身访问。
 #[polyhal::percpu]
 static CURRENT: Cell<usize> = Cell::new(0);
+/// 当前任务的线程组号（0 = idle）；供 procfs 解析 `/proc/self` 无锁读取。
+static CURRENT_TGID: AtomicUsize = AtomicUsize::new(0);
+
+/// 读取当前运行任务的线程组号；idle 或尚未启动任务时返回 None。
+pub fn current_tgid() -> Option<u32> {
+    let tgid = CURRENT_TGID.load(Ordering::Relaxed);
+    (tgid != 0).then_some(tgid as u32)
+}
 
 /// 事件方（fs 层、退出路径）请求唤醒的合并标志；无锁置位，
 /// 在下一次调度边界统一消费。避免 fs 层在 REGISTRY 锁内反向取 SCHED。
@@ -34,14 +44,81 @@ static WAKE_CHILDREN: AtomicBool = AtomicBool::new(false);
 static WAKE_PIPES: AtomicBool = AtomicBool::new(false);
 static WAKE_SIGNALS: AtomicBool = AtomicBool::new(false);
 
+/// 定向管道/套接字唤醒槽位容量；槽满时退回全局 WAKE_PIPES 广播，保证不丢唤醒。
+const PIPE_WAKE_SLOTS: usize = 64;
+static WAKE_PIPE_IDS: [AtomicU64; PIPE_WAKE_SLOTS] = [const { AtomicU64::new(0) }; PIPE_WAKE_SLOTS];
+
+/// 定向 System V IPC 唤醒槽位；槽满或键无效时退回全局 WAKE_IPC_ALL 广播。
+static WAKE_IPC_ALL: AtomicBool = AtomicBool::new(false);
+const IPC_WAKE_SLOTS: usize = 32;
+static WAKE_IPC_KEYS: [AtomicU64; IPC_WAKE_SLOTS] = [const { AtomicU64::new(0) }; IPC_WAKE_SLOTS];
+
+/// 请求唤醒等待指定 System V IPC 对象（消息队列或信号量集）的任务。
+pub fn request_ipc_wake(key: u64) {
+    if key == 0 {
+        WAKE_IPC_ALL.store(true, Ordering::Release);
+        return;
+    }
+    for slot in &WAKE_IPC_KEYS {
+        let cur = slot.load(Ordering::Acquire);
+        if cur == key {
+            return;
+        }
+        if cur == 0
+            && slot
+                .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return;
+        }
+    }
+    WAKE_IPC_ALL.store(true, Ordering::Release);
+}
+
 /// 请求唤醒等待子进程的任务（子进程退出时调用）。
 pub fn request_children_wake() {
     WAKE_CHILDREN.store(true, Ordering::Release);
 }
 
-/// 请求唤醒 pipe 等待者（pipe 读/写/对端关闭时调用）。
+/// 请求广播唤醒全部管道/套接字等待者（套接字或回退路径调用）。
 pub fn request_pipe_wake() {
     WAKE_PIPES.store(true, Ordering::Release);
+}
+
+/// 请求唤醒等待指定管道实例的任务；槽满或编号无效时退回广播。
+pub fn request_pipe_id_wake(id: u64) {
+    if id == 0 {
+        request_pipe_wake();
+        return;
+    }
+    for slot in &WAKE_PIPE_IDS {
+        let cur = slot.load(Ordering::Acquire);
+        if cur == id {
+            return;
+        }
+        if cur == 0
+            && slot
+                .compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return;
+        }
+    }
+    request_pipe_wake();
+}
+
+/// 是否有待消费的异步唤醒请求。
+fn has_pending_wake() -> bool {
+    WAKE_CHILDREN.load(Ordering::Acquire)
+        || WAKE_PIPES.load(Ordering::Acquire)
+        || WAKE_SIGNALS.load(Ordering::Acquire)
+        || WAKE_IPC_ALL.load(Ordering::Acquire)
+        || WAKE_PIPE_IDS
+            .iter()
+            .any(|slot| slot.load(Ordering::Acquire) != 0)
+        || WAKE_IPC_KEYS
+            .iter()
+            .any(|slot| slot.load(Ordering::Acquire) != 0)
 }
 
 /// 请求唤醒有可投递信号的等待任务（信号实际入队后调用）。
@@ -69,17 +146,52 @@ pub(super) fn take_body() -> TaskBody {
         .expect("task body already taken")
 }
 
-/// 当前任务的时间片是否已用尽。
-pub(super) fn slice_expired() -> bool {
-    let slot = SCHED.lock();
-    let slice_tick = slot
-        .as_ref()
-        .expect("scheduler not initialized")
-        .current
-        .as_ref()
-        .expect("slice check without current")
-        .slice_tick;
-    current_tick() != slice_tick
+/// 每个时间片的长度。
+const SLICE: core::time::Duration = core::time::Duration::from_millis(crate::config::TICK_MS);
+
+/// 回用户态前的调度检查：时钟中断之后把到期的等待者搬回就绪表；
+/// 有任务因此就绪、就绪表出现等级更高的任务，或当前任务的时间片用尽时让出。
+pub fn resume_check() {
+    let yield_cpu = {
+        let mut slot = SCHED.lock();
+        let s = slot.as_mut().expect("scheduler not initialized");
+        let now = monotonic();
+        let events = timer::events();
+        let woke = if s.last_timer_event != events {
+            s.last_timer_event = events;
+            let before = s.ready.len();
+            s.wake_expired();
+            s.ready.len() > before
+        } else {
+            false
+        };
+        let expired = if let Some(task) = s.current.as_mut() {
+            if now >= task.slice_end {
+                if s.ready.is_empty() && !has_pending_wake() {
+                    // 无其他就绪任务与待消费唤醒时直接续期时间片，避免空转切回自身。
+                    let slice_end = now + SLICE;
+                    task.slice_end = slice_end;
+                    let timed = matches!(task.body, Some(TaskBody::User { .. }));
+                    timer::set_slice_end(timed.then_some(slice_end));
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let outranked = match s.current.as_ref() {
+            Some(cur) => s.ready.iter().any(|task| rank(task) > rank(cur)),
+            None => false,
+        };
+        expired || woke || outranked
+    };
+    if yield_cpu {
+        yield_now();
+    }
 }
 
 /// 写入当前任务地址（0 表示 idle）。仅调度器调用。
@@ -97,27 +209,52 @@ struct Scheduler {
     dead: Vec<Box<Task>>,
     /// idle（boot 栈）的内核上下文；最后一个任务退出时切回这里。
     idle_ctx: KContext,
+    /// 上次处理过的时钟中断序号。
+    last_timer_event: u64,
 }
 
 static SCHED: DebugMutex<Option<Scheduler>> = DebugMutex::new("SCHED", None);
 
-/// 当前核时钟 tick（任务全部运行在启动核上）。
-fn current_tick() -> usize {
-    TIMER_TICKS.load(Ordering::Relaxed)
+/// 就绪等级：实时策略（先进先出、轮转）高于普通策略（其他、批处理），
+/// 空闲策略最低；实时策略之间比较优先级数值，其余策略数值为 0。
+fn rank(task: &Task) -> (i8, i32) {
+    match task.policy {
+        1 | 2 => (2, task.priority),
+        5 => (0, 0),
+        _ => (1, 0),
+    }
 }
 
 impl Scheduler {
-    /// 把任务立为当前任务：置 Running、刷新时间片起点、更新 CURRENT。
+    /// 取出就绪等级最高的任务；同等级按就绪先后。
+    fn pick_next(&mut self) -> Option<Box<Task>> {
+        let mut best: Option<(usize, (i8, i32))> = None;
+        for (i, task) in self.ready.iter().enumerate() {
+            let r = rank(task);
+            if best.is_none_or(|(_, b)| r > b) {
+                best = Some((i, r));
+            }
+        }
+        let (i, _) = best?;
+        self.ready.remove(i)
+    }
+
+    /// 把任务立为当前任务：置 Running、刷新时间片终点、更新 CURRENT。
     /// 返回其 KContext 地址（Box 保证稳定）。
     fn promote(&mut self, mut task: Box<Task>) -> *const KContext {
         task.state = TaskState::Running;
-        task.slice_tick = current_tick();
+        let slice_end = monotonic() + SLICE;
+        task.slice_end = slice_end;
+        let timed = matches!(task.body, Some(TaskBody::User { .. }));
         let pid = task.pid;
+        let tgid = task.tgid;
         let ptr: *mut Task = &mut *task;
         let context = task.context_ptr() as *const KContext;
         self.current = Some(task);
         set_current(ptr);
+        CURRENT_TGID.store(tgid, Ordering::Relaxed);
         sync::set_holder(pid);
+        timer::set_slice_end(timed.then_some(slice_end));
         context
     }
 
@@ -149,44 +286,141 @@ impl Scheduler {
             self.move_waiting(|_, r| matches!(r, WaitReason::Children));
         }
         if WAKE_PIPES.swap(false, Ordering::AcqRel) {
-            self.move_waiting(|_, r| matches!(r, WaitReason::Pipe | WaitReason::PollUntil(_)));
+            for slot in &WAKE_PIPE_IDS {
+                slot.store(0, Ordering::Release);
+            }
+            self.move_waiting(|_, r| {
+                matches!(
+                    r,
+                    WaitReason::Pipe | WaitReason::PipeId(_) | WaitReason::PollUntil(_)
+                )
+            });
+        } else {
+            let mut ids = [0u64; PIPE_WAKE_SLOTS];
+            let mut count = 0usize;
+            for slot in &WAKE_PIPE_IDS {
+                let id = slot.swap(0, Ordering::AcqRel);
+                if id != 0 {
+                    ids[count] = id;
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                let active = &ids[..count];
+                self.move_waiting(|_, r| match r {
+                    WaitReason::PipeId(id) => active.contains(id),
+                    WaitReason::Pipe | WaitReason::PollUntil(_) => true,
+                    _ => false,
+                });
+            }
+        }
+        if WAKE_IPC_ALL.swap(false, Ordering::AcqRel) {
+            for slot in &WAKE_IPC_KEYS {
+                slot.store(0, Ordering::Release);
+            }
+            self.move_waiting(|_, r| matches!(r, WaitReason::Ipc { .. }));
+        } else {
+            let mut keys = [0u64; IPC_WAKE_SLOTS];
+            let mut count = 0usize;
+            for slot in &WAKE_IPC_KEYS {
+                let key = slot.swap(0, Ordering::AcqRel);
+                if key != 0 {
+                    keys[count] = key;
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                let active = &keys[..count];
+                self.move_waiting(
+                    |_, r| matches!(r, WaitReason::Ipc { key, .. } if active.contains(key)),
+                );
+            }
         }
         if WAKE_SIGNALS.swap(false, Ordering::AcqRel) {
             // 信号唤醒：持 REGISTRY 锁按可投递性搬回等待者（锁序
             // SCHED→REGISTRY，见 docs/ostd-contracts.md §5）。
+            // rt_sigtimedwait 允许消费等待集内的已屏蔽信号，唤醒条件同步放宽到等待集。
             let reg = super::REGISTRY.lock();
-            self.move_waiting(|task, _| {
-                reg.records.iter().any(|r| {
-                    r.pid == task.pid
-                        && r.exit.is_none()
-                        && r.signal.pending() & !r.signal.blocked() != 0
+            self.move_waiting(|task, reason| {
+                let extra = match reason {
+                    WaitReason::SigTimedWait { set, .. } => *set,
+                    _ => 0,
+                };
+                reg.group(task.pid).is_some_and(|r| {
+                    r.exit.is_none()
+                        && reg.thread(task.pid).is_some_and(|t| {
+                            (r.signal.pending() | t.signal.pending())
+                                & (!t.signal.blocked() | extra)
+                                != 0
+                        })
                 })
             });
         }
     }
 
-    /// 到期扫描：Deadline 已到的等待者搬回就绪表。
+    /// 到期扫描：Deadline 已到的等待者搬回就绪表，并触发已到期的 ITIMER_REAL。
     fn wake_expired(&mut self) {
-        let now = polyhal::timer::current_time();
-        self.move_waiting(|_, r| match r {
-            WaitReason::Deadline(d) | WaitReason::PollUntil(d) => now >= *d,
+        let now = crate::time::monotonic();
+        let itimer_fired = super::fire_expired_itimers(now);
+        self.move_waiting(|task, r| match r {
+            WaitReason::Deadline(d)
+            | WaitReason::PollUntil(d)
+            | WaitReason::SigTimedWait { deadline: d, .. } => now >= *d,
+            WaitReason::Ipc {
+                deadline: Some(d), ..
+            } => now >= *d,
+            WaitReason::Futex {
+                deadline: Some(d), ..
+            } if now >= *d => {
+                task.futex_end = Some(FutexEnd::TimedOut);
+                true
+            }
             _ => false,
         });
+        if itimer_fired {
+            self.drain_wake_requests();
+            self.refresh_deadline();
+        }
     }
 
     /// 把谓词匹配的等待任务搬回就绪表；谓词可按任务与其等待原因联合判定。
-    fn move_waiting(&mut self, f: impl Fn(&Task, &WaitReason) -> bool) {
+    fn move_waiting(&mut self, f: impl Fn(&mut Task, &WaitReason) -> bool) {
         // 自检：每次集中唤醒前，就绪表足以容纳全部等待任务。
         debug_assert!(self.ready.capacity() >= self.ready.len() + self.waiting.len());
         let mut i = 0;
         while i < self.waiting.len() {
-            if f(&self.waiting[i].0, &self.waiting[i].1) {
-                let (task, _) = self.waiting.swap_remove(i);
+            let (task, reason) = &mut self.waiting[i];
+            if f(task, reason) {
+                let (mut task, _) = self.waiting.swap_remove(i);
+                task.state = TaskState::Ready;
+                if task.pid == task.tgid {
+                    super::proc_table_set_state(task.tgid, b'R');
+                }
                 self.ready.push_back(task);
             } else {
                 i += 1;
             }
         }
+        self.refresh_deadline();
+    }
+
+    /// 把等待表与活动 ITIMER_REAL 中最早的到期时刻登记给定时器。
+    fn refresh_deadline(&self) {
+        let wait_min = self.waiting.iter().filter_map(|(_, r)| r.deadline()).min();
+        let itimer_min = super::next_itimer_deadline();
+        let earliest = match (wait_min, itimer_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        timer::set_deadline(earliest);
+    }
+}
+
+/// 刷新硬件定时器的最早到期时刻（setitimer 更新 ITIMER_REAL 后在锁外调用）。
+pub(super) fn refresh_timer_deadline() {
+    let slot = SCHED.lock();
+    if let Some(s) = slot.as_ref() {
+        s.refresh_deadline();
     }
 }
 
@@ -200,6 +434,7 @@ pub(super) fn init() {
         waiting: Vec::new(),
         dead: Vec::new(),
         idle_ctx: KContext::blank(),
+        last_timer_event: 0,
     });
 }
 
@@ -221,6 +456,135 @@ pub(super) fn reserve_task() -> Result<(), crate::mm::frame::FrameError> {
     debug_assert!(s.ready.capacity() >= live && s.waiting.capacity() >= live);
     Ok(())
 }
+/// 按 pid 取调度属性三元组（策略、优先级、谦让值）；任务不在调度器的三张表里时返回 None。
+pub fn attrs_of(pid: Pid) -> Option<(u8, i32, i32)> {
+    attrs_ext_of(pid).map(|(policy, priority, nice, _, _)| (policy, priority, nice))
+}
+
+/// 按 pid 取完整调度属性（策略、优先级、谦让值、标志位、deadline 三元组）。
+pub fn attrs_ext_of(pid: Pid) -> Option<(u8, i32, i32, u64, [u64; 3])> {
+    let slot = SCHED.lock();
+    let s = slot.as_ref()?;
+    if let Some(task) = s.current.as_ref().filter(|t| t.pid == pid) {
+        return Some((
+            task.policy,
+            task.priority,
+            task.nice,
+            task.sched_flags,
+            task.sched_dl,
+        ));
+    }
+    if let Some(task) = s.ready.iter().find(|t| t.pid == pid) {
+        return Some((
+            task.policy,
+            task.priority,
+            task.nice,
+            task.sched_flags,
+            task.sched_dl,
+        ));
+    }
+    s.waiting
+        .iter()
+        .find(|(t, _)| t.pid == pid)
+        .map(|(t, _)| (t.policy, t.priority, t.nice, t.sched_flags, t.sched_dl))
+}
+
+/// 设置完整调度属性（sched_setattr 用）；pid 不在调度器表里返回 false。
+pub fn set_sched_attr(
+    pid: Pid,
+    policy: u8,
+    priority: i32,
+    nice: i32,
+    sched_flags: u64,
+    sched_dl: [u64; 3],
+) -> bool {
+    let mut slot = SCHED.lock();
+    let Some(s) = slot.as_mut() else {
+        return false;
+    };
+    let apply = |t: &mut Task| {
+        t.policy = policy;
+        t.priority = priority;
+        t.nice = nice;
+        t.sched_flags = sched_flags;
+        t.sched_dl = sched_dl;
+    };
+    if let Some(task) = s.current.as_mut().filter(|t| t.pid == pid) {
+        apply(task);
+        return true;
+    }
+    if let Some(task) = s.ready.iter_mut().find(|t| t.pid == pid) {
+        apply(task);
+        return true;
+    }
+    s.waiting
+        .iter_mut()
+        .find(|(t, _)| t.pid == pid)
+        .is_some_and(|(t, _)| {
+            apply(t);
+            true
+        })
+}
+
+/// 按 pid 取调度策略与优先级；任务不在调度器的三张表里时返回 None。
+pub fn sched_of(pid: Pid) -> Option<(u8, i32)> {
+    attrs_of(pid).map(|(policy, priority, _)| (policy, priority))
+}
+
+/// 设置某个任务的策略与优先级；pid 不在调度器表里返回 false。
+pub fn set_sched(pid: Pid, policy: u8, priority: i32) -> bool {
+    let mut slot = SCHED.lock();
+    let Some(s) = slot.as_mut() else {
+        return false;
+    };
+    if let Some(task) = s.current.as_mut().filter(|t| t.pid == pid) {
+        task.policy = policy;
+        task.priority = priority;
+        return true;
+    }
+    if let Some(task) = s.ready.iter_mut().find(|t| t.pid == pid) {
+        task.policy = policy;
+        task.priority = priority;
+        return true;
+    }
+    s.waiting
+        .iter_mut()
+        .find(|(t, _)| t.pid == pid)
+        .is_some_and(|(t, _)| {
+            t.policy = policy;
+            t.priority = priority;
+            true
+        })
+}
+
+/// 按 pid 取谦让值；任务不在调度器的三张表里时返回 None。
+pub fn nice_of(pid: Pid) -> Option<i32> {
+    attrs_of(pid).map(|(_, _, nice)| nice)
+}
+
+/// 设置某个任务的谦让值；pid 不在调度器表里返回 false。
+pub fn set_nice(pid: Pid, nice: i32) -> bool {
+    let mut slot = SCHED.lock();
+    let Some(s) = slot.as_mut() else {
+        return false;
+    };
+    if let Some(task) = s.current.as_mut().filter(|t| t.pid == pid) {
+        task.nice = nice;
+        return true;
+    }
+    if let Some(task) = s.ready.iter_mut().find(|t| t.pid == pid) {
+        task.nice = nice;
+        return true;
+    }
+    s.waiting
+        .iter_mut()
+        .find(|(t, _)| t.pid == pid)
+        .is_some_and(|(t, _)| {
+            t.nice = nice;
+            true
+        })
+}
+
 /// 任务入就绪队列队尾。
 pub(super) fn enqueue(task: Box<Task>) {
     let mut slot = SCHED.lock();
@@ -246,8 +610,7 @@ pub fn yield_now() {
         s.drain_wake_requests();
         s.wake_expired();
         let next = s
-            .ready
-            .pop_front()
+            .pick_next()
             .expect("ready queue must contain the yielding task");
         let to = s.promote(next);
         (from, to)
@@ -259,7 +622,7 @@ pub fn yield_now() {
 /// 当前任务挂起等待：移入等待表并切到下一个就绪任务（或 idle）。
 /// 切回点即 park 调用点，syscall PC 由调用方保留以便重执行重查条件；
 /// 等待表容量耗尽时退化为就绪让出（不分配、不失败，条件重查仍正确）。
-pub fn park(reason: WaitReason) {
+pub(super) fn park(reason: WaitReason) -> Option<FutexEnd> {
     sync::assert_no_held("park");
     let cur_ptr = current_ptr();
     let (from, to) = {
@@ -272,23 +635,76 @@ pub fn park(reason: WaitReason) {
         s.wake_expired();
         if s.waiting.len() < s.waiting.capacity() {
             cur.state = TaskState::Waiting;
+            if cur.pid == cur.tgid {
+                super::proc_table_set_state(cur.tgid, b'S');
+            }
             s.waiting.push((cur, reason));
         } else {
             cur.state = TaskState::Ready;
             s.ready.push_back(cur);
         }
-        let to = match s.ready.pop_front() {
+        s.refresh_deadline();
+        let to = match s.pick_next() {
             Some(next) => s.promote(next),
             None => {
                 set_current(core::ptr::null_mut());
+                CURRENT_TGID.store(0, Ordering::Relaxed);
                 sync::set_holder(0);
+                timer::set_slice_end(None);
                 addr_of!(s.idle_ctx)
             }
         };
         (from, to)
     };
     switch_context(from, to);
-    reap_switched();
+    let mut slot = SCHED.lock();
+    let s = slot.as_mut().expect("scheduler not initialized");
+    s.reap_dead();
+    s.current.as_mut().and_then(|task| task.futex_end.take())
+}
+
+/// 按键和位掩码匹配一次等待表。先唤醒，再把至多指定数量的后续等待者迁往目标键。
+pub(super) fn wake_futex(
+    from: FutexKey,
+    nr_wake: usize,
+    bits: u32,
+    requeue: Option<(FutexKey, usize)>,
+) -> usize {
+    let mut slot = SCHED.lock();
+    let Some(s) = slot.as_mut() else { return 0 };
+    let (to, nr_requeue) = requeue.unwrap_or((from, 0));
+    let (mut woken, mut moved, mut i) = (0, 0, 0);
+    let mut removed_deadline = false;
+    while i < s.waiting.len() && (woken < nr_wake || moved < nr_requeue) {
+        if let WaitReason::Futex {
+            key,
+            bitset,
+            deadline,
+        } = &mut s.waiting[i].1
+        {
+            if *key == from && *bitset & bits != 0 {
+                if woken < nr_wake {
+                    removed_deadline |= deadline.is_some();
+                    let (mut task, _) = s.waiting.swap_remove(i);
+                    task.state = TaskState::Ready;
+                    if task.pid == task.tgid {
+                        super::proc_table_set_state(task.tgid, b'R');
+                    }
+                    task.futex_end = Some(FutexEnd::Notified);
+                    s.ready.push_back(task);
+                    woken += 1;
+                    continue;
+                }
+                *key = to;
+                moved += 1;
+            }
+        }
+        i += 1;
+    }
+    if removed_deadline {
+        s.refresh_deadline();
+    }
+    woken + moved
 }
 
 /// 切到当前任务的栈后，回收此前退出任务的内核栈。
@@ -299,13 +715,11 @@ pub(super) fn reap_switched() {
         .reap_dead();
 }
 
-/// 当前任务退出：登记退出信息、释放地址空间、移入 dead 表并永久切走。
-/// 永不返回。退出信息的登记与空间释放集中在这里，调用方无需善后。
-/// 唤醒等待子进程退出的父任务（事件点直接唤醒，此时不持任何锁）。
-pub(super) fn exit_current(exit: ExitInfo) -> ! {
-    sync::assert_no_held("exit_current");
+/// 当前任务所在线程组整体退出：登记组终态、终止组内其他线程，当前任务进 dead 表并永久切走。
+pub(super) fn exit_group_current(exit: ExitInfo) -> ! {
+    sync::assert_no_held("exit_group_current");
     let cur_ptr = current_ptr();
-    let (pid, name) = {
+    let (pid, tgid, name) = {
         let slot = SCHED.lock();
         let task = slot
             .as_ref()
@@ -313,14 +727,141 @@ pub(super) fn exit_current(exit: ExitInfo) -> ! {
             .current
             .as_ref()
             .expect("exit without current task");
-        (task.pid, task.name)
+        (task.pid, task.tgid, task.name)
+    };
+    log::debug!("thread group of '{}' (pid {}) exiting", name, pid);
+    let robust_wakes = {
+        let reg = REGISTRY.lock();
+        let mut wakes = alloc::vec::Vec::new();
+        if let Some(space) = reg.group(tgid).and_then(|r| r.space.as_ref()) {
+            let space = space.as_space();
+            for thread in reg
+                .threads
+                .iter()
+                .filter(|t| t.tgid == tgid && t.robust_list != 0)
+            {
+                let list = super::futex::collect_robust_list_wakes(
+                    space,
+                    tgid,
+                    thread.tid,
+                    thread.robust_list,
+                );
+                if wakes.try_reserve(list.len()).is_ok() {
+                    wakes.extend(list);
+                }
+            }
+        }
+        wakes
+    };
+    for key in robust_wakes {
+        wake_futex(key, 1, u32::MAX, None);
+    }
+    crate::ipc::sem::on_process_exit(tgid);
+    registry::record_exit(tgid, exit);
+    request_children_wake();
+    wake_vfork(pid);
+    {
+        let mut reg = REGISTRY.lock();
+        reg.remove_group_threads(tgid);
+    }
+    let (from, to) = {
+        let mut slot = SCHED.lock();
+        let s = slot.as_mut().expect("scheduler not initialized");
+        let mut cur = s.current.take().expect("exit without current task");
+        let from = cur.context_ptr();
+        debug_assert_eq!(cur_ptr, &mut *cur as *mut Task);
+        cur.state = TaskState::Exited;
+        s.dead.push(cur);
+        s.ready.retain(|task| task.tgid != tgid);
+        s.waiting.retain(|(task, _)| task.tgid != tgid);
+        s.drain_wake_requests();
+        s.wake_expired();
+        match s.pick_next() {
+            Some(next) => {
+                let to = s.promote(next);
+                (from, to)
+            }
+            None => {
+                set_current(core::ptr::null_mut());
+                CURRENT_TGID.store(0, Ordering::Relaxed);
+                sync::set_holder(0);
+                timer::set_slice_end(None);
+                (from, addr_of!(s.idle_ctx))
+            }
+        }
+    };
+    switch_context(from, to);
+    unreachable!("exited task was resumed")
+}
+
+/// 唤醒等待子进程 exec 或退出的 vfork 父进程。
+pub fn wake_vfork(child: super::task::Pid) {
+    let mut slot = SCHED.lock();
+    let s = slot.as_mut().expect("scheduler not initialized");
+    s.move_waiting(|_, reason| matches!(reason, WaitReason::Vfork(pid) if *pid == child));
+}
+
+/// 当前任务退出：登记退出信息、释放地址空间、移入 dead 表并永久切走。
+/// 永不返回。退出信息的登记与空间释放集中在这里，调用方无需善后。
+/// 唤醒等待子进程退出的父任务（事件点直接唤醒，此时不持任何锁）。
+pub(super) fn exit_current(exit: ExitInfo) -> ! {
+    sync::assert_no_held("exit_current");
+    let cur_ptr = current_ptr();
+    let (pid, tgid, name) = {
+        let slot = SCHED.lock();
+        let task = slot
+            .as_ref()
+            .expect("scheduler not initialized")
+            .current
+            .as_ref()
+            .expect("exit without current task");
+        (task.pid, task.tgid, task.name)
     };
     log::debug!("task '{}' (pid {}) exiting", name, pid);
-    // 登记退出信息并释放地址空间：UserAddressSpace 的 Drop 会先切回
-    // 内核根（若仍活动）再释放数据页/页表页。此刻仍在自己的内核栈上；
-    // 窗口映射在内核根与全部用户根中共享，切页表不影响栈访问。锁序 REGISTRY → FRAME。
-    registry::record_exit(pid, exit);
-    request_children_wake();
+    let (robust_wakes, clear_key) = {
+        let reg = REGISTRY.lock();
+        let (clear, robust) = reg
+            .thread(pid)
+            .map_or((0, 0), |t| (t.clear_child_tid, t.robust_list));
+        let robust_wakes = if robust == 0 {
+            alloc::vec::Vec::new()
+        } else {
+            reg.group(pid)
+                .and_then(|r| r.space.as_ref())
+                .map_or_else(alloc::vec::Vec::new, |s| {
+                    super::futex::collect_robust_list_wakes(s.as_space(), tgid, pid, robust)
+                })
+        };
+        let clear_key = if clear == 0 {
+            None
+        } else {
+            reg.group(pid).and_then(|r| r.space.as_ref()).and_then(|s| {
+                let space = s.as_space();
+                if clear % core::mem::align_of::<u32>() != 0 {
+                    return None;
+                }
+                crate::mm::user_access::copy_to_user(space, clear, &[0; 4]).ok()?;
+                space.futex_key(tgid, clear, false)
+            })
+        };
+        (robust_wakes, clear_key)
+    };
+    for key in robust_wakes {
+        wake_futex(key, 1, u32::MAX, None);
+    }
+    if let Some(key) = clear_key {
+        wake_futex(key, 1, u32::MAX, None);
+    }
+    crate::ipc::sem::clear_waiter(pid);
+    if let Some(info) = registry::record_thread_exit(pid, exit) {
+        // 登记退出信息并释放地址空间：UserAddressSpace 的 Drop 会先切回
+        // 内核根（若仍活动）再释放数据页/页表页。此刻仍在自己的内核栈上；
+        // 窗口映射在内核根与全部用户根中共享，切页表不影响栈访问。锁序 REGISTRY → FRAME。
+        crate::ipc::sem::on_process_exit(tgid);
+        registry::record_exit(tgid, info);
+        request_children_wake();
+    }
+    wake_vfork(pid);
     let (from, to) = {
         let mut slot = SCHED.lock();
         let s = slot.as_mut().expect("scheduler not initialized");
@@ -331,14 +872,16 @@ pub(super) fn exit_current(exit: ExitInfo) -> ! {
         s.dead.push(cur);
         s.drain_wake_requests();
         s.wake_expired();
-        match s.ready.pop_front() {
+        match s.pick_next() {
             Some(next) => {
                 let to = s.promote(next);
                 (from, to)
             }
             None => {
                 set_current(core::ptr::null_mut());
+                CURRENT_TGID.store(0, Ordering::Relaxed);
                 sync::set_holder(0);
+                timer::set_slice_end(None);
                 (from, addr_of!(s.idle_ctx))
             }
         }
@@ -369,7 +912,7 @@ pub(super) fn run_loop() {
             s.reap_dead();
             s.drain_wake_requests();
             s.wake_expired();
-            s.ready.pop_front().map(|task| s.promote(task))
+            s.pick_next().map(|task| s.promote(task))
         };
         match next {
             Some(to) => {

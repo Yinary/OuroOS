@@ -1,5 +1,5 @@
-//! 按父目录 inode 重命名；保留被替换 inode，由调用方按引用计数回收。
-// OuroOS patch: rename-by-inode (see README.md).
+//! 按父目录 inode 更新目录项，由调用方管理被移除对象的引用。
+// OuroOS patch: 按 inode 更新目录项并延迟回收，见 README.md。
 use super::{
     delete::{find_named_entry_in_parent, remove_named_entry_at},
     *,
@@ -15,12 +15,12 @@ fn valid_name(name: &str) -> Ext4Result<()> {
     Ok(())
 }
 
-struct Undo {
+pub(super) struct Undo {
     blocks: Vec<(AbsoluteBN, Vec<u8>)>,
     inodes: Vec<(InodeNumber, Ext4Inode)>,
 }
 impl Undo {
-    fn new() -> Ext4Result<Self> {
+    pub(super) fn new() -> Ext4Result<Self> {
         let mut blocks = Vec::new();
         let mut inodes = Vec::new();
         blocks
@@ -31,7 +31,7 @@ impl Undo {
             .map_err(|_| Ext4Error::new(Errno::ENOMEM))?;
         Ok(Self { blocks, inodes })
     }
-    fn block<B: BlockDevice>(
+    pub(super) fn block<B: BlockDevice>(
         &mut self,
         fs: &mut Ext4FileSystem,
         dev: &mut Jbd2Dev<B>,
@@ -43,7 +43,7 @@ impl Undo {
         }
         Ok(())
     }
-    fn inode<B: BlockDevice>(
+    pub(super) fn inode<B: BlockDevice>(
         &mut self,
         fs: &mut Ext4FileSystem,
         dev: &mut Jbd2Dev<B>,
@@ -54,14 +54,15 @@ impl Undo {
         }
         Ok(())
     }
-    fn restore<B: BlockDevice>(
+    pub(super) fn restore<B: BlockDevice>(
         &self,
         fs: &mut Ext4FileSystem,
         dev: &mut Jbd2Dev<B>,
     ) -> Ext4Result<()> {
+        fs.directory_index = None;
         for (block, data) in &self.blocks {
             fs.datablock_cache
-                .modify(dev, *block, |out| out.copy_from_slice(data))?;
+                .modify_via_journal(dev, *block, |out| out.copy_from_slice(data))?;
         }
         for (ino, inode) in &self.inodes {
             fs.modify_inode(dev, *ino, |out| *out = *inode)?;
@@ -96,6 +97,7 @@ fn replace_entry<B: BlockDevice>(
     ino: InodeNumber,
     kind: u8,
 ) -> Ext4Result<()> {
+    fs.directory_index = None;
     let inode = fs.get_inode_by_num(dev, parent)?;
     let data = fs.datablock_cache.get_or_load(dev, block)?;
     let offset = entry_offset(&data.data, name.as_bytes())?;
@@ -118,6 +120,7 @@ pub fn rename_entry<B: BlockDevice>(
     target: &str,
     no_replace: bool,
 ) -> Ext4Result<Option<InodeNumber>> {
+    fs.directory_index = None;
     if fs.readonly {
         return Err(Ext4Error::read_only());
     }
@@ -289,8 +292,54 @@ pub fn rename_entry<B: BlockDevice>(
     result
 }
 
-/// 回收已无链接和外部引用的重命名旧目标，目录同时减少分组目录计数。
-pub fn reclaim_rename_target<B: BlockDevice>(
+/// 移除空目录的名字并清零链接数，调用方负责在无引用时回收 inode。
+pub fn unlink_empty_directory<B: BlockDevice>(
+    fs: &mut Ext4FileSystem,
+    dev: &mut Jbd2Dev<B>,
+    parent: InodeNumber,
+    ino: InodeNumber,
+    name: &str,
+) -> Ext4Result<()> {
+    if fs.readonly {
+        return Err(Ext4Error::read_only());
+    }
+    valid_name(name)?;
+    let dir = fs.get_inode_by_num(dev, parent)?;
+    let entry = find_named_entry_in_parent(fs, dev, parent, &dir, name.as_bytes())?;
+    if entry.ino != ino {
+        return Err(Ext4Error::not_found());
+    }
+    let mut child = fs.get_inode_by_num(dev, ino)?;
+    if !child.is_dir() {
+        return Err(Ext4Error::not_dir());
+    }
+    if !super::delete::is_dir_empty(fs, dev, &mut child)? {
+        return Err(Ext4Error::new(Errno::ENOTEMPTY));
+    }
+    // dir_nlink 溢出后用 1 表示未知的目录链接数。
+    let links = match dir.i_links_count {
+        0 => return Err(Ext4Error::corrupted()),
+        1 => 1,
+        n => n - 1,
+    };
+    let mut undo = Undo::new()?;
+    undo.block(fs, dev, entry.phys)?;
+    undo.inode(fs, dev, parent)?;
+    undo.inode(fs, dev, ino)?;
+    let result = (|| {
+        remove_named_entry_at(fs, dev, parent, &dir, entry.phys, name.as_bytes())?;
+        fs.set_inode_links_count(dev, parent, links)?;
+        fs.set_inode_links_count(dev, ino, 0)?;
+        fs.touch_parent_dir_for_entry_change(dev, parent)
+    })();
+    if result.is_err() {
+        undo.restore(fs, dev).map_err(|_| Ext4Error::io())?;
+    }
+    result
+}
+
+/// 回收已无链接和外部引用的 inode，目录同时减少分组目录计数。
+pub fn reclaim_unlinked_inode<B: BlockDevice>(
     fs: &mut Ext4FileSystem,
     dev: &mut Jbd2Dev<B>,
     ino: InodeNumber,
@@ -339,7 +388,7 @@ pub fn rename<B: BlockDevice>(
     let (old_parent, name) = by_path(fs, device, old)?;
     let (new_parent, target) = by_path(fs, device, new)?;
     if let Some(ino) = rename_entry(fs, device, old_parent, &name, new_parent, &target, false)? {
-        reclaim_rename_target(fs, device, ino)?;
+        reclaim_unlinked_inode(fs, device, ino)?;
     }
     Ok(())
 }

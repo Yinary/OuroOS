@@ -2,11 +2,18 @@
 #![deny(unsafe_code)]
 use crate::{mm::frame::OwnedFrame, syscall::Errno};
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use polyhal::PhysAddr;
 use spin::Mutex;
 
 static PAGES: Mutex<Vec<(u32, usize, Arc<SharedPage>)>> = Mutex::new(Vec::new());
+/// `PAGES` 向量当前条目数，用于无 mmap 共享页时零锁跳过读写一致性检查。
+static PAGE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn sync_entries_count(pages: &[(u32, usize, Arc<SharedPage>)]) {
+    PAGE_ENTRIES.store(pages.len(), Ordering::Release);
+}
 
 /// 是否有存活共享页；调用方保证单核非抢占的检查与截断顺序。
 pub(super) fn has_live(ino: u32) -> bool {
@@ -96,6 +103,7 @@ impl SharedPage {
         Ok(())
     }
 
+    /// 返回缓存页是否仍有效（未被截断作废）。
     pub fn is_valid(&self) -> bool {
         self.valid.load(Ordering::Acquire)
     }
@@ -137,6 +145,9 @@ impl Drop for SharedPage {
 
 /// 文件长度变化后调整共享页：整页越过新 EOF 的失效，保留页清零新暴露/截掉区间。
 pub(crate) fn resize_inode(ino: u32, old: usize, new: usize) {
+    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let mut pages = PAGES.lock();
     for (id, off, page) in pages.iter() {
         if *id != ino {
@@ -162,19 +173,7 @@ pub(crate) fn resize_inode(ino: u32, old: usize, new: usize) {
         }
     }
     pages.retain(|(id, off, page)| *id != ino || (*off < new && page.is_valid()));
-}
-
-/// 仅使文件偏移范围内相交的共享页失效；范围外的页保持原状。
-pub(crate) fn invalidate_range(ino: u32, offset: usize, length: usize) -> Result<(), Errno> {
-    let end = offset.checked_add(length).ok_or(Errno::Invalid)?;
-    let mut pages = PAGES.lock();
-    for (id, off, page) in pages.iter() {
-        if *id == ino && *off < end && offset < *off + 4096 {
-            page.invalidate();
-        }
-    }
-    pages.retain(|(id, off, _)| *id != ino || *off >= end || *off + 4096 <= offset);
-    Ok(())
+    sync_entries_count(&pages);
 }
 
 /// 截断前使某 inode 的旧共享页失效，后续不再写回；索引立即移除。
@@ -187,6 +186,7 @@ pub(crate) fn invalidate_inode(ino: u32) {
         }
     }
     pages.retain(|(id, _, _)| *id != ino);
+    sync_entries_count(&pages);
 }
 
 /// 写回指定文件偏移范围内的驻留共享页；无外部映射时成功后可回收。
@@ -205,6 +205,7 @@ pub(crate) fn sync_span(ino: u32, offset: usize, length: usize) -> Result<(), Er
     pages.retain(|(id, off, page)| {
         *id != ino || *off < offset || *off >= end || Arc::strong_count(page) != 1
     });
+    sync_entries_count(&pages);
     Ok(())
 }
 
@@ -221,25 +222,53 @@ pub(super) fn sync_inode(ino: u32) -> Result<(), Errno> {
         }
     }
     pages.retain(|(id, _, page)| *id != ino || Arc::strong_count(page) != 1);
+    sync_entries_count(&pages);
     Ok(())
 }
 
 /// 将所有仍被缓存持有的页写回；失败时保留页，供后续重试。
 pub(crate) fn flush(ino: Option<u32>) -> Result<(), Errno> {
     let mut pages = PAGES.lock();
+    let mut first_error = None;
     for (id, _, page) in pages.iter() {
         if ino.is_some_and(|want| *id != want) || !page.is_valid() {
             continue;
         }
-        page.write_back()?;
-        if Arc::strong_count(page) == 1 {
-            page.mark_clean();
+        page.clean.store(false, Ordering::Release);
+        match page.write_back() {
+            Ok(()) if Arc::strong_count(page) == 1 => page.mark_clean(),
+            Ok(()) => {}
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
         }
     }
     pages.retain(|(id, _, page)| {
-        ino.is_some_and(|want| *id != want) || Arc::strong_count(page) != 1
+        ino.is_some_and(|want| *id != want)
+            || Arc::strong_count(page) != 1
+            || !page.clean.load(Ordering::Acquire)
     });
-    Ok(())
+    sync_entries_count(&pages);
+    first_error.map_or(Ok(()), Err)
+}
+
+/// 没有外部映射时尝试写回并回收；失败则保留页供 flush 重试。
+pub(crate) fn release_idle(ino: u32, offset: usize) {
+    let mut pages = PAGES.lock();
+    let Some(index) = pages
+        .iter()
+        .position(|(id, off, page)| *id == ino && *off == offset && page.is_valid())
+    else {
+        return;
+    };
+    if Arc::strong_count(&pages[index].2) != 1 {
+        return;
+    }
+    if pages[index].2.write_back().is_ok() {
+        pages[index].2.mark_clean();
+        pages.swap_remove(index);
+        sync_entries_count(&pages);
+    }
 }
 
 /// 仍被缓存持有的页帧数（任务退出帧守恒自检用）。
@@ -288,11 +317,15 @@ pub fn page(ino: u32, offset: usize) -> Result<Arc<SharedPage>, Errno> {
     page_ref.retained = true;
     let cached = page.clone();
     pages.push((ino, offset, page));
+    sync_entries_count(&pages);
     Ok(cached)
 }
 
 /// 文件 read 覆盖共享页中的最新内容，write 同步更新已有映射。
 pub fn coherent(ino: u32, offset: usize, data: &mut [u8], write: bool) {
+    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let Some(request_end) = offset.checked_add(data.len()) else {
         return;
     };
@@ -317,5 +350,30 @@ pub fn coherent(ino: u32, offset: usize, data: &mut [u8], write: bool) {
         if write {
             page.clean.store(false, Ordering::Release);
         }
+    }
+}
+
+/// 文件 write 同步更新已有共享页；接收只读切片，避免额外暂存复制。
+pub(crate) fn coherent_write(ino: u32, offset: usize, data: &[u8]) {
+    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let Some(request_end) = offset.checked_add(data.len()) else {
+        return;
+    };
+    let pages = PAGES.lock();
+    for (id, start, page) in pages.iter() {
+        if *id != ino || !page.is_valid() {
+            continue;
+        }
+        let begin = offset.max(*start);
+        let end = request_end.min(*start + 4096);
+        if begin >= end {
+            continue;
+        }
+        if let Err(e) = page.store(begin - *start, &data[begin - offset..end - offset]) {
+            log::error!("shared page coherence failed: {:?}", e);
+        }
+        page.clean.store(false, Ordering::Release);
     }
 }

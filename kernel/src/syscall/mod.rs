@@ -2,12 +2,16 @@
 //! 调用号与寄存器约定按 riscv64/loongarch64 通用 UAPI（a7=调用号、
 //! a0..=a5=参数、a0=返回值），支持范围与偏差见 docs/ostd-contracts.md §4。
 
+#![forbid(unsafe_code)]
+
 pub(crate) mod fs;
 mod memory;
+pub(crate) mod net;
 // UAPI 常量集中在本模块定义。
 pub(crate) mod signal;
 
 #[cfg(debug_assertions)]
+/// 自检：转调内存系统调用自检。
 pub(crate) fn memory_self_test() {
     memory::self_test();
 }
@@ -22,14 +26,43 @@ use crate::task::WaitReason;
 /// 少数未实现项一并列入（目录性质，接入时直接引用）。
 #[allow(dead_code)]
 pub mod sysnr {
+    // Linux AIO
+    pub const IO_SETUP: usize = 0;
+    pub const IO_DESTROY: usize = 1;
+    pub const IO_SUBMIT: usize = 2;
+    pub const IO_CANCEL: usize = 3;
+    pub const IO_GETEVENTS: usize = 4;
+    pub const IO_PGETEVENTS: usize = 292;
     // 文件
+    pub const SETXATTR: usize = 5;
+    pub const LSETXATTR: usize = 6;
+    pub const FSETXATTR: usize = 7;
+    pub const GETXATTR: usize = 8;
+    pub const LGETXATTR: usize = 9;
+    pub const FGETXATTR: usize = 10;
+    pub const LISTXATTR: usize = 11;
+    pub const LLISTXATTR: usize = 12;
+    pub const FLISTXATTR: usize = 13;
+    pub const REMOVEXATTR: usize = 14;
+    pub const LREMOVEXATTR: usize = 15;
+    pub const FREMOVEXATTR: usize = 16;
     pub const GETCWD: usize = 17;
+    pub const EVENTFD2: usize = 19;
+    pub const EPOLL_CREATE1: usize = 20;
+    pub const EPOLL_CTL: usize = 21;
+    pub const EPOLL_PWAIT: usize = 22;
     pub const DUP: usize = 23;
     pub const DUP3: usize = 24;
-    pub const IOCTL: usize = 29;
     pub const FCNTL: usize = 25;
+    pub const INOTIFY_INIT1: usize = 26;
+    pub const INOTIFY_ADD_WATCH: usize = 27;
+    pub const INOTIFY_RM_WATCH: usize = 28;
+    pub const IOCTL: usize = 29;
+    pub const FLOCK: usize = 32;
     pub const MKDIRAT: usize = 34;
     pub const UNLINKAT: usize = 35;
+    pub const SYMLINKAT: usize = 36;
+    pub const LINKAT: usize = 37;
     pub const RENAMEAT: usize = 38;
     pub const UMOUNT2: usize = 39;
     pub const MOUNT: usize = 40;
@@ -37,7 +70,9 @@ pub mod sysnr {
     pub const FSTATFS: usize = 44;
     pub const TRUNCATE: usize = 45;
     pub const FTRUNCATE: usize = 46;
+    pub const FALLOCATE: usize = 47;
     pub const CHDIR: usize = 49;
+    pub const FCHDIR: usize = 50;
     pub const OPENAT: usize = 56;
     pub const CLOSE: usize = 57;
     pub const PIPE2: usize = 59;
@@ -51,23 +86,58 @@ pub mod sysnr {
     pub const PWRITE64: usize = 68;
     pub const PREADV: usize = 69;
     pub const PWRITEV: usize = 70;
+    pub const SENDFILE: usize = 71;
+    pub const SIGNALFD4: usize = 74;
+    pub const VMSPLICE: usize = 75;
+    pub const SPLICE: usize = 76;
+    pub const TEE: usize = 77;
     pub const READLINKAT: usize = 78;
     pub const FSTATAT: usize = 79;
     pub const FSTAT: usize = 80;
+    pub const SYNC: usize = 81;
     pub const FSYNC: usize = 82;
+    pub const FDATASYNC: usize = 83;
+    pub const SYNC_FILE_RANGE: usize = 84;
+    pub const TIMERFD_CREATE: usize = 85;
+    pub const TIMERFD_SETTIME: usize = 86;
+    pub const TIMERFD_GETTIME: usize = 87;
     pub const UTIMENSAT: usize = 88;
     pub const UMASK: usize = 166;
+    pub const SYNCFS: usize = 267;
     pub const RENAMEAT2: usize = 276;
+    pub const MEMFD_CREATE: usize = 279;
+    pub const FADVISE64: usize = 223;
+    pub const COPY_FILE_RANGE: usize = 285;
+    pub const PREADV2: usize = 286;
+    pub const PWRITEV2: usize = 287;
     pub const STATX: usize = 291;
+    pub const CLOSE_RANGE: usize = 436;
+    pub const OPENAT2: usize = 437;
+    pub const EPOLL_PWAIT2: usize = 441;
     // 进程
     pub const EXIT: usize = 93;
     pub const EXIT_GROUP: usize = 94;
     pub const SYSINFO: usize = 179;
+    pub const PSELECT6: usize = 72;
     pub const PPOLL: usize = 73;
+    pub const FUTEX: usize = 98;
+    pub const SET_ROBUST_LIST: usize = 99;
+    pub const GET_ROBUST_LIST: usize = 100;
     pub const NANOSLEEP: usize = 101;
+    pub const GETITIMER: usize = 102;
+    pub const SETITIMER: usize = 103;
+    pub const TIMER_CREATE: usize = 107;
+    pub const TIMER_GETTIME: usize = 108;
+    pub const TIMER_GETOVERRUN: usize = 109;
+    pub const TIMER_SETTIME: usize = 110;
+    pub const TIMER_DELETE: usize = 111;
+    pub const CLOCK_SETTIME: usize = 112;
     pub const CLOCK_GETTIME: usize = 113;
+    pub const CLOCK_GETRES: usize = 114;
+    pub const CLOCK_NANOSLEEP: usize = 115;
     pub const SCHED_YIELD: usize = 124;
     pub const KILL: usize = 129;
+    pub const TKILL: usize = 130;
     pub const TGKILL: usize = 131;
     // 信号
     pub const SIGALTSTACK: usize = 132;
@@ -80,13 +150,67 @@ pub mod sysnr {
     pub const RT_SIGRETURN: usize = 139;
     pub const TIMES: usize = 153;
     pub const SET_TID_ADDRESS: usize = 96;
+    pub const WAITID: usize = 95;
+    pub const GETRUSAGE: usize = 165;
+    pub const SCHED_SETPARAM: usize = 118;
+    pub const SCHED_SETSCHEDULER: usize = 119;
+    pub const SCHED_GETSCHEDULER: usize = 120;
+    pub const SCHED_GETPARAM: usize = 121;
+    pub const SETPRIORITY: usize = 140;
+    pub const GETPRIORITY: usize = 141;
+    pub const SCHED_SETAFFINITY: usize = 122;
+    pub const SCHED_GETAFFINITY: usize = 123;
+    pub const SCHED_GET_PRIORITY_MAX: usize = 125;
+    pub const SCHED_GET_PRIORITY_MIN: usize = 126;
+    pub const SCHED_RR_GET_INTERVAL: usize = 127;
+    pub const SETPGID: usize = 154;
+    pub const GETPGID: usize = 155;
+    pub const GETSID: usize = 156;
+    pub const SETSID: usize = 157;
     pub const UNAME: usize = 160;
+    pub const SETHOSTNAME: usize = 161;
+    pub const SETDOMAINNAME: usize = 162;
+    pub const GETRLIMIT: usize = 163;
+    pub const SETRLIMIT: usize = 164;
+    pub const PRCTL: usize = 167;
+    pub const GETCPU: usize = 168;
     pub const GETPID: usize = 172;
     pub const GETPPID: usize = 173;
+    pub const GETRESUID: usize = 148;
+    pub const GETRESGID: usize = 150;
+    pub const GETGROUPS: usize = 158;
+    pub const SETREGID: usize = 143;
+    pub const SETGID: usize = 144;
+    pub const SETREUID: usize = 145;
+    pub const SETUID: usize = 146;
+    pub const SETRESUID: usize = 147;
+    pub const SETRESGID: usize = 149;
+    pub const SETFSUID: usize = 151;
+    pub const SETFSGID: usize = 152;
+    pub const SETGROUPS: usize = 159;
+    pub const GETUID: usize = 174;
+    pub const GETEUID: usize = 175;
+    pub const GETGID: usize = 176;
+    pub const GETEGID: usize = 177;
+    pub const GETTID: usize = 178;
     pub const GETTIMEOFDAY: usize = 169;
+    pub const SETTIMEOFDAY: usize = 170;
+    pub const PRLIMIT64: usize = 261;
     pub const FACCESSAT: usize = 48;
     pub const FCHMODAT: usize = 53;
-    pub const MKNODAT: usize = 296;
+    pub const FCHOWNAT: usize = 54;
+    pub const FCHOWN: usize = 55;
+    pub const CAPGET: usize = 90;
+    pub const CAPSET: usize = 91;
+    pub const PERSONALITY: usize = 92;
+    pub const IOPRIO_SET: usize = 30;
+    pub const IOPRIO_GET: usize = 31;
+    pub const RT_TGSIGQUEUEINFO: usize = 240;
+    pub const PROCESS_VM_READV: usize = 270;
+    pub const PROCESS_VM_WRITEV: usize = 271;
+    pub const SCHED_SETATTR: usize = 274;
+    pub const SCHED_GETATTR: usize = 275;
+    pub const MKNODAT: usize = 33;
     pub const FCHMOD: usize = 52;
     pub const SYSLOG: usize = 116;
     pub const GETRANDOM: usize = 278;
@@ -94,6 +218,52 @@ pub mod sysnr {
     pub const CLONE: usize = 220;
     pub const EXECVE: usize = 221;
     pub const WAIT4: usize = 260;
+    pub const KCMP: usize = 272;
+    pub const EXECVEAT: usize = 281;
+    pub const MEMBARRIER: usize = 283;
+    pub const CLONE3: usize = 435;
+    pub const PIDFD_SEND_SIGNAL: usize = 424;
+    pub const PIDFD_OPEN: usize = 434;
+    pub const PIDFD_GETFD: usize = 438;
+    // POSIX 消息队列
+    pub const MQ_OPEN: usize = 180;
+    pub const MQ_UNLINK: usize = 181;
+    pub const MQ_TIMEDSEND: usize = 182;
+    pub const MQ_TIMEDRECEIVE: usize = 183;
+    pub const MQ_NOTIFY: usize = 184;
+    pub const MQ_GETSETATTR: usize = 185;
+    // System V IPC（消息队列 / 信号量 / 共享内存）
+    pub const MSGGET: usize = 186;
+    pub const MSGCTL: usize = 187;
+    pub const MSGRCV: usize = 188;
+    pub const MSGSND: usize = 189;
+    pub const SEMGET: usize = 190;
+    pub const SEMCTL: usize = 191;
+    pub const SEMTIMEDOP: usize = 192;
+    pub const SEMOP: usize = 193;
+    pub const SHMGET: usize = 194;
+    pub const SHMCTL: usize = 195;
+    pub const SHMAT: usize = 196;
+    pub const SHMDT: usize = 197;
+    // 网络（AF_INET 本地回环与 AF_UNIX 匿名套接字）
+    pub const SOCKET: usize = 198;
+    pub const SOCKETPAIR: usize = 199;
+    pub const BIND: usize = 200;
+    pub const LISTEN: usize = 201;
+    pub const ACCEPT: usize = 202;
+    pub const CONNECT: usize = 203;
+    pub const GETSOCKNAME: usize = 204;
+    pub const GETPEERNAME: usize = 205;
+    pub const SENDTO: usize = 206;
+    pub const RECVFROM: usize = 207;
+    pub const SETSOCKOPT: usize = 208;
+    pub const GETSOCKOPT: usize = 209;
+    pub const SHUTDOWN: usize = 210;
+    pub const SENDMSG: usize = 211;
+    pub const RECVMSG: usize = 212;
+    pub const ACCEPT4: usize = 242;
+    pub const RECVMMSG: usize = 243;
+    pub const SENDMMSG: usize = 269;
     // 内存
     pub const READAHEAD: usize = 213;
     pub const BRK: usize = 214;
@@ -137,6 +307,8 @@ pub enum Errno {
     Exists,
     NotDir,
     IsDir,
+    /// ENXIO: 无对应设备或无读端非阻塞打开 FIFO。
+    NxIo,
     NoDevice,
     TooManyFiles,
     Range,
@@ -157,8 +329,47 @@ pub enum Errno {
     BadF,
     /// EFAULT: 用户缓冲区地址非法
     Fault,
+    /// ENOMSG: 消息队列无匹配消息。
+    NoMsg,
+    /// EIDRM: IPC 标识符已被移除。
+    IdRm,
+    /// ENODATA: 扩展属性不存在或无可用数据。
+    NoData,
     /// ENOSYS: 未实现的系统调用
     NoSys,
+    /// ETIMEDOUT: 等待超过期限。
+    TimedOut,
+    /// ENOTSOCK: 对非套接字描述符执行套接字操作。
+    NotSock,
+    /// EDESTADDRREQ: 未指定目标地址。
+    DestAddrReq,
+    /// EMSGSIZE: 消息过长。
+    MsgSize,
+    /// EPROTOTYPE: 套接字类型与协议不匹配。
+    #[allow(dead_code)]
+    ProtoType,
+    /// ENOPROTOOPT: 不支持的套接字选项。
+    NoProtoOpt,
+    /// EPROTONOSUPPORT: 不支持的传输协议。
+    ProtoNoSupport,
+    /// EAFNOSUPPORT: 不支持的地址族。
+    AfNoSupport,
+    /// EADDRINUSE: 地址或端口已被占用。
+    AddrInUse,
+    /// EADDRNOTAVAIL: 无法绑定请求的地址。
+    AddrNotAvail,
+    /// ENETUNREACH: 网络不可达。
+    NetUnreach,
+    /// ECONNRESET: 对端重置连接。
+    ConnReset,
+    /// EISCONN: 套接字已连接。
+    IsConn,
+    /// ENOTCONN: 套接字未连接。
+    NotConn,
+    /// ECONNREFUSED: 连接被拒绝。
+    ConnRefused,
+    /// EINPROGRESS: 非阻塞连接正在进行中。
+    InProgress,
 }
 
 impl Errno {
@@ -184,6 +395,7 @@ impl Errno {
             Self::Exists => 17,
             Self::NotDir => 20,
             Self::IsDir => 21,
+            Self::NxIo => 6,
             Self::NoDevice => 19,
             Self::TooManyFiles => 24,
             Self::Range => 34,
@@ -198,7 +410,26 @@ impl Errno {
             Self::ReadOnly => 30,
             Errno::BadF => 9,
             Errno::Fault => 14,
+            Errno::NoMsg => 42,
+            Errno::IdRm => 43,
+            Errno::NoData => 61,
             Errno::NoSys => 38,
+            Errno::TimedOut => 110,
+            Self::NotSock => 88,
+            Self::DestAddrReq => 89,
+            Self::MsgSize => 90,
+            Self::ProtoType => 91,
+            Self::NoProtoOpt => 92,
+            Self::ProtoNoSupport => 93,
+            Self::AfNoSupport => 97,
+            Self::AddrInUse => 98,
+            Self::AddrNotAvail => 99,
+            Self::NetUnreach => 101,
+            Self::ConnReset => 104,
+            Self::IsConn => 106,
+            Self::NotConn => 107,
+            Self::ConnRefused => 111,
+            Self::InProgress => 115,
         }
     }
 }
@@ -219,6 +450,8 @@ pub enum Flow {
     SigReturn,
     /// 任务已退出，携带退出状态。
     Exited(i32),
+    /// 线程组退出：终止组内全部线程后登记组终态。
+    ExitedGroup(i32),
 }
 
 /// 系统调用分发，返回 Flow。返回值写回 a0，PC 推进与执行流决策由调用方处理。
@@ -229,19 +462,43 @@ pub fn dispatch(
     pid: usize,
     space: &mut UserAddressSpace,
     fs: &mut crate::fs::context::Context,
-    signal: &mut crate::task::signal::SignalState,
+    signal: &mut crate::task::signal::SignalGroup,
+    credentials: &crate::task::Credentials,
+    thread: &mut crate::task::ThreadRecord,
 ) -> Flow {
     // 调用号在 a7（TrapFrameArgs::SYSCALL），参数在 a0..；返回值写回 a0
     let nr = cx[TrapFrameArgs::SYSCALL];
     let args = cx.args();
     let (a0, a1, a2) = (args[0], args[1], args[2]);
     match nr {
+        sysnr::IO_SETUP | sysnr::IO_DESTROY | sysnr::IO_SUBMIT | sysnr::IO_CANCEL => {
+            let ret = match nr {
+                sysnr::IO_SETUP => fs.aio_mut().setup(space, a0 as u32, a1),
+                sysnr::IO_DESTROY => fs.aio_mut().destroy(space, a0 as u64),
+                sysnr::IO_SUBMIT => self::fs::io_submit(space, fs, a0 as u64, a1, a2),
+                _ => self::fs::io_cancel(space, fs, a0 as u64, a1, a2),
+            };
+            cx[TrapFrameArgs::RET] = to_abi(ret);
+            Flow::Continue
+        }
         sysnr::GETCWD
+        | sysnr::EVENTFD2
+        | sysnr::EPOLL_CREATE1
+        | sysnr::EPOLL_CTL
+        | sysnr::TIMERFD_CREATE
+        | sysnr::TIMERFD_SETTIME
+        | sysnr::TIMERFD_GETTIME
         | sysnr::DUP
         | sysnr::DUP3
         | sysnr::FCNTL
+        | sysnr::INOTIFY_INIT1
+        | sysnr::INOTIFY_ADD_WATCH
+        | sysnr::INOTIFY_RM_WATCH
+        | sysnr::FLOCK
         | sysnr::MKDIRAT
         | sysnr::UNLINKAT
+        | sysnr::SYMLINKAT
+        | sysnr::LINKAT
         | sysnr::RENAMEAT
         | sysnr::RENAMEAT2
         | sysnr::UMOUNT2
@@ -250,9 +507,14 @@ pub fn dispatch(
         | sysnr::FSTATFS
         | sysnr::TRUNCATE
         | sysnr::FTRUNCATE
+        | sysnr::FALLOCATE
         | sysnr::CHDIR
+        | sysnr::FCHDIR
         | sysnr::OPENAT
+        | sysnr::OPENAT2
+        | sysnr::MEMFD_CREATE
         | sysnr::CLOSE
+        | sysnr::CLOSE_RANGE
         | sysnr::PIPE2
         | sysnr::GETDENTS64
         | sysnr::LSEEK
@@ -264,40 +526,134 @@ pub fn dispatch(
         | sysnr::PWRITE64
         | sysnr::PREADV
         | sysnr::PWRITEV
+        | sysnr::PREADV2
+        | sysnr::PWRITEV2
+        | sysnr::SENDFILE
+        | sysnr::VMSPLICE
+        | sysnr::SPLICE
+        | sysnr::TEE
+        | sysnr::FADVISE64
+        | sysnr::COPY_FILE_RANGE
         | sysnr::READLINKAT
         | sysnr::FSTAT
         | sysnr::FSTATAT
+        | sysnr::SYNC
         | sysnr::FSYNC
+        | sysnr::FDATASYNC
+        | sysnr::SYNC_FILE_RANGE
+        | sysnr::SYNCFS
         | sysnr::UTIMENSAT
         | sysnr::UMASK
         | sysnr::FACCESSAT
         | sysnr::FACCESSAT2
         | sysnr::FCHMODAT
+        | sysnr::FCHOWNAT
+        | sysnr::FCHOWN
         | sysnr::FCHMOD
         | sysnr::MKNODAT
         | sysnr::IOCTL
+        | sysnr::SETXATTR
+        | sysnr::LSETXATTR
+        | sysnr::FSETXATTR
+        | sysnr::GETXATTR
+        | sysnr::LGETXATTR
+        | sysnr::FGETXATTR
+        | sysnr::LISTXATTR
+        | sysnr::LLISTXATTR
+        | sysnr::FLISTXATTR
+        | sysnr::REMOVEXATTR
+        | sysnr::LREMOVEXATTR
+        | sysnr::FREMOVEXATTR
         | sysnr::STATX => {
+            if nr == sysnr::READ {
+                if let Some((sfd_mask, nonblock)) = fs.signalfd_info(args[0]) {
+                    let ret = read_signalfd(
+                        space, fs, signal, thread, args[0], args[1], args[2], sfd_mask, nonblock,
+                    );
+                    if ret == Err(Errno::WouldBlock) {
+                        return Flow::Wait(WaitReason::Pipe);
+                    }
+                    cx[TrapFrameArgs::RET] = to_abi(ret);
+                    return Flow::Continue;
+                }
+            }
             let ret = self::fs::dispatch(
                 nr,
                 [args[0], args[1], args[2], args[3], args[4], args[5]],
                 space,
                 fs,
+                credentials,
+                thread.tgid as u32,
             );
-            // pipe 无数据/无空间且非 O_NONBLOCK：转为阻塞等待
+            // pipe/FIFO/eventfd/timerfd/套接字/文件锁无数据或锁冲突且阻塞：等待唤醒。
             if ret == Err(Errno::WouldBlock) {
-                return Flow::Wait(WaitReason::Pipe);
+                if matches!(nr, sysnr::FCNTL | sysnr::FLOCK | sysnr::OPENAT) {
+                    return Flow::Wait(WaitReason::Pipe);
+                }
+                if nr == sysnr::SPLICE || nr == sysnr::TEE {
+                    let out_fd = if nr == sysnr::SPLICE {
+                        args[2]
+                    } else {
+                        args[1]
+                    };
+                    let in_reason = fs.wait_reason_for_fd(args[0]);
+                    if !matches!(in_reason, WaitReason::Pipe) && !fs.has_readable_data(args[0]) {
+                        return Flow::Wait(in_reason);
+                    }
+                    let out_reason = fs.wait_reason_for_fd(out_fd);
+                    if !matches!(out_reason, WaitReason::Pipe) {
+                        return Flow::Wait(out_reason);
+                    }
+                    return Flow::Wait(in_reason);
+                }
+                return Flow::Wait(fs.wait_reason_for_fd(args[0]));
             }
             // 向无读者的管道写入：SIGPIPE 入队并与 -EPIPE 返回并行。
-            if ret == Err(Errno::Pipe) && (nr == sysnr::WRITE || nr == sysnr::WRITEV) {
+            if ret == Err(Errno::Pipe)
+                && matches!(
+                    nr,
+                    sysnr::WRITE
+                        | sysnr::WRITEV
+                        | sysnr::PWRITEV2
+                        | sysnr::SENDFILE
+                        | sysnr::VMSPLICE
+                        | sysnr::SPLICE
+                        | sysnr::TEE
+                )
+            {
                 signal.generate(
                     SIGPIPE,
-                    // code=0 即 SI_USER，发送者为调用进程自身。
+                    // code=0 即 SI_USER，发送者为调用进程自身（线程组号）。
                     SigInfoSlot {
-                        pid: pid as u32,
+                        pid: thread.tgid as u32,
                         ..Default::default()
                     },
+                    thread.signal.blocked(),
                 );
             }
+            cx[TrapFrameArgs::RET] = to_abi(ret);
+            Flow::Continue
+        }
+        sysnr::SIGNALFD4 => {
+            let ret = signalfd4(space, fs, args);
+            cx[TrapFrameArgs::RET] = to_abi(ret);
+            Flow::Continue
+        }
+        sysnr::SOCKET
+        | sysnr::SOCKETPAIR
+        | sysnr::BIND
+        | sysnr::LISTEN
+        | sysnr::GETSOCKNAME
+        | sysnr::GETPEERNAME
+        | sysnr::SETSOCKOPT
+        | sysnr::GETSOCKOPT
+        | sysnr::SHUTDOWN => {
+            let ret = self::net::dispatch_sync(
+                nr,
+                [args[0], args[1], args[2], args[3], args[4], args[5]],
+                space,
+                fs,
+            );
             cx[TrapFrameArgs::RET] = to_abi(ret);
             Flow::Continue
         }
@@ -325,39 +681,39 @@ pub fn dispatch(
             cx[TrapFrameArgs::RET] = to_abi(ret);
             Flow::Continue
         }
-        163 | 164 | 261 => {
-            let (resource, new_ptr, old_ptr) = match nr {
-                163 => (a0, 0, a1),
-                164 => (a0, a1, 0),
-                _ => (a1, a2, args[3]),
-            };
-            let ret = if (nr == 163 || nr == 164) && a1 == 0 {
-                Err(Errno::Fault)
-            } else if nr == 261 && a0 != 0 && a0 != pid {
-                Err(Errno::NoProcess)
+        sysnr::SET_TID_ADDRESS => {
+            thread.clear_child_tid = a0;
+            cx[TrapFrameArgs::RET] = pid;
+            Flow::Continue
+        }
+        sysnr::SET_ROBUST_LIST => {
+            let ret = if a1 != crate::task::futex::ROBUST_LIST_HEAD_SIZE {
+                Err(Errno::Invalid)
             } else {
-                memory::limit(space, resource, new_ptr, old_ptr)
+                thread.robust_list = a0;
+                Ok(0)
             };
             cx[TrapFrameArgs::RET] = to_abi(ret);
             Flow::Continue
         }
-        sysnr::SET_TID_ADDRESS => {
-            space.clear_child_tid = a0;
-            cx[TrapFrameArgs::RET] = pid;
-            Flow::Continue
-        }
-        sysnr::EXIT | sysnr::EXIT_GROUP => {
-            if space.clear_child_tid != 0 {
-                let _ = user_access::copy_to_user(space, space.clear_child_tid, &[0; 4]);
-            }
-            Flow::Exited(a0 as i32)
-        }
+        sysnr::EXIT => Flow::Exited(a0 as i32),
+        sysnr::EXIT_GROUP => Flow::ExitedGroup(a0 as i32),
         sysnr::READAHEAD => {
             cx[TrapFrameArgs::RET] = to_abi(memory::readahead(fs, a0, a1, a2));
             Flow::Continue
         }
         sysnr::BRK => {
             cx[TrapFrameArgs::RET] = space.brk(a0);
+            Flow::Continue
+        }
+        sysnr::SHMGET | sysnr::SHMCTL | sysnr::SHMAT | sysnr::SHMDT => {
+            let ret = match nr {
+                sysnr::SHMGET => memory::shmget(a0, a1, a2, thread.tgid, credentials),
+                sysnr::SHMCTL => memory::shmctl(space, a0, a1, a2),
+                sysnr::SHMAT => memory::shmat(space, a0, a1, a2, thread.tgid),
+                _ => memory::shmdt(space, a0, thread.tgid),
+            };
+            cx[TrapFrameArgs::RET] = to_abi(ret);
             Flow::Continue
         }
         sysnr::MUNMAP
@@ -389,20 +745,21 @@ pub fn dispatch(
         }
         sysnr::RT_SIGPROCMASK => {
             // rt_sigprocmask(2)：屏蔽集合改读
-            let ret = signal::rt_sigprocmask(space, a0, a1, a2, args[3], signal);
+            let ret = signal::rt_sigprocmask(space, a0, a1, a2, args[3], &mut thread.signal);
             cx[TrapFrameArgs::RET] = to_abi(ret);
             Flow::Continue
         }
         sysnr::RT_SIGPENDING => {
             // rt_sigpending(2)：pending 位图回写
-            let ret = signal::rt_sigpending(space, a0, a1, signal);
+            let ret = signal::rt_sigpending(space, a0, a1, signal, &thread.signal);
             cx[TrapFrameArgs::RET] = to_abi(ret);
             Flow::Continue
         }
         sysnr::SIGALTSTACK => {
             // sigaltstack(2)：备用栈登记的换读；只改调用者自身记录，
             // on_alt/SS_ONSTACK 判定用陷入前的用户 sp。
-            let ret = signal::rt_sigaltstack(space, cx[TrapFrameArgs::SP], a0, a1, signal);
+            let ret =
+                signal::rt_sigaltstack(space, cx[TrapFrameArgs::SP], a0, a1, &mut thread.signal);
             cx[TrapFrameArgs::RET] = to_abi(ret);
             Flow::Continue
         }
@@ -411,12 +768,12 @@ pub fn dispatch(
             // 失败按 force SIGSEGV 处置，偏差登记 docs/ostd-contracts.md §4.5。
             match crate::sigframe::restore(cx, space) {
                 // 成功：换回帧内保存的屏蔽集合（KILL/STOP 已剥除）。
-                Ok(old) => signal.setmask(old),
+                Ok(old) => thread.signal.setmask(old),
                 Err(_) => {
                     signal.set_disposition(SIGSEGV, Default::default());
                     let mut one: SignalSet = 0;
                     one.add(SIGSEGV);
-                    signal.unblock(one);
+                    thread.signal.unblock(one);
                     signal.generate(
                         SIGSEGV,
                         SigInfoSlot {
@@ -424,6 +781,7 @@ pub fn dispatch(
                             addr: cx[TrapFrameArgs::SP],
                             ..Default::default()
                         },
+                        thread.signal.blocked(),
                     );
                 }
             }
@@ -437,18 +795,116 @@ pub fn dispatch(
         // KILL/TGKILL/RT_SIGSUSPEND/RT_SIGTIMEDWAIT/RT_SIGQUEUEINFO/SYSINFO/
         // PPOLL 改目标记录或依赖循环局部等待状态，在锁外（process_call）处理。
         sysnr::KILL
+        | sysnr::TKILL
         | sysnr::TGKILL
         | sysnr::RT_SIGSUSPEND
         | sysnr::RT_SIGTIMEDWAIT
         | sysnr::RT_SIGQUEUEINFO
         | sysnr::SYSINFO
+        | sysnr::PSELECT6
         | sysnr::PPOLL
+        | sysnr::EPOLL_PWAIT
+        | sysnr::EPOLL_PWAIT2
+        | sysnr::IO_GETEVENTS
+        | sysnr::IO_PGETEVENTS
         | sysnr::NANOSLEEP
+        | sysnr::GETITIMER
+        | sysnr::SETITIMER
+        | sysnr::TIMER_CREATE
+        | sysnr::TIMER_GETTIME
+        | sysnr::TIMER_GETOVERRUN
+        | sysnr::TIMER_SETTIME
+        | sysnr::TIMER_DELETE
+        | sysnr::CLOCK_SETTIME
+        | sysnr::CLOCK_GETTIME
+        | sysnr::CLOCK_GETRES
+        | sysnr::CLOCK_NANOSLEEP
+        | sysnr::GETRLIMIT
+        | sysnr::SETRLIMIT
+        | sysnr::PRLIMIT64
+        | sysnr::PRCTL
+        | sysnr::SETTIMEOFDAY
         | sysnr::TIMES
         | sysnr::GETPPID
+        | sysnr::GETRESUID
+        | sysnr::GETRESGID
+        | sysnr::GETGROUPS
+        | sysnr::CAPGET
+        | sysnr::CAPSET
+        | sysnr::SETREGID
+        | sysnr::SETGID
+        | sysnr::SETREUID
+        | sysnr::SETUID
+        | sysnr::SETRESUID
+        | sysnr::SETRESGID
+        | sysnr::SETFSUID
+        | sysnr::SETFSGID
+        | sysnr::SETGROUPS
+        | sysnr::GETUID
+        | sysnr::GETEUID
+        | sysnr::GETGID
+        | sysnr::GETEGID
+        | sysnr::GETTID
         | sysnr::CLONE
+        | sysnr::CLONE3
+        | sysnr::FUTEX
+        | sysnr::GET_ROBUST_LIST
         | sysnr::EXECVE
-        | sysnr::WAIT4 => Flow::Process,
+        | sysnr::EXECVEAT
+        | sysnr::MEMBARRIER
+        | sysnr::WAIT4
+        | sysnr::WAITID
+        | sysnr::KCMP
+        | sysnr::PIDFD_OPEN
+        | sysnr::PIDFD_SEND_SIGNAL
+        | sysnr::PIDFD_GETFD
+        | sysnr::GETRUSAGE
+        | sysnr::SCHED_SETPARAM
+        | sysnr::SCHED_SETSCHEDULER
+        | sysnr::SCHED_GETSCHEDULER
+        | sysnr::SCHED_GETPARAM
+        | sysnr::SCHED_SETATTR
+        | sysnr::SCHED_GETATTR
+        | sysnr::SETPRIORITY
+        | sysnr::GETPRIORITY
+        | sysnr::IOPRIO_SET
+        | sysnr::IOPRIO_GET
+        | sysnr::PERSONALITY
+        | sysnr::RT_TGSIGQUEUEINFO
+        | sysnr::PROCESS_VM_READV
+        | sysnr::PROCESS_VM_WRITEV
+        | sysnr::SCHED_SETAFFINITY
+        | sysnr::SCHED_GETAFFINITY
+        | sysnr::SCHED_GET_PRIORITY_MAX
+        | sysnr::SCHED_GET_PRIORITY_MIN
+        | sysnr::SCHED_RR_GET_INTERVAL
+        | sysnr::SETPGID
+        | sysnr::GETPGID
+        | sysnr::GETSID
+        | sysnr::SETSID
+        | sysnr::ACCEPT
+        | sysnr::ACCEPT4
+        | sysnr::CONNECT
+        | sysnr::SENDTO
+        | sysnr::RECVFROM
+        | sysnr::SENDMSG
+        | sysnr::RECVMSG
+        | sysnr::SENDMMSG
+        | sysnr::RECVMMSG
+        | sysnr::MQ_OPEN
+        | sysnr::MQ_UNLINK
+        | sysnr::MQ_TIMEDSEND
+        | sysnr::MQ_TIMEDRECEIVE
+        | sysnr::MQ_NOTIFY
+        | sysnr::MQ_GETSETATTR
+        | sysnr::MSGGET
+        | sysnr::MSGCTL
+        | sysnr::MSGRCV
+        | sysnr::MSGSND
+        | sysnr::SEMGET
+        | sysnr::SEMCTL
+        | sysnr::SEMTIMEDOP
+        | sysnr::SEMOP => Flow::Process,
         sysnr::GETRANDOM => {
             // getrandom(2)：flags 只认 NONBLOCK(1)/RANDOM(2)（后者与默认
             // 等价）；无种子或熵流耗尽一律 EAGAIN（无合法阻塞唤醒来源），
@@ -536,44 +992,97 @@ pub fn dispatch(
             cx[TrapFrameArgs::RET] = to_abi(ret);
             Flow::Continue
         }
+        sysnr::SETHOSTNAME | sysnr::SETDOMAINNAME => {
+            // sethostname(2) / setdomainname(2)：需要 CAP_SYS_ADMIN，长度限 0..=64 字节。
+            let ret = if !credentials.has_cap(crate::task::CAP_SYS_ADMIN) {
+                Err(Errno::Perm)
+            } else if a1 > UTS_MAX_LEN {
+                Err(Errno::Invalid)
+            } else {
+                let mut buf = [0u8; UTS_MAX_LEN];
+                let copied = if a1 == 0 {
+                    Ok(())
+                } else {
+                    user_access::copy_from_user(space, a0, &mut buf[..a1]).map_err(|_| Errno::Fault)
+                };
+                copied.map(|()| {
+                    let mut uts = UTS_NAMES.lock();
+                    let target = if nr == sysnr::SETHOSTNAME {
+                        &mut uts.nodename
+                    } else {
+                        &mut uts.domainname
+                    };
+                    target.fill(0);
+                    target[..a1].copy_from_slice(&buf[..a1]);
+                    0
+                })
+            };
+            cx[TrapFrameArgs::RET] = to_abi(ret);
+            Flow::Continue
+        }
+        sysnr::GETCPU => {
+            // getcpu(2)：单核内核恒返回 CPU 0、NUMA 节点 0；第三参数 tcache 忽略。
+            let ret = (|| {
+                if a0 != 0 {
+                    user_access::copy_to_user(space, a0, &0u32.to_ne_bytes())
+                        .map_err(|_| Errno::Fault)?;
+                }
+                if a1 != 0 {
+                    user_access::copy_to_user(space, a1, &0u32.to_ne_bytes())
+                        .map_err(|_| Errno::Fault)?;
+                }
+                Ok(0)
+            })();
+            cx[TrapFrameArgs::RET] = to_abi(ret);
+            Flow::Continue
+        }
         sysnr::UNAME | sysnr::GETTIMEOFDAY => {
             let ret = if nr == sysnr::UNAME {
                 let mut data = [0u8; 390];
-                for (i, text) in [
-                    crate::config::KERNEL_NAME,
-                    "ouro",
-                    crate::config::KERNEL_RELEASE,
-                    crate::config::KERNEL_NAME,
-                    crate::config::ARCH_NAME,
-                    "local",
-                ]
-                .iter()
-                .enumerate()
-                {
-                    data[i * 65..i * 65 + text.len()].copy_from_slice(text.as_bytes());
-                }
+                let (nodename, domainname) = {
+                    let uts = UTS_NAMES.lock();
+                    (uts.nodename, uts.domainname)
+                };
+                data[0..crate::config::KERNEL_NAME.len()]
+                    .copy_from_slice(crate::config::KERNEL_NAME.as_bytes());
+                data[65..130].copy_from_slice(&nodename);
+                data[130..130 + crate::config::KERNEL_RELEASE.len()]
+                    .copy_from_slice(crate::config::KERNEL_RELEASE.as_bytes());
+                data[195..195 + crate::config::KERNEL_NAME.len()]
+                    .copy_from_slice(crate::config::KERNEL_NAME.as_bytes());
+                data[260..260 + crate::config::ARCH_NAME.len()]
+                    .copy_from_slice(crate::config::ARCH_NAME.as_bytes());
+                data[325..390].copy_from_slice(&domainname);
                 user_access::copy_to_user(space, a0, &data)
                     .map(|_| 0)
                     .map_err(|_| Errno::Fault)
             } else {
-                let now = polyhal::timer::current_time();
-                let mut data = [0u8; 16];
-                data[..8].copy_from_slice(&now.as_secs().to_ne_bytes());
-                data[8..].copy_from_slice(&(now.subsec_micros() as u64).to_ne_bytes());
-                if a0 == 0 {
-                    Ok(0)
+                // gettimeofday(2)：tv 写墙钟，tz 非空时写零，两者可分别为空。
+                let now = crate::time::realtime();
+                let ret = if a0 == 0 {
+                    Ok(())
                 } else {
-                    user_access::copy_to_user(space, a0, &data)
-                        .map(|_| 0)
-                        .map_err(|_| Errno::Fault)
-                }
+                    let mut data = [0u8; 16];
+                    data[..8].copy_from_slice(&(now.as_secs() as i64).to_ne_bytes());
+                    data[8..].copy_from_slice(&(now.subsec_micros() as i64).to_ne_bytes());
+                    user_access::copy_to_user(space, a0, &data).map_err(|_| Errno::Fault)
+                };
+                ret.and_then(|()| {
+                    if a1 == 0 {
+                        Ok(0)
+                    } else {
+                        user_access::copy_to_user(space, a1, &[0u8; 8])
+                            .map(|()| 0)
+                            .map_err(|_| Errno::Fault)
+                    }
+                })
             };
             cx[TrapFrameArgs::RET] = to_abi(ret);
             Flow::Continue
         }
         sysnr::GETPID => {
-            // getpid(2)：总成功；pid 由进程注册表分配，见 task 契约
-            cx[TrapFrameArgs::RET] = pid;
+            // getpid(2)：返回调用线程所属的线程组号（tgid），同线程组内各线程一致。
+            cx[TrapFrameArgs::RET] = thread.tgid;
             Flow::Continue
         }
         _ => {
@@ -581,6 +1090,123 @@ pub fn dispatch(
             Flow::Continue
         }
     }
+}
+
+/// UTS 主机名与域名最大字节数（Linux __NEW_UTS_LEN = 64，utsname 每字段 65 字节含 NUL）。
+const UTS_MAX_LEN: usize = 64;
+
+/// 全局 UTS 主机名与域名状态；叶锁，锁序 REGISTRY → UTS_NAMES。
+struct UtsNames {
+    nodename: [u8; 65],
+    domainname: [u8; 65],
+}
+
+impl UtsNames {
+    const fn new() -> Self {
+        let mut nodename = [0u8; 65];
+        nodename[0] = b'o';
+        nodename[1] = b'u';
+        nodename[2] = b'r';
+        nodename[3] = b'o';
+        let mut domainname = [0u8; 65];
+        domainname[0] = b'l';
+        domainname[1] = b'o';
+        domainname[2] = b'c';
+        domainname[3] = b'a';
+        domainname[4] = b'l';
+        Self {
+            nodename,
+            domainname,
+        }
+    }
+}
+
+static UTS_NAMES: crate::sync::DebugMutex<UtsNames> =
+    crate::sync::DebugMutex::new("UTS_NAMES", UtsNames::new());
+
+/// signalfd4(2)：创建或更新信号文件描述符的监听信号集，屏蔽不可捕获的 SIGKILL/SIGSTOP。
+fn signalfd4(
+    space: &UserAddressSpace,
+    fs: &mut crate::fs::context::Context,
+    args: [usize; 6],
+) -> Result<usize, Errno> {
+    const SFD_NONBLOCK: u32 = 0x800;
+    const SFD_CLOEXEC: u32 = 0x80000;
+    let ufd = args[0] as u32 as i32;
+    let mask_ptr = args[1];
+    let sizemask = args[2];
+    let flags = args[3] as u32;
+    if flags & !(SFD_NONBLOCK | SFD_CLOEXEC) != 0 {
+        return Err(Errno::Invalid);
+    }
+    if sizemask != 8 {
+        return Err(Errno::Invalid);
+    }
+    let mut raw = [0u8; 8];
+    user_access::copy_from_user(space, mask_ptr, &mut raw).map_err(|_| Errno::Fault)?;
+    let mut mask = u64::from_ne_bytes(raw);
+    mask &= !((1u64 << (crate::task::signal::SIGKILL - 1))
+        | (1u64 << (crate::task::signal::SIGSTOP - 1)));
+    fs.open_or_update_signalfd(
+        ufd,
+        mask,
+        flags & SFD_NONBLOCK != 0,
+        flags & SFD_CLOEXEC != 0,
+    )
+}
+
+/// read(2) 读取 signalfd：按 128 字节 struct signalfd_siginfo 逐条出队匹配的待决信号。
+#[allow(clippy::too_many_arguments)]
+fn read_signalfd(
+    space: &UserAddressSpace,
+    fs: &crate::fs::context::Context,
+    signal: &mut crate::task::signal::SignalGroup,
+    thread: &mut crate::task::ThreadRecord,
+    fd: usize,
+    buf: usize,
+    count: usize,
+    mask: u64,
+    nonblock: bool,
+) -> Result<usize, Errno> {
+    const SIGINFO_SIZE: usize = 128;
+    if count < SIGINFO_SIZE {
+        return Err(Errno::Invalid);
+    }
+    let mut done = 0usize;
+    while done + SIGINFO_SIZE <= count {
+        let Some((sig, slot)) = crate::task::signal::peek_any(signal, &thread.signal, !mask) else {
+            if done == 0 {
+                return Err(if nonblock {
+                    Errno::Again
+                } else {
+                    Errno::WouldBlock
+                });
+            }
+            break;
+        };
+        let mut raw = [0u8; SIGINFO_SIZE];
+        raw[0..4].copy_from_slice(&(sig as u32).to_ne_bytes());
+        raw[4..8].copy_from_slice(&slot.errno.to_ne_bytes());
+        raw[8..12].copy_from_slice(&slot.code.to_ne_bytes());
+        raw[12..16].copy_from_slice(&slot.pid.to_ne_bytes());
+        raw[40..44].copy_from_slice(&slot.status.to_ne_bytes());
+        raw[72..80].copy_from_slice(&(slot.addr as u64).to_ne_bytes());
+        let dst = buf.checked_add(done).ok_or(Errno::Fault)?;
+        if user_access::copy_to_user(space, dst, &raw).is_err() {
+            return if done > 0 {
+                fs.bump_signalfd_gen(fd);
+                Ok(done)
+            } else {
+                Err(Errno::Fault)
+            };
+        }
+        let _ = crate::task::signal::take_any(signal, &mut thread.signal, !mask);
+        done += SIGINFO_SIZE;
+    }
+    if done > 0 {
+        fs.bump_signalfd_gen(fd);
+    }
+    Ok(done)
 }
 
 /// Result → Linux ABI 返回值：Ok(n) → n；Err(e) → -errno

@@ -1,7 +1,10 @@
 //! rsext4 根卷和有界分区块设备适配。
 //! 使用 rsext4 0.8.1（Apache-2.0），来源见 docs/third-party.md。
+#![forbid(unsafe_code)]
+
+use super::block_cache::BlockCache;
 use crate::{drivers, syscall::Errno};
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 use rsext4::{
     bmalloc::{AbsoluteBN, InodeNumber},
     superblock::Ext4Superblock,
@@ -21,10 +24,29 @@ struct Partition {
     time_base: i64,
 }
 
+const DCACHE_SLOTS: usize = 256;
+
+struct DentrySlot {
+    path: String,
+    ino: u32,
+    /// 整条路径（含末项）已确认无符号链接，允许 stat/query 直接读 inode。
+    direct_stat: bool,
+}
+
+fn dcache_slot(path: &str) -> usize {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in path.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (hash as usize) & (DCACHE_SLOTS - 1)
+}
+
 struct Volume {
     fs: Ext4FileSystem,
-    device: Jbd2Dev<Partition>,
+    device: Jbd2Dev<BlockCache<Partition>>,
     opens: Vec<(u32, usize)>,
+    dcache: Vec<Option<DentrySlot>>,
     failed: bool,
 }
 
@@ -35,6 +57,43 @@ impl Volume {
         } else {
             Ok(())
         }
+    }
+
+    fn invalidate_dcache(&mut self) {
+        for slot in &mut self.dcache {
+            *slot = None;
+        }
+    }
+
+    fn dcache_get(&self, path: &str) -> Option<&DentrySlot> {
+        let idx = dcache_slot(path);
+        self.dcache
+            .get(idx)
+            .and_then(|s| s.as_ref())
+            .filter(|s| s.path == path)
+    }
+
+    fn dcache_insert(&mut self, path: &str, ino: u32, direct_stat: bool) {
+        if path.len() > 256 || self.dcache.len() != DCACHE_SLOTS {
+            return;
+        }
+        let idx = dcache_slot(path);
+        if let Some(existing) = self.dcache[idx].as_mut() {
+            if existing.path == path && existing.ino == ino {
+                existing.direct_stat |= direct_stat;
+                return;
+            }
+        }
+        let mut owned = String::new();
+        if owned.try_reserve_exact(path.len()).is_err() {
+            return;
+        }
+        owned.push_str(path);
+        self.dcache[idx] = Some(DentrySlot {
+            path: owned,
+            ino,
+            direct_stat,
+        });
     }
 }
 
@@ -94,11 +153,16 @@ impl BlockDevice for Partition {
         !WRITABLE
     }
     fn current_time(&self) -> Ext4Result<Ext4Timestamp> {
-        let elapsed = polyhal::timer::current_time();
-        Ok(Ext4Timestamp::new(
-            self.time_base.saturating_add(elapsed.as_secs() as i64),
-            elapsed.subsec_nanos(),
-        ))
+        let now = crate::time::realtime();
+        if now.as_secs() > 0 {
+            Ok(Ext4Timestamp::new(now.as_secs() as i64, now.subsec_nanos()))
+        } else {
+            let elapsed = crate::time::monotonic();
+            Ok(Ext4Timestamp::new(
+                self.time_base.saturating_add(elapsed.as_secs() as i64),
+                elapsed.subsec_nanos(),
+            ))
+        }
     }
 }
 
@@ -142,6 +206,11 @@ pub(super) fn root_disk_name() -> char {
     (b'a' + ROOT_DISK_ID.load(core::sync::atomic::Ordering::Relaxed) as u8) as char
 }
 
+/// 检查根卷是否占用该块设备。
+pub(super) fn uses_disk(disk: usize) -> bool {
+    mounted() && ROOT_DISK_ID.load(core::sync::atomic::Ordering::Relaxed) == disk
+}
+
 fn try_mount(id: usize, start: usize, len: usize) -> Result<(), Errno> {
     if len < BLOCK_SIZE {
         return Err(Errno::Invalid);
@@ -151,6 +220,10 @@ fn try_mount(id: usize, start: usize, len: usize) -> Result<(), Errno> {
     // 超级块中的 magic 和 log_block_size。
     if sb[56..58] != [0x53, 0xef] || sb[24..28] != [2, 0, 0, 0] {
         return Err(Errno::Invalid);
+    }
+    // 根卷盘上 inode 号不能占用辅助卷句柄范围。
+    if u32::from_le_bytes([sb[0], sb[1], sb[2], sb[3]]) >= super::ext2_mount::FIRST_HANDLE {
+        return Err(Errno::NotSupported);
     }
     // 分组几何用于分配缓存，声明的块范围必须落在卷内。
     let lo = u32::from_le_bytes([sb[4], sb[5], sb[6], sb[7]]);
@@ -193,7 +266,7 @@ fn try_mount(id: usize, start: usize, len: usize) -> Result<(), Errno> {
         len,
         time_base: i64::from(u32at(48)),
     };
-    let mut device = Jbd2Dev::initial_jbd2dev(0, partition, journal);
+    let mut device = Jbd2Dev::initial_jbd2dev(0, BlockCache::new(partition), journal);
     let options = MountOptions {
         readonly: !WRITABLE,
         replay_journal: false,
@@ -202,10 +275,16 @@ fn try_mount(id: usize, start: usize, len: usize) -> Result<(), Errno> {
     if !fs.get_root(&mut device).map_err(error)?.is_dir() {
         return Err(Errno::Invalid);
     }
+    let mut dcache = Vec::new();
+    dcache
+        .try_reserve_exact(DCACHE_SLOTS)
+        .map_err(|_| Errno::NoMem)?;
+    dcache.resize_with(DCACHE_SLOTS, || None);
     *ROOT.lock() = Some(Volume {
         fs,
         device,
         opens: Vec::new(),
+        dcache,
         failed: false,
     });
     log::info!("EXT4 root mounted (rsext4, writable={WRITABLE})");
@@ -222,7 +301,9 @@ fn access<T>(f: impl FnOnce(&mut Volume) -> Ext4Result<T>) -> Result<T, Errno> {
 fn error(err: Ext4Error) -> Errno {
     use rsext4::Errno as Ext4Errno;
     match err.code {
+        Ext4Errno::EPERM => Errno::Perm,
         Ext4Errno::ENOENT => Errno::NoEntry,
+        Ext4Errno::EACCES => Errno::Access,
         Ext4Errno::ENOTDIR => Errno::NotDir,
         Ext4Errno::EISDIR => Errno::IsDir,
         Ext4Errno::EINVAL => Errno::Invalid,
@@ -239,17 +320,46 @@ fn error(err: Ext4Error) -> Errno {
     }
 }
 
-/// 查找路径并返回 Ext4 inode 编号。
+/// 查找路径并返回 Ext4 inode 编号；命中路径目录项缓存时直接返回。
 pub(super) fn lookup(path: &str) -> Result<u32, Errno> {
     access(|v| {
+        if let Some(slot) = v.dcache_get(path) {
+            return Ok(slot.ino);
+        }
         let (ino, _) = rsext4::loopfile::get_file_inode(&mut v.fs, &mut v.device, path)?
             .ok_or_else(Ext4Error::not_found)?;
         // 高位由上层用于区分 FAT inode。
         if ino.raw() & 0x8000_0000 != 0 {
             return Err(Ext4Error::unsupported());
         }
-        Ok(ino.raw())
+        let raw = ino.raw();
+        v.dcache_insert(path, raw, false);
+        Ok(raw)
     })
+}
+
+/// 若规范绝对路径命中无符号链接标记的目录项缓存，在单次锁内直接读取最新 inode 元数据。
+pub(super) fn fast_metadata(path: &str) -> Result<Option<super::Metadata>, Errno> {
+    access(|v| {
+        let Some(ino) = v
+            .dcache_get(path)
+            .filter(|slot| slot.direct_stat)
+            .map(|slot| slot.ino)
+        else {
+            return Ok(None);
+        };
+        build_metadata(v, ino).map(Some)
+    })
+}
+
+/// 标记规范绝对路径（整条路径及末项均无符号链接）允许走 `fast_metadata` 快路径。
+pub(super) fn mark_direct_stat(path: &str, ino: u32) {
+    let mut root = ROOT.lock();
+    if let Some(v) = root.as_mut() {
+        if v.check_io().is_ok() {
+            v.dcache_insert(path, ino, true);
+        }
+    }
 }
 
 /// 返回 inode 类型、长度、链接数和磁盘占用。
@@ -266,50 +376,53 @@ pub(super) fn stat(ino: u32) -> Result<(u16, u64, u16, u64), Errno> {
     })
 }
 
+fn build_metadata(v: &mut Volume, ino: u32) -> Ext4Result<super::Metadata> {
+    let inode =
+        v.fs.get_inode_by_num(&mut v.device, InodeNumber::new(ino)?)?;
+    let size = v.fs.superblock.s_inode_size;
+    let time = |t: Ext4Timestamp| super::Timestamp {
+        sec: t.sec,
+        nsec: t.nsec,
+    };
+    let rdev = if matches!(inode.i_mode & 0xf000, 0x2000 | 0x6000) {
+        if inode.i_block[0] != 0 {
+            inode.i_block[0]
+        } else {
+            inode.i_block[1]
+        }
+    } else {
+        0
+    };
+    Ok(super::Metadata {
+        ino: ino as u64,
+        handle: None,
+        dev: 1,
+        rdev: rdev as u64,
+        mode: inode.i_mode,
+        links: inode.i_links_count as u32,
+        uid: inode.uid(),
+        gid: inode.gid(),
+        size: inode.size(),
+        blocks: inode
+            .blocks_count()
+            // HUGE_FILE 将 i_blocks 的单位从扇区切换为文件系统块。
+            .checked_mul(if inode.i_flags & 0x40000 != 0 {
+                (BLOCK_SIZE / 512) as u64
+            } else {
+                1
+            })
+            .ok_or_else(Ext4Error::io)?,
+        block_size: BLOCK_SIZE as u32,
+        atime: Some(time(inode.atime_ts(size))),
+        mtime: Some(time(inode.mtime_ts(size))),
+        ctime: Some(time(inode.ctime_ts(size))),
+        btime: inode.crtime_ts(size).map(time),
+    })
+}
+
 /// 读取 inode 的所有者、精确时间及基本属性。
 pub(super) fn metadata(ino: u32) -> Result<super::Metadata, Errno> {
-    access(|v| {
-        let inode =
-            v.fs.get_inode_by_num(&mut v.device, InodeNumber::new(ino)?)?;
-        let size = v.fs.superblock.s_inode_size;
-        let time = |t: Ext4Timestamp| super::Timestamp {
-            sec: t.sec,
-            nsec: t.nsec,
-        };
-        let rdev = if matches!(inode.i_mode & 0xf000, 0x2000 | 0x6000) {
-            if inode.i_block[0] != 0 {
-                inode.i_block[0]
-            } else {
-                inode.i_block[1]
-            }
-        } else {
-            0
-        };
-        Ok(super::Metadata {
-            ino: ino as u64,
-            dev: 1,
-            rdev: rdev as u64,
-            mode: inode.i_mode,
-            links: inode.i_links_count as u32,
-            uid: inode.uid(),
-            gid: inode.gid(),
-            size: inode.size(),
-            blocks: inode
-                .blocks_count()
-                // HUGE_FILE 将 i_blocks 的单位从扇区切换为文件系统块。
-                .checked_mul(if inode.i_flags & 0x40000 != 0 {
-                    (BLOCK_SIZE / 512) as u64
-                } else {
-                    1
-                })
-                .ok_or_else(Ext4Error::io)?,
-            block_size: BLOCK_SIZE as u32,
-            atime: Some(time(inode.atime_ts(size))),
-            mtime: Some(time(inode.mtime_ts(size))),
-            ctime: Some(time(inode.ctime_ts(size))),
-            btime: inode.crtime_ts(size).map(time),
-        })
-    })
+    access(|v| build_metadata(v, ino))
 }
 
 /// 更新 inode 时间，保留后端的时间编码、校验和与日志写回流程。
@@ -346,6 +459,16 @@ pub(super) fn update_times(ino: u32, times: [super::TimeUpdate; 2]) -> Result<()
             convert(times[0], Ext4Inode::FIELD_END_I_ATIME_EXTRA),
             convert(times[1], Ext4Inode::FIELD_END_I_MTIME_EXTRA),
         )
+    })
+}
+
+/// 按 inode 更新属主和属组，写入只读卷时返回 EROFS。
+pub(super) fn set_owner(ino: u32, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
+    if !WRITABLE {
+        return Err(Errno::ReadOnly);
+    }
+    access(|v| {
+        rsext4::metadata::chown_inode(&mut v.device, &mut v.fs, InodeNumber::new(ino)?, uid, gid)
     })
 }
 
@@ -451,6 +574,66 @@ pub(super) fn create(parent: u32, name: &str, mode: u16) -> Result<u32, Errno> {
     })
 }
 
+/// 创建普通或特殊节点，保存设备号与文件系统身份。
+pub(super) fn create_node(
+    parent: u32,
+    name: &str,
+    mode: u16,
+    rdev: u64,
+    owner: (u32, u32),
+) -> Result<u32, Errno> {
+    if !WRITABLE {
+        return Err(Errno::ReadOnly);
+    }
+    access(|v| {
+        v.invalidate_dcache();
+        rsext4::file::create_special_inode(
+            &mut v.device,
+            &mut v.fs,
+            InodeNumber::new(parent)?,
+            name,
+            mode,
+            rdev,
+            owner,
+        )
+        .map(|ino| ino.raw())
+        .inspect_err(|e| {
+            if matches!(e.code, rsext4::Errno::EIO | rsext4::Errno::EUCLEAN) {
+                v.failed = true;
+            }
+        })
+    })
+}
+
+/// 创建不分配数据块的 FIFO 节点。
+pub(super) fn create_fifo(
+    parent: u32,
+    name: &str,
+    mode: u16,
+    owner: (u32, u32),
+) -> Result<(), Errno> {
+    if !WRITABLE {
+        return Err(Errno::ReadOnly);
+    }
+    access(|v| {
+        v.invalidate_dcache();
+        rsext4::file::create_fifo_inode(
+            &mut v.device,
+            &mut v.fs,
+            InodeNumber::new(parent)?,
+            name,
+            mode,
+            owner,
+        )
+        .map(|_| ())
+        .inspect_err(|e| {
+            if matches!(e.code, rsext4::Errno::EIO | rsext4::Errno::EUCLEAN) {
+                v.failed = true;
+            }
+        })
+    })
+}
+
 /// 按块读取 Ext4 目录，逐项交付解析结果。
 pub(super) fn read_dir(
     ino: u32,
@@ -515,14 +698,29 @@ pub(super) fn read_dir(
 
 /// 将数据写到普通文件的指定偏移。
 pub(super) fn write_raw(ino: u32, offset: usize, data: &[u8]) -> Result<usize, Errno> {
+    write_raw_with_old_size(ino, offset, data).map(|(n, _)| n)
+}
+
+/// 将数据写到普通文件的指定偏移，并在同一次锁内返回写入前的文件长度。
+pub(super) fn write_raw_with_old_size(
+    ino: u32,
+    offset: usize,
+    data: &[u8],
+) -> Result<(usize, u64), Errno> {
     if !WRITABLE {
         return Err(Errno::ReadOnly);
     }
     offset.checked_add(data.len()).ok_or(Errno::Invalid)?;
     access(|v| {
-        let ino = regular_inode(v, ino)?;
-        rsext4::file::write_inode_data(&mut v.device, &mut v.fs, ino, offset as u64, data)?;
-        Ok(data.len())
+        let ino = InodeNumber::new(ino)?;
+        let old_size = rsext4::file::write_regular_inode_data(
+            &mut v.device,
+            &mut v.fs,
+            ino,
+            offset as u64,
+            data,
+        )?;
+        Ok((data.len(), old_size))
     })
 }
 
@@ -598,38 +796,94 @@ pub fn chmod_by_ino(ino: u32, path: &str, mode: u16) -> Result<(), Errno> {
     })
 }
 
-/// 删除空目录（rmdir 语义）：非目录 ENOTDIR、非空 ENOTEMPTY；目录项与
-/// inode 立即回收，有进程打开该目录时拒绝（EBUSY，见契约偏差）。
-pub(super) fn rmdir(path: &str, ino: u32) -> Result<(), Errno> {
+/// 从父目录移除空目录，最后一个引用释放后回收 inode。
+pub(super) fn rmdir(parent: u32, ino: u32, name: &str) -> Result<(), Errno> {
     if !WRITABLE {
         return Err(Errno::ReadOnly);
     }
     access(|v| {
-        if v.opens.iter().any(|&(id, _)| id == ino) {
-            return Err(Ext4Error::new(rsext4::Errno::EBUSY));
+        rsext4::file::unlink_empty_directory(
+            &mut v.fs,
+            &mut v.device,
+            InodeNumber::new(parent)?,
+            InodeNumber::new(ino)?,
+            name,
+        )
+        .inspect_err(|e| {
+            if matches!(e.code, rsext4::Errno::EIO | rsext4::Errno::EUCLEAN) {
+                v.failed = true;
+            }
+        })?;
+        v.invalidate_dcache();
+        if !v.opens.iter().any(|&(id, _)| id == ino) {
+            reclaim_unlinked(v, ino)?;
         }
-        let ino_num = InodeNumber::new(ino)?;
-        let mut inode = v.fs.get_inode_by_num(&mut v.device, ino_num)?;
-        if !inode.is_dir() {
-            return Err(Ext4Error::not_dir());
-        }
-        if !rsext4::file::is_dir_empty(&mut v.fs, &mut v.device, &mut inode)? {
-            return Err(Ext4Error::new(rsext4::Errno::ENOTEMPTY));
-        }
-        // 目标已确认是空目录，delete_dir 只做这一层的目录项与 inode 回收
-        rsext4::file::delete_dir(&mut v.fs, &mut v.device, path)?;
         Ok(())
     })
 }
 
-/// 移除普通文件名；没有链接和打开引用时回收 inode。
-pub(super) fn unlink(parent: u32, ino: u32, name: &str) -> Result<(), Errno> {
+/// 创建符号链接并保存目标文本。
+pub(super) fn symlink(
+    parent: u32,
+    name: &str,
+    target: &str,
+    uid: u32,
+    gid: u32,
+) -> Result<(), Errno> {
+    if !WRITABLE {
+        return Err(Errno::ReadOnly);
+    }
+    access(|v| {
+        v.invalidate_dcache();
+        rsext4::file::create_symlink_inode(
+            &mut v.fs,
+            &mut v.device,
+            InodeNumber::new(parent)?,
+            name,
+            target,
+            uid,
+            gid,
+        )
+        .inspect_err(|e| {
+            use rsext4::Errno as Ext4Errno;
+            if matches!(e.code, Ext4Errno::EIO | Ext4Errno::EUCLEAN) {
+                v.failed = true;
+            }
+        })
+    })
+}
+
+/// 在父目录中添加指向已有 inode 的名称。
+pub(super) fn link(ino: u32, parent: u32, name: &str) -> Result<(), Errno> {
+    if !WRITABLE {
+        return Err(Errno::ReadOnly);
+    }
+    access(|v| {
+        v.invalidate_dcache();
+        rsext4::file::link_entry(
+            &mut v.fs,
+            &mut v.device,
+            InodeNumber::new(parent)?,
+            InodeNumber::new(ino)?,
+            name,
+        )
+        .inspect_err(|e| {
+            use rsext4::Errno as Ext4Errno;
+            if matches!(e.code, Ext4Errno::EIO | Ext4Errno::EUCLEAN) {
+                v.failed = true;
+            }
+        })
+    })
+}
+
+/// 移除非目录 inode 的名称，无链接和打开引用时回收，返回是否已当场回收。
+pub(super) fn unlink(parent: u32, ino: u32, name: &str) -> Result<bool, Errno> {
     if !WRITABLE {
         return Err(Errno::ReadOnly);
     }
     access(|v| {
         let inode = InodeNumber::new(ino)?;
-        let links = rsext4::file::unlink_regular_entry(
+        let links = rsext4::file::unlink_file_entry(
             &mut v.fs,
             &mut v.device,
             InodeNumber::new(parent)?,
@@ -642,21 +896,23 @@ pub(super) fn unlink(parent: u32, ino: u32, name: &str) -> Result<(), Errno> {
                 v.failed = true;
             }
         })?;
+        v.invalidate_dcache();
         if links == 0 && !v.opens.iter().any(|&(id, _)| id == ino) {
             reclaim_unlinked(v, ino)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     })
 }
 
-/// 串行更新目录项，旧目标 inode 无链接且无打开引用时才回收。
+/// 串行更新目录项，旧目标 inode 无链接且无打开引用时才回收；返回被当场回收的目标 inode。
 pub(super) fn rename(
     old: u32,
     name: &str,
     new: u32,
     target: &str,
     no_replace: bool,
-) -> Result<(), Errno> {
+) -> Result<Option<u32>, Errno> {
     if !WRITABLE {
         return Err(Errno::ReadOnly);
     }
@@ -675,25 +931,20 @@ pub(super) fn rename(
                 v.failed = true;
             }
         })?;
+        v.invalidate_dcache();
         if let Some(ino) = replaced {
             if !v.opens.iter().any(|&(id, _)| id == ino.raw()) {
-                rsext4::file::reclaim_rename_target(&mut v.fs, &mut v.device, ino)
-                    .inspect_err(|_| v.failed = true)?;
+                reclaim_unlinked(v, ino.raw())?;
+                return Ok(Some(ino.raw()));
             }
         }
-        Ok(())
+        Ok(None)
     })
 }
 
 fn reclaim_unlinked(v: &mut Volume, ino: u32) -> Ext4Result<()> {
-    let result = (|| {
-        let ino = InodeNumber::new(ino)?;
-        let mut inode = v.fs.get_inode_by_num(&mut v.device, ino)?;
-        if inode.i_links_count == 0 {
-            rsext4::file::free_inode(&mut v.fs, &mut v.device, ino, &mut inode)?;
-        }
-        Ok(())
-    })();
+    let result =
+        rsext4::file::reclaim_unlinked_inode(&mut v.fs, &mut v.device, InodeNumber::new(ino)?);
     if result.is_err() {
         v.failed = true;
     }
@@ -717,24 +968,32 @@ pub(super) fn retain(ino: u32) -> Result<(), Errno> {
     Ok(())
 }
 
-/// 释放引用，最后一个引用关闭时检查 inode 是否可回收。
-pub(super) fn release(ino: u32) {
+/// 释放引用，最后一个引用关闭时检查 inode 是否可回收；返回是否回收了已断链 inode。
+pub(super) fn release(ino: u32) -> bool {
     if !WRITABLE {
-        return;
+        return false;
     }
     let mut root = ROOT.lock();
-    let Some(v) = root.as_mut() else { return };
+    let Some(v) = root.as_mut() else {
+        return false;
+    };
     let Some(i) = v.opens.iter().position(|&(id, _)| id == ino) else {
-        return;
+        return false;
     };
     v.opens[i].1 -= 1;
     if v.opens[i].1 == 0 {
         v.opens.swap_remove(i);
         if v.failed {
-            return;
+            return false;
         }
+        let unlinked = InodeNumber::new(ino)
+            .and_then(|num| v.fs.get_inode_by_num(&mut v.device, num))
+            .is_ok_and(|inode| inode.i_links_count == 0);
         if let Err(e) = reclaim_unlinked(v, ino) {
             log::error!("Ext4 inode {ino} reclaim failed: {e}");
+            return false;
         }
+        return unlinked;
     }
+    false
 }

@@ -6,8 +6,8 @@
 use super::Errno;
 use crate::mm::{address_space::UserAddressSpace, user_access};
 use crate::task::signal::{
-    default_action, DefaultAction, SignalDisposition, SignalSet, SignalSetExt, SignalState,
-    SIGKILL, SIGSTOP, SIG_DFL, SIG_IGN, SS_DISABLE,
+    default_action, DefaultAction, SignalDisposition, SignalGroup, SignalSet, SignalSetExt,
+    ThreadSig, SIGKILL, SIGSTOP, SIG_DFL, SIG_IGN, SS_DISABLE,
 };
 
 /// SA_* 与 SIG_BLOCK/UNBLOCK/SETMASK 的 UAPI 值
@@ -23,11 +23,10 @@ const SA_RESTORER: u32 = 0x0400_0000;
 /// SA_ONSTACK：帧落备用栈顶。
 pub(crate) const SA_ONSTACK: u32 = 0x0800_0000;
 pub(crate) const SA_RESTART: u32 = 0x1000_0000;
-/// SA_NODEFER：未支持，建帧投递恒加本信号屏蔽位（sigframe）。
-#[allow(dead_code)]
-const SA_NODEFER: u32 = 0x4000_0000;
-#[allow(dead_code)]
-const SA_RESETHAND: u32 = 0x8000_0000;
+/// SA_NODEFER：进入处理函数期间不自动屏蔽本信号。
+pub(crate) const SA_NODEFER: u32 = 0x4000_0000;
+/// SA_RESETHAND：进入处理函数后把本信号处置复位为默认动作。
+pub(crate) const SA_RESETHAND: u32 = 0x8000_0000;
 const SIG_BLOCK: usize = 0;
 const SIG_UNBLOCK: usize = 1;
 const SIG_SETMASK: usize = 2;
@@ -73,7 +72,7 @@ pub(super) fn rt_sigaction(
     act: usize,
     oact: usize,
     sigsetsize: usize,
-    state: &mut SignalState,
+    state: &mut SignalGroup,
 ) -> Result<usize, Errno> {
     if sigsetsize != SIGSETSIZE || !(1..=64).contains(&sig) {
         return Err(Errno::Invalid);
@@ -138,7 +137,7 @@ pub(super) fn rt_sigprocmask(
     set: usize,
     oldset: usize,
     sigsetsize: usize,
-    state: &mut SignalState,
+    state: &mut ThreadSig,
 ) -> Result<usize, Errno> {
     if sigsetsize != SIGSETSIZE || how > SIG_SETMASK {
         return Err(Errno::Invalid);
@@ -168,12 +167,13 @@ pub(super) fn rt_sigpending(
     space: &crate::mm::address_space::UserAddressSpace,
     set: usize,
     sigsetsize: usize,
-    state: &mut SignalState,
+    group: &SignalGroup,
+    thread: &ThreadSig,
 ) -> Result<usize, Errno> {
     if sigsetsize != SIGSETSIZE {
         return Err(Errno::Invalid);
     }
-    let pending = state.pending() & state.blocked();
+    let pending = (group.pending() | thread.pending()) & thread.blocked();
     user_access::copy_to_user(space, set, &pending.to_ne_bytes()).map_err(|_| Errno::Fault)?;
     Ok(0)
 }
@@ -189,7 +189,7 @@ pub(super) fn rt_sigaltstack(
     sp: usize,
     uss: usize,
     uoldss: usize,
-    state: &mut SignalState,
+    state: &mut ThreadSig,
 ) -> Result<usize, Errno> {
     if uoldss != 0 {
         let (ss_sp, ss_size, ss_flags) = match state.alt_stack() {
