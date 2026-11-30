@@ -420,7 +420,7 @@ pub fn fallocate(ino: u32, mode: u32, offset: usize, len: usize) -> Result<(), E
         let mut pos = zstart;
         while pos < zend {
             let n = (zend - pos).min(zeros.len());
-            super::cache::coherent_write(ino, pos, &zeros[..n]);
+            let _ = super::cache::coherent_write(ino, pos, &zeros[..n]);
             pos += n;
         }
     }

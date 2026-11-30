@@ -424,7 +424,7 @@ pub(crate) fn flush(ino: Option<u32>) -> Result<(), Errno> {
     first_error.map_or(Ok(()), Err)
 }
 
-/// 没有外部映射时尝试写回并回收；失败则保留页供 flush 重试。
+/// 没有外部映射时：脏页或曾可写映射页尝试写回并在成功后转入/回收；失败则保留页供 flush 重试。
 pub(crate) fn release_idle(ino: u32, offset: usize) {
     if PAGE_ENTRIES.load(Ordering::Acquire) == 0 {
         return;
@@ -441,6 +441,12 @@ pub(crate) fn release_idle(ino: u32, offset: usize) {
         return;
     }
     if Arc::strong_count(page) != 1 {
+        return;
+    }
+    if !page.needs_writeback() {
+        // 干净读映射解除后继续保留在有界 LRU 读缓存中，避免重复读盘。
+        page.touch();
+        trim_clean_idle_locked(&mut pages, MAX_CLEAN_IDLE_PAGES);
         return;
     }
     if page.write_back().is_ok() {
@@ -538,10 +544,17 @@ fn insert_fresh_page(
     Ok(cached)
 }
 
-/// 取得同一 inode/offset 的唯一共享页（供 `MAP_SHARED` 映射使用）。
-pub fn page(ino: u32, offset: usize) -> Result<Arc<SharedPage>, Errno> {
+/// 取得同一 inode/offset 的唯一共享页（供 `MAP_SHARED` 映射使用）；
+/// `writable` 为 false 时按干净页加载，避免只读或未写映射触发多余写回。
+pub fn page_for_mapping(ino: u32, offset: usize, writable: bool) -> Result<Arc<SharedPage>, Errno> {
     let mut pages = PAGES.lock();
-    load_page_locked(&mut pages, ino, offset, true)
+    load_page_locked(&mut pages, ino, offset, writable)
+}
+
+/// 取得同一 inode/offset 的唯一共享页（默认按可写共享语义加载，兼容现有主机测试）。
+#[allow(dead_code)]
+pub fn page(ino: u32, offset: usize) -> Result<Arc<SharedPage>, Errno> {
+    page_for_mapping(ino, offset, true)
 }
 
 /// 经统一页缓存读取普通文件数据：命中直接拷贝，未命中加载干净缓存页（内存不足时退回直读）。
@@ -575,7 +588,7 @@ pub(super) fn read_cached(ino: u32, offset: usize, out: &mut [u8]) -> Result<usi
                 if n == 0 {
                     break;
                 }
-                coherent(ino, pos, &mut out[done..done + n], false);
+                coherent_read_checked(ino, pos, &mut out[done..done + n])?;
                 done += n;
                 if n < take {
                     break;
@@ -587,7 +600,31 @@ pub(super) fn read_cached(ino: u32, offset: usize, out: &mut [u8]) -> Result<usi
     Ok(done)
 }
 
-/// 文件 read 覆盖共享页中的最新内容，write 同步更新已有映射并标脏。
+/// 文件 read 覆盖页缓存中的最新内容，并将页内拷贝错误向上传播。
+pub(crate) fn coherent_read_checked(ino: u32, offset: usize, data: &mut [u8]) -> Result<(), Errno> {
+    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 || data.is_empty() {
+        return Ok(());
+    }
+    let request_end = offset.checked_add(data.len()).ok_or(Errno::Invalid)?;
+    let first_page = offset & !4095usize;
+    let pages = PAGES.lock();
+    for (&(_, start), page) in pages.range((ino, first_page)..(ino, request_end)) {
+        if !page.is_valid() {
+            continue;
+        }
+        let begin = offset.max(start);
+        let end = request_end.min(start + 4096);
+        if begin >= end {
+            continue;
+        }
+        page.load(begin - start, &mut data[begin - offset..end - offset])?;
+        page.touch();
+    }
+    Ok(())
+}
+
+/// 文件 read 覆盖共享页中的最新内容，write 同步更新已有映射并标脏（兼容主机单测入口）。
+#[allow(dead_code)]
 pub fn coherent(ino: u32, offset: usize, data: &mut [u8], write: bool) {
     if PAGE_ENTRIES.load(Ordering::Acquire) == 0 || data.is_empty() {
         return;
@@ -622,14 +659,12 @@ pub fn coherent(ino: u32, offset: usize, data: &mut [u8], write: bool) {
     }
 }
 
-/// 文件 write 同步更新已有缓存页；后端已写入完毕，不把干净读缓存页误标脏。
-pub(crate) fn coherent_write(ino: u32, offset: usize, data: &[u8]) {
+/// 文件 write 同步更新已有缓存页并将错误向上传播；后端已写入完毕，不把干净读缓存页误标脏。
+pub(crate) fn coherent_write(ino: u32, offset: usize, data: &[u8]) -> Result<(), Errno> {
     if PAGE_ENTRIES.load(Ordering::Acquire) == 0 || data.is_empty() {
-        return;
+        return Ok(());
     }
-    let Some(request_end) = offset.checked_add(data.len()) else {
-        return;
-    };
+    let request_end = offset.checked_add(data.len()).ok_or(Errno::Invalid)?;
     let first_page = offset & !4095usize;
     let pages = PAGES.lock();
     for (&(_, start), page) in pages.range((ino, first_page)..(ino, request_end)) {
@@ -641,9 +676,8 @@ pub(crate) fn coherent_write(ino: u32, offset: usize, data: &[u8]) {
         if begin >= end {
             continue;
         }
-        if let Err(e) = page.store(begin - start, &data[begin - offset..end - offset]) {
-            log::error!("shared page coherence failed: {:?}", e);
-        }
+        page.store(begin - start, &data[begin - offset..end - offset])?;
         page.touch();
     }
+    Ok(())
 }

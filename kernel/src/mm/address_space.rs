@@ -123,14 +123,14 @@ impl Page {
     fn backing(&self) -> core::cell::Ref<'_, Backing> {
         self.frame.borrow()
     }
-    /// 请求权限到实际叶权限的唯一入口；共享私有帧与私有文件页在 COW 阶段扣除 W。
+    /// 请求权限到实际叶权限的唯一入口；共享私有帧、私有文件 COW 页与尚未标脏的共享文件页扣除 W。
     fn leaf_flags(&self, requested: MappingFlags) -> MappingFlags {
-        let cow_shared = match &*self.backing() {
+        let strip_write = match &*self.backing() {
             Backing::Private(frame) => frame.strong_count() > 1,
-            Backing::File(file) => file.is_cow_shared(),
+            Backing::File(file) => file.is_cow_shared() || file.needs_dirty_trap(),
             Backing::AnonymousShared(_) => false,
         };
-        if cow_shared {
+        if strip_write {
             requested - MappingFlags::W
         } else {
             requested
@@ -661,9 +661,15 @@ impl UserAddressSpace {
             let Backing::File(file) = &*page.backing() else {
                 return Err(MapError::NotMapped);
             };
+            let is_write = required.contains(MappingFlags::W);
             if file.addr().is_none() {
-                let pa = file.fault()?;
-                if let Err(e) = self.pt.borrow_mut().map(page_va, pa, area.flags) {
+                let pa = file.fault_for(is_write)?;
+                let flags = if !is_write && file.needs_dirty_trap() {
+                    area.flags - MappingFlags::W
+                } else {
+                    area.flags
+                };
+                if let Err(e) = self.pt.borrow_mut().map(page_va, pa, flags) {
                     file.discard();
                     return Err(e.into());
                 }
@@ -672,13 +678,16 @@ impl UserAddressSpace {
                 self.note_rss_inc();
             } else {
                 let shared = file.is_cow_shared();
-                let split = shared && required.contains(MappingFlags::W);
+                let split = shared && is_write;
                 let pa = if split {
                     file.split_private()?
                 } else {
+                    if is_write {
+                        file.mark_shared_dirty();
+                    }
                     file.addr().ok_or(MapError::NotMapped)?
                 };
-                let flags = if shared && !split {
+                let flags = if (shared && !split) || (!is_write && file.needs_dirty_trap()) {
                     area.flags - MappingFlags::W
                 } else {
                     area.flags
@@ -1554,7 +1563,7 @@ impl UserAddressSpace {
                 }
                 Backing::File(f) => {
                     let forked = f.fork()?;
-                    if forked.is_cow_shared() {
+                    if forked.is_cow_shared() || forked.needs_dirty_trap() {
                         child_flags = area.flags - MappingFlags::W;
                     }
                     Backing::File(forked)
