@@ -147,7 +147,13 @@ pub fn user_task_entry() -> ! {
         let action = {
             // 每轮激活本任务页表；REGISTRY 锁不跨 run_user_task。
             // 致命信号在此记下，锁释放后结束整个线程组。
-            let signal_exit = {
+            // 投递检查点：每次回用户态至多处理一个信号；若进入作业控制停止态则挂起直到 SIGCONT/SIGKILL。
+            enum SignalCheckpoint {
+                Continue,
+                Exit(ExitInfo),
+                Stop(u8),
+            }
+            let signal_outcome = {
                 let mut locked = REGISTRY.lock();
                 let reg = &mut *locked;
                 let index = reg.group_index(pid).expect("user task unregistered");
@@ -162,65 +168,84 @@ pub fn user_task_entry() -> ! {
                     .expect("running user task lost its space")
                     .as_space()
                     .activate();
-                // 投递检查点：每次回用户态至多处理一个信号；handler 在此建帧。
                 let blocked_now = thread.signal.blocked();
-                match super::signal::take_any(&mut rec.signal, &mut thread.signal, blocked_now) {
-                    None => None,
-                    Some((sig, mut slot)) => {
-                        super::posix_timer::on_signal_dequeued(rec, &mut slot);
-                        let d = rec.signal.disposition(sig);
-                        if d.handler == SIG_DFL || d.handler == SIG_IGN {
-                            delivery_verdict(sig, slot, d)
-                        } else {
-                            // 真投递：同一锁段内建帧并换入 handler 期间的屏蔽集合；
-                            // 失败按 Signaled{SIGSEGV} 锁外退出。
-                            if sigsuspend_saved.is_some() && wait_uncompleted {
-                                frame.syscall_ok();
-                                frame[TrapFrameArgs::RET] =
-                                    crate::syscall::to_abi(Err(Errno::Interrupted));
-                                wait_uncompleted = false;
-                            }
-                            // 帧内 uc_sigmask 存 save_mask，sigreturn 恢复；
-                            // 建帧时取走 saved。
-                            let save_mask = sigsuspend_saved.take().unwrap_or(blocked_now);
-                            let space = rec
-                                .space
-                                .as_ref()
-                                .expect("running user task lost its space")
-                                .as_space();
-                            match crate::sigframe::build_deliver(
-                                &mut frame,
-                                space,
-                                sig,
-                                &slot,
-                                &d,
-                                blocked_now,
-                                save_mask,
-                                // SA_ONSTACK 选栈依据：当前线程登记的备用栈。
-                                thread.signal.alt_stack(),
-                            ) {
-                                Ok((new_blocked, disarm_alt)) => {
-                                    thread.signal.setmask(new_blocked);
-                                    if disarm_alt {
-                                        thread.signal.reset_alt_stack();
-                                    }
-                                    if d.flags & crate::syscall::signal::SA_RESETHAND != 0 {
-                                        rec.signal
-                                            .set_disposition(sig, SignalDisposition::default());
-                                    }
-                                    None
+                let has_kill =
+                    rec.signal.pending().has(SIGKILL) || thread.signal.pending().has(SIGKILL);
+                if rec.jobctl.stopped && !has_kill {
+                    SignalCheckpoint::Stop(rec.jobctl.stop_sig)
+                } else {
+                    match super::signal::take_any(&mut rec.signal, &mut thread.signal, blocked_now)
+                    {
+                        None => SignalCheckpoint::Continue,
+                        Some((sig, mut slot)) => {
+                            super::posix_timer::on_signal_dequeued(rec, &mut slot);
+                            let d = rec.signal.disposition(sig);
+                            if d.handler == SIG_DFL || d.handler == SIG_IGN {
+                                if d.handler == SIG_DFL
+                                    && default_action(sig) == DefaultAction::Stop
+                                {
+                                    SignalCheckpoint::Stop(sig)
+                                } else if let Some(info) = delivery_verdict(sig, slot, d) {
+                                    SignalCheckpoint::Exit(info)
+                                } else {
+                                    SignalCheckpoint::Continue
                                 }
-                                Err(_) => Some(ExitInfo::Signaled {
-                                    sig: SIGSEGV,
-                                    fault: None,
-                                }),
+                            } else {
+                                // 真投递：同一锁段内建帧并换入 handler 期间的屏蔽集合；
+                                // 失败按 Signaled{SIGSEGV} 锁外退出。
+                                if sigsuspend_saved.is_some() && wait_uncompleted {
+                                    frame.syscall_ok();
+                                    frame[TrapFrameArgs::RET] =
+                                        crate::syscall::to_abi(Err(Errno::Interrupted));
+                                    wait_uncompleted = false;
+                                }
+                                // 帧内 uc_sigmask 存 save_mask，sigreturn 恢复；
+                                // 建帧时取走 saved。
+                                let save_mask = sigsuspend_saved.take().unwrap_or(blocked_now);
+                                let space = rec
+                                    .space
+                                    .as_ref()
+                                    .expect("running user task lost its space")
+                                    .as_space();
+                                match crate::sigframe::build_deliver(
+                                    &mut frame,
+                                    space,
+                                    sig,
+                                    &slot,
+                                    &d,
+                                    blocked_now,
+                                    save_mask,
+                                    // SA_ONSTACK 选栈依据：当前登记的备用栈。
+                                    thread.signal.alt_stack(),
+                                ) {
+                                    Ok((new_blocked, disarm_alt)) => {
+                                        thread.signal.setmask(new_blocked);
+                                        if disarm_alt {
+                                            thread.signal.reset_alt_stack();
+                                        }
+                                        if d.flags & crate::syscall::signal::SA_RESETHAND != 0 {
+                                            rec.signal
+                                                .set_disposition(sig, SignalDisposition::default());
+                                        }
+                                        SignalCheckpoint::Continue
+                                    }
+                                    Err(_) => SignalCheckpoint::Exit(ExitInfo::Signaled {
+                                        sig: SIGSEGV,
+                                        fault: None,
+                                    }),
+                                }
                             }
                         }
                     }
                 }
             };
-            if let Some(info) = signal_exit {
-                sched::exit_group_current(info);
+            match signal_outcome {
+                SignalCheckpoint::Continue => {}
+                SignalCheckpoint::Exit(info) => sched::exit_group_current(info),
+                SignalCheckpoint::Stop(sig) => {
+                    enter_job_control_stop(pid, sig);
+                    continue;
+                }
             }
             let user_start = crate::time::monotonic();
             let trap_type = run_user_task(&mut frame);
@@ -580,6 +605,34 @@ pub fn user_task_entry() -> ! {
     }
 }
 
+/// 进入作业控制停止态并阻塞直到收到 `SIGCONT` 或 `SIGKILL`。
+fn enter_job_control_stop(pid: Pid, sig: u8) {
+    let entered = {
+        let mut reg = REGISTRY.lock();
+        super::mark_group_stopped(&mut reg, pid, sig)
+    };
+    if !entered {
+        return;
+    }
+    loop {
+        let still_stopped = {
+            let reg = REGISTRY.lock();
+            reg.group(pid).is_some_and(|r| {
+                r.exit.is_none()
+                    && r.jobctl.stopped
+                    && !r.signal.pending().has(SIGKILL)
+                    && !reg
+                        .thread(pid)
+                        .is_some_and(|t| t.signal.pending().has(SIGKILL))
+            })
+        };
+        if !still_stopped {
+            break;
+        }
+        sched::park(WaitReason::Stopped);
+    }
+}
+
 /// DFL/IGN 处置信号的投递判定：Term/Core 返回 Signaled 死因，
 /// Ign/Cont/Stop 丢弃；用户 handler 不经过本函数。
 fn delivery_verdict(sig: u8, slot: SigInfoSlot, d: SignalDisposition) -> Option<ExitInfo> {
@@ -810,6 +863,10 @@ fn park_check_signals(
             }
         },
         ParkPeek::Default { sig, slot, d } => {
+            if d.handler == SIG_DFL && default_action(sig) == DefaultAction::Stop {
+                enter_job_control_stop(pid, sig);
+                return ParkOutcome::Incomplete;
+            }
             if let Some(info) = delivery_verdict(sig, slot, d) {
                 // Term/Core：已消费，按默认动作结束整个线程组。
                 sched::exit_group_current(info);
@@ -1788,8 +1845,15 @@ fn process_call(
             // wait4(2)：pid > 0 指定孩子，-1 等任意孩子，0 等本进程组，
             // 其余负值等进程组 -pid 的孩子；支持 __WCLONE/__WALL/__WNOTHREAD。
             const W_ALLOWED: usize = 1 | 2 | 8 | 0x2000_0000 | 0x4000_0000 | 0x8000_0000;
+            const W_UNTRACED: usize = 2;
+            const W_CONTINUED: usize = 8;
             const W_ALL: usize = 0x4000_0000;
             const W_CLONE: usize = 0x8000_0000;
+            enum Wait4Event {
+                Exited { pid: Pid, status: u32 },
+                Stopped { pid: Pid, status: u32 },
+                Continued { pid: Pid },
+            }
             let opts = args[2] as u32 as usize;
             if opts & !W_ALLOWED != 0 {
                 Err(Errno::Invalid)
@@ -1820,34 +1884,68 @@ fn process_call(
                                 r.pid == wanted as usize
                             }
                     };
-                    let (ready, has_children, status, reaped_pid, child_rusage) = {
+                    let (event, has_children) = {
                         let reg = REGISTRY.lock();
-                        let ready = reg
-                            .records
-                            .iter()
-                            .position(|r| matches(r) && r.exit.is_some());
                         let has_children = reg.records.iter().any(matches);
-                        let status = ready.map(|i| {
-                            let info = reg.records[i].exit;
-                            info.map_or(0, |e| match e {
+                        let event = if let Some(r) =
+                            reg.records.iter().find(|r| matches(r) && r.exit.is_some())
+                        {
+                            let status = r.exit.map_or(0, |e| match e {
                                 // WEXITSTATUS：exit 码占高 8 位
                                 ExitInfo::Exited(n) => (n as u32 & 255) << 8,
                                 // WTERMSIG：死于信号时低位为信号号
                                 ExitInfo::Signaled { sig, .. } => sig as u32,
-                            })
-                        });
-                        let rusage = ready.map(|i| reg.records[i].total_rusage());
-                        (
-                            ready,
-                            has_children,
-                            status,
-                            ready.map(|i| reg.records[i].pid),
-                            rusage,
-                        )
+                            });
+                            Some((Wait4Event::Exited { pid: r.pid, status }, r.total_rusage()))
+                        } else if opts & W_UNTRACED != 0 {
+                            reg.records
+                                .iter()
+                                .find(|r| matches(r) && r.exit.is_none() && r.jobctl.stop_pending)
+                                .map(|r| {
+                                    (
+                                        Wait4Event::Stopped {
+                                            pid: r.pid,
+                                            status: ((r.jobctl.stop_sig as u32) << 8) | 0x7f,
+                                        },
+                                        r.total_rusage(),
+                                    )
+                                })
+                                .or_else(|| {
+                                    if opts & W_CONTINUED != 0 {
+                                        reg.records
+                                            .iter()
+                                            .find(|r| {
+                                                matches(r)
+                                                    && r.exit.is_none()
+                                                    && r.jobctl.cont_pending
+                                            })
+                                            .map(|r| {
+                                                (
+                                                    Wait4Event::Continued { pid: r.pid },
+                                                    r.total_rusage(),
+                                                )
+                                            })
+                                    } else {
+                                        None
+                                    }
+                                })
+                        } else if opts & W_CONTINUED != 0 {
+                            reg.records
+                                .iter()
+                                .find(|r| matches(r) && r.exit.is_none() && r.jobctl.cont_pending)
+                                .map(|r| (Wait4Event::Continued { pid: r.pid }, r.total_rusage()))
+                        } else {
+                            None
+                        };
+                        (event, has_children)
                     };
-                    if ready.is_some() {
-                        let child_pid = reaped_pid.expect("ready implies pid");
-                        let ru_bytes = encode_rusage(child_rusage.expect("ready implies rusage"));
+                    if let Some((ev, child_rusage)) = event {
+                        let (child_pid, status, kind) = match ev {
+                            Wait4Event::Exited { pid, status } => (pid, status, 0u8),
+                            Wait4Event::Stopped { pid, status } => (pid, status, 1u8),
+                            Wait4Event::Continued { pid } => (pid, 0xffffu32, 2u8),
+                        };
+                        let ru_bytes = encode_rusage(child_rusage);
                         let copied = (args[1] == 0 && args[3] == 0) || {
                             let reg = REGISTRY.lock();
                             reg.group(parent)
@@ -1858,7 +1956,7 @@ fn process_call(
                                         || crate::mm::user_access::copy_to_user(
                                             sp,
                                             args[1],
-                                            &status.expect("ready implies status").to_ne_bytes(),
+                                            &status.to_ne_bytes(),
                                         )
                                         .is_ok();
                                     let rusage_ok = args[3] == 0
@@ -1871,7 +1969,7 @@ fn process_call(
                         };
                         if !copied {
                             Err(Errno::Fault)
-                        } else {
+                        } else if kind == 0 {
                             // 收割即删，子进程资源统计累计归父进程（时间与缺页求和，ru_maxrss 取最大）
                             let stats = super::registry::reap_child(parent, child_pid)
                                 .expect("child exists");
@@ -1880,6 +1978,21 @@ fn process_call(
                                 rec.absorb_child(stats);
                             }
                             super::proc_sync_stats_holding(&reg, parent);
+                            Ok(child_pid)
+                        } else {
+                            // 停止/继续事件不收割子进程，仅清除已消费标志。
+                            let mut reg = REGISTRY.lock();
+                            if let Some(child) = reg
+                                .records
+                                .iter_mut()
+                                .find(|r| r.pid == child_pid && r.parent == parent)
+                            {
+                                if kind == 1 {
+                                    child.jobctl.stop_pending = false;
+                                } else {
+                                    child.jobctl.cont_pending = false;
+                                }
+                            }
                             Ok(child_pid)
                         }
                     } else if has_children {
@@ -2429,6 +2542,7 @@ fn queue_info(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
         addr: usize::from_ne_bytes(raw[24..32].try_into().unwrap_or([0; 8])),
         ..Default::default()
     };
+    super::deliver_jobctl_side_effects(reg, index, sig as u8);
     let blocked = reg
         .threads
         .iter()
@@ -2498,6 +2612,7 @@ fn kill_or_tgkill(parent: Pid, nr: usize, args: [usize; 6]) -> Result<usize, Err
         if sig == 0 {
             return Ok(0);
         }
+        super::deliver_jobctl_side_effects(reg, index, sig as u8);
         let group = &reg.records[index];
         let thread = &mut reg.threads[tid_index];
         super::signal::generate_thread(&group.signal, &mut thread.signal, sig as u8, slot);
@@ -2531,6 +2646,7 @@ fn kill_or_tgkill(parent: Pid, nr: usize, args: [usize; 6]) -> Result<usize, Err
         if sig == 0 {
             return Ok(0);
         }
+        super::deliver_jobctl_side_effects(reg, index, sig as u8);
         let group = &reg.records[index];
         let thread = reg
             .threads
@@ -2566,6 +2682,7 @@ fn kill_or_tgkill(parent: Pid, nr: usize, args: [usize; 6]) -> Result<usize, Err
         if sig == 0 {
             return Ok(0);
         }
+        super::deliver_jobctl_side_effects(reg, index, sig as u8);
         // 进程定向：排入线程组的待处理集合，任一未屏蔽它的线程都可取走。
         let blocked = reg
             .threads
@@ -2577,16 +2694,18 @@ fn kill_or_tgkill(parent: Pid, nr: usize, args: [usize; 6]) -> Result<usize, Err
     }
     let mut permitted = false;
     let mut denied = false;
-    for r in reg.records.iter_mut() {
-        if r.exit.is_some() {
+    for idx in 0..reg.records.len() {
+        if reg.records[idx].exit.is_some() {
             continue;
         }
+        let r_pid = reg.records[idx].pid;
+        let r_pgid = reg.records[idx].pgid;
         let matched = if pid == 0 {
-            r.pgid == caller_pgid
+            r_pgid == caller_pgid
         } else if pid == -1 {
-            r.pid != init && r.pid != sender_tgid
+            r_pid != init && r_pid != sender_tgid
         } else {
-            r.pgid == -(pid as i64) as usize
+            r_pgid == -(pid as i64) as usize
         };
         if matched {
             if !can_send_signal(
@@ -2595,7 +2714,7 @@ fn kill_or_tgkill(parent: Pid, nr: usize, args: [usize; 6]) -> Result<usize, Err
                 sender_ruid,
                 sender_euid,
                 has_cap_kill,
-                r,
+                &reg.records[idx],
                 sig,
             ) {
                 denied = true;
@@ -2603,12 +2722,13 @@ fn kill_or_tgkill(parent: Pid, nr: usize, args: [usize; 6]) -> Result<usize, Err
             }
             permitted = true;
             if sig != 0 {
+                super::deliver_jobctl_side_effects(reg, idx, sig as u8);
                 let blocked = reg
                     .threads
                     .iter()
-                    .find(|t| t.tgid == r.pid)
+                    .find(|t| t.tgid == r_pid)
                     .map_or(0, |t| t.signal.blocked());
-                r.signal.generate(sig as u8, slot, blocked);
+                reg.records[idx].signal.generate(sig as u8, slot, blocked);
             }
         }
     }
@@ -2715,6 +2835,11 @@ fn waitid(parent: Pid, frame: &mut TrapFrame, args: [usize; 6]) -> ProcessResult
         frame[TrapFrameArgs::RET] = crate::syscall::to_abi(Err(Errno::Invalid));
         return ProcessResult::Done;
     }
+    enum WaitIdEvent {
+        Exited(ExitInfo),
+        Stopped(u8),
+        Continued,
+    }
     let infop = args[2];
     let id = args[1] as u32 as usize;
     let (ready, any, pidfd_nonblock) = {
@@ -2765,28 +2890,41 @@ fn waitid(parent: Pid, frame: &mut TrapFrame, args: [usize; 6]) -> ProcessResult
                     }),
                 }
         };
-        let want_exited = options & WEXITED != 0;
-        let ready = if want_exited {
-            reg.records
-                .iter()
-                .position(|r| matches(r) && r.exit.is_some())
-        } else {
-            None
-        };
-        let any = reg.records.iter().any(matches);
-        let ready = ready.and_then(|i| {
-            let rec = reg.records.get(i)?;
-            Some((rec.pid, rec.exit?, rec.creds.ruid, rec.total_rusage()))
+        let ready = reg.records.iter().find_map(|rec| {
+            if !matches(rec) {
+                return None;
+            }
+            let ev = if options & WEXITED != 0 && rec.exit.is_some() {
+                WaitIdEvent::Exited(rec.exit?)
+            } else if options & WSTOPPED != 0 && rec.exit.is_none() && rec.jobctl.stop_pending {
+                WaitIdEvent::Stopped(rec.jobctl.stop_sig)
+            } else if options & WCONTINUED != 0 && rec.exit.is_none() && rec.jobctl.cont_pending {
+                WaitIdEvent::Continued
+            } else {
+                return None;
+            };
+            Some((rec.pid, rec.creds.ruid, ev, rec.total_rusage()))
         });
+        let any = reg.records.iter().any(matches);
         let nb = pidfd_target.is_some_and(|(_, nb)| nb);
         (ready, any, nb)
     };
-    if let Some((child_pid, exit, child_ruid, child_rusage)) = ready {
+    if let Some((child_pid, child_ruid, ev, child_rusage)) = ready {
         let mut data = [0u8; 128];
         data[0..4].copy_from_slice(&17u32.to_ne_bytes());
-        let (code, status) = match exit {
-            ExitInfo::Exited(n) => (1u32, n as u32 & 255),
-            ExitInfo::Signaled { sig, .. } => (2u32, sig as u32),
+        let (code, status, consume_kind) = match ev {
+            WaitIdEvent::Exited(ExitInfo::Exited(n)) => {
+                (super::signal::CLD_EXITED as u32, n as u32 & 255, 0u8)
+            }
+            WaitIdEvent::Exited(ExitInfo::Signaled { sig, .. }) => {
+                (super::signal::CLD_KILLED as u32, sig as u32, 0u8)
+            }
+            WaitIdEvent::Stopped(sig) => (super::signal::CLD_STOPPED as u32, sig as u32, 1u8),
+            WaitIdEvent::Continued => (
+                super::signal::CLD_CONTINUED as u32,
+                super::signal::SIGCONT as u32,
+                2u8,
+            ),
         };
         data[8..12].copy_from_slice(&code.to_ne_bytes());
         data[16..20].copy_from_slice(&(child_pid as u32).to_ne_bytes());
@@ -2815,17 +2953,32 @@ fn waitid(parent: Pid, frame: &mut TrapFrame, args: [usize; 6]) -> ProcessResult
             }
         }
         if options & WNOWAIT == 0 {
-            match super::registry::reap_child(parent, child_pid) {
-                Some(stats) => {
-                    let mut reg = REGISTRY.lock();
-                    if let Some(rec) = reg.group_mut(parent) {
-                        rec.absorb_child(stats);
+            if consume_kind == 0 {
+                match super::registry::reap_child(parent, child_pid) {
+                    Some(stats) => {
+                        let mut reg = REGISTRY.lock();
+                        if let Some(rec) = reg.group_mut(parent) {
+                            rec.absorb_child(stats);
+                        }
+                        super::proc_sync_stats_holding(&reg, parent);
                     }
-                    super::proc_sync_stats_holding(&reg, parent);
+                    None => {
+                        frame[TrapFrameArgs::RET] = crate::syscall::to_abi(Err(Errno::NoChild));
+                        return ProcessResult::Done;
+                    }
                 }
-                None => {
-                    frame[TrapFrameArgs::RET] = crate::syscall::to_abi(Err(Errno::NoChild));
-                    return ProcessResult::Done;
+            } else {
+                let mut reg = REGISTRY.lock();
+                if let Some(child) = reg
+                    .records
+                    .iter_mut()
+                    .find(|r| r.pid == child_pid && r.parent == parent)
+                {
+                    if consume_kind == 1 {
+                        child.jobctl.stop_pending = false;
+                    } else {
+                        child.jobctl.cont_pending = false;
+                    }
                 }
             }
         }
@@ -2985,6 +3138,7 @@ fn pidfd_send_signal(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     if sig == 0 || reg.records[target_idx].exit.is_some() {
         return Ok(0);
     }
+    super::deliver_jobctl_side_effects(reg, target_idx, sig as u8);
     let blocked = reg
         .threads
         .iter()
@@ -5310,6 +5464,7 @@ fn tgsigqueueinfo(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
         addr: usize::from_ne_bytes(raw[24..32].try_into().unwrap_or([0; 8])),
         ..Default::default()
     };
+    super::deliver_jobctl_side_effects(reg, g_idx, sig as u8);
     let group = &reg.records[g_idx];
     let thread = &mut reg.threads[t_idx];
     super::signal::generate_thread(&group.signal, &mut thread.signal, sig as u8, slot);

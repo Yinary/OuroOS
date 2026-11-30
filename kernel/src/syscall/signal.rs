@@ -12,8 +12,7 @@ use crate::task::signal::{
 
 /// SA_* 与 SIG_BLOCK/UNBLOCK/SETMASK 的 UAPI 值
 ///（include/uapi/asm-generic/signal-defs.h，rv64/la64 共用）。
-#[allow(dead_code)]
-const SA_NOCLDSTOP: u32 = 0x0000_0001;
+pub(crate) const SA_NOCLDSTOP: u32 = 0x0000_0001;
 pub(crate) const SA_NOCLDWAIT: u32 = 0x0000_0002;
 /// SA_SIGINFO：rv/la ABI 恒传 siginfo/ucontext 三参。
 #[allow(dead_code)]

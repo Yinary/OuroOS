@@ -307,9 +307,9 @@ try_lock 失败即报告“持锁跨调度”。
 | pread64/pwrite64/preadv/pwritev | 指定独立偏移，不修改共享文件偏移；负偏移 EINVAL，流式对象 ESPIPE；rv64/la64 原始向量定位 ABI 使用完整 pos_l，忽略 pos_h；O_APPEND 下定位写仍追加，与 Linux 已知行为一致 | Ext4 文件超限 EFBIG 独立于参数过长 E2BIG；部分错误仍按已完成字节数返回；`preadv2/pwritev2` 见下方专行 | 无偏差 |
 | fcntl / flock | 支持 F_DUPFD/F_DUPFD_CLOEXEC、F_GETFD/F_SETFD、F_GETFL/F_SETFL、F_GETPIPE_SZ/F_SETPIPE_SZ，以及 POSIX 记录锁（F_GETLK/F_SETLK/F_SETLKW，归属线程组，关闭同文件任一 FD 或进程退出自动释放，`F_SETLKW` 阻塞前经等待图 BFS 检环并立即返回 `EDEADLK`）、OFD 记录锁（F_OFD_GETLK/F_OFD_SETLK/F_OFD_SETLKW，归属打开文件描述，最后引用关闭释放）与 BSD `flock(32)`（LOCK_SH/LOCK_EX/LOCK_UN/LOCK_NB，归属打开文件描述）；区间支持拆分与合并，阻塞冲突经调度器等待唤醒；从下界选最低空闲 FD，受进程 RLIMIT_NOFILE（默认软 1024 / 硬 4096）约束；cloexec 属于描述符，偏移与状态由 dup/fork 共享；F_SETPIPE_SZ 按页向上对齐并限 4 KiB..1 MiB，低于已缓冲字节数返回 EBUSY，非管道返回 EINVAL | F_SETFL 仅修改 O_APPEND/O_NONBLOCK，访问模式、创建与同步标志不变；请求 O_ASYNC/O_DIRECT/O_NOATIME 返回 EOPNOTSUPP 且不修改状态；未知命令返回 EINVAL；尚未实现强制锁、F_SETLEASE 与异步通知 | 未实现：强制锁、异步通知 |
 | pipe | 默认容量 64 KiB（可经 F_SETPIPE_SZ 在 4 KiB..1 MiB 调整）；遵循 POSIX PIPE_BUF（4096 字节）原子写语义，阻塞模式下大块写持续等待直至写完请求字节数（跨挂起保留已写进度，中途遇信号打断返回已写字节数，中途读端全关发 SIGPIPE 并返回已写字节数）；`O_NONBLOCK` 模式下大块写按空闲空间部分写入或返回 EAGAIN；读路径通过 `VecDeque::as_slices` 批量切片拷贝；读空或无空间时按实例定向等待；总长不超过 4 KiB 的 writev 合并后写入，空间不足不写入前缀；无读者返回 EPIPE | SIGPIPE 与 -EPIPE 并行产生同 Linux（§4.5，默认处置下写者死于信号、见不到 EPIPE）；运行期 VecDeque 扩容的不可失败分配仍待处理；复制失败只消费已交付数据 | 欠账：扩容的不可失败分配 |
-| wait4 | pid>0 指定孩子，-1 等任意孩子，0 等本进程组的孩子，<-1 等进程组 -pid 的孩子（pid==INT_MIN 返回 ESRCH）；无僵尸则阻塞，无孩子 ECHILD；WNOHANG 支持；status 按 ExitInfo：正常 `(code&255)<<8`、死于信号 `sig`；rusage 非空时写出被收割子进程及其已收割后代的总 CPU 时间、`ru_maxrss`、`ru_minflt`、`ru_majflt`（无效指针返 EFAULT） | 语义接近；无 core 位 | 未实现：core 位 |
+| wait4 | pid>0 指定孩子，-1 等任意孩子，0 等本进程组的孩子，<-1 等进程组 -pid 的孩子（pid==INT_MIN 返回 ESRCH）；无事件则阻塞，无孩子 ECHILD；支持 WNOHANG、WUNTRACED（停止事件 `(sig<<8)\|0x7f`）与 WCONTINUED（继续事件 `0xffff`）；status 按 ExitInfo：正常 `(code&255)<<8`、死于信号 `sig`；rusage 非空时写出被收割子进程及其已收割后代的总 CPU 时间、`ru_maxrss`、`ru_minflt`、`ru_majflt`（无效指针返 EFAULT） | 语义接近；无 core 位 | 未实现：core 位 |
 | setpgid/getpgid/setsid/getsid | fork 继承进程组与会话，exec 保留；setpgid 只能作用于自身或尚未 exec 的同会话孩子，目标组须在同一会话，会话首领不能改组；setsid 以调用者为首领建立新会话与新进程组，调用者已是进程组首领时 EPERM | 无控制终端；孤儿进程组向停止成员发 SIGHUP/SIGCONT 的规则未实现 | 未实现：控制终端与孤儿进程组规则 |
-| waitid | 支持 P_ALL、P_PID、P_PGID、P_PIDFD 与 WEXITED、WNOHANG、WNOWAIT；infop 非空时填 si_signo、si_code、si_pid、si_uid、si_status 与 CPU 时间，infop 为 NULL 时成功同样返回 0；第五参数 rusage 非空时写出子进程总资源用量（无效指针返 EFAULT）；未指定 WNOHANG 且无僵尸时挂起；无匹配孩子 ECHILD | WSTOPPED 与 WCONTINUED 接受但不产生事件 | 未实现：停止与继续事件 |
+| waitid | 支持 P_ALL、P_PID、P_PGID、P_PIDFD 与 WEXITED、WSTOPPED、WCONTINUED、WNOHANG、WNOWAIT；infop 非空时填 si_signo、si_code（CLD_EXITED/CLD_KILLED/CLD_STOPPED/CLD_CONTINUED）、si_pid、si_uid、si_status 与 CPU 时间，infop 为 NULL 时成功同样返回 0；第五参数 rusage 非空时写出子进程总资源用量（无效指针返 EFAULT）；未指定 WNOHANG 且无匹配事件时挂起；无匹配孩子 ECHILD | 语义兼容 | 无偏差 |
 | getrusage | 支持 RUSAGE_SELF、RUSAGE_CHILDREN、RUSAGE_THREAD；填充 `ru_utime`、`ru_stime`、`ru_maxrss`（KiB，历史峰值）、`ru_minflt` 与 `ru_majflt`；`RUSAGE_CHILDREN` 对 CPU 时间与缺页计数求和、对 `ru_maxrss` 取已收割子进程最大值 | SIGCHLD 置 IGN/SA_NOCLDWAIT 自动收割的子进程统计一并计入 RUSAGE_CHILDREN；其余 I/O 与上下文切换字段为 0 | 无偏差 |
 | prctl | 支持 `PR_SET_PDEATHSIG`/`PR_GET_PDEATHSIG`（父进程退出时向直接存活子进程投递信号，`fork` 清零）、`PR_SET_DUMPABLE`/`PR_GET_DUMPABLE`、`PR_SET_KEEPCAPS`/`PR_GET_KEEPCAPS`、`PR_SET_NAME`/`PR_GET_NAME`（16 字节 NUL 结尾进程名，`exec` 同步基名）、`PR_CAPBSET_READ`、`PR_SET_TIMERSLACK`/`PR_GET_TIMERSLACK`、`PR_SET_CHILD_SUBREAPER`/`PR_GET_CHILD_SUBREAPER`（孤儿与僵尸优先过继最近存活 subreaper 祖先，`fork` 清零）与 `PR_SET_NO_NEW_PRIVS`/`PR_GET_NO_NEW_PRIVS`（置位不可撤销，`fork`/`exec` 继承） | 其余选项（如 seccomp、cap_ambient、TSC/FP 模式）返回 EINVAL | 未实现：seccomp 与其余 prctl 选项 |
 | sched_* 查询与亲和 | sched_setscheduler 与 sched_setparam 保存策略与优先级，并影响就绪表的选择：实时策略优先于普通策略，实时优先级数值大者先运行，SCHED_IDLE 最低；`SCHED_FIFO` 无时间片，运行至主动阻塞、`sched_yield` 让出或被更高等级任务抢占（被抢占时留在同优先级队首），`SCHED_RR` 与普通策略按时间片到期轮转；策略接受 SCHED_OTHER、SCHED_FIFO、SCHED_RR、SCHED_BATCH 与 SCHED_IDLE，实时策略的优先级限 1 到 99，其余策略必须为 0；fork、vfork 与 clone 产生的新任务继承创建者的策略、优先级与谦让值；sched_get_priority_max/min 对 SCHED_FIFO 与 SCHED_RR 返回 99/1，其余策略为 0；sched_rr_get_interval、sched_getaffinity 与 sched_setaffinity 支持按线程号查询并经调用方地址空间读写用户缓冲区；sched_rr_get_interval 对 `SCHED_FIFO` 返回 0，对其余策略返回一个时间片的长度；亲和掩码只含 0 号 CPU，sched_getaffinity 返回写入的字节数，sched_setaffinity 接受含 0 号 CPU 的掩码 | 普通策略的谦让值不参与选择（无 CFS 权重，仅保存并回读）；无实时带宽限制；调度不读取亲和掩码 | 未实现：谦让值不影响调度、实时带宽限制、亲和掩码 |
@@ -399,7 +399,7 @@ FS 通过 `fs::mapping` 注册 MM 映射钩子：注册后，长度改变先由 
 | 类别 | 缺口 |
 |---|---|
 | 基础调用 | 伪终端（PTY）、完整 TTY 行规程与 `SIGWINCH` 尚未实现；文件锁强制锁与异步通知未实现 |
-| 信号残余 | 停止/继续状态机、RT 排队、core 位等偏差与欠账集中登记 §4.5 |
+| 信号残余 | RT 排队、core 位与控制终端作业控制信号等偏差与欠账集中登记 §4.5 |
 | ELF（动态库） | 内核不加载 DT_NEEDED 库（由用户态解释器完成）；`dlopen` 复杂场景待进一步覆盖 |
 | mm | 用户可捕获的 `SIGBUS` 文件后备故障信号处理器；用户页执行禁止（NX）；通用读写页缓存与换出 |
 | fs | FAT `getdents`/重命名/符号链接；Ext4 外部 xattr 持久化与异常断电后自动日志重放 |
@@ -409,7 +409,6 @@ FS 通过 `fs::mapping` 注册 MM 映射钩子：注册后，长度改变先由 
 
 | 编号 | 位置 | 本内核现状 | Linux 语义与依据 |
 |---|---|---|---|
-| 缺陷 11 | §4.5 sa_flags | SA_NOCLDSTOP 只保存不执行 | sigaction(2)：子进程停止/继续状态机未实现（SA_NODEFER 与 SA_RESETHAND 已修复） |
 | 缺陷 13 | §4.2 vfork | 子进程不与父进程共享地址空间 | vfork(2)：子进程与父进程共享全部内存，父进程挂起到子进程 exec 或退出 |
 
 **设计决策（为什么这样选）**：仅收录有明确理由的架构取舍；每条回答“为什么”与对应代价。没有正当理由的限制归入欠账或缺陷，不称作设计。
@@ -450,7 +449,7 @@ IGN 或 DFL 且默认动作属 Ign/Cont 静默丢弃。同步（硬件）信号�
 
 | 项 | 偏差 | 性质 |
 |---|---|---|
-| sa_flags | SA_NODEFER、SA_RESETHAND、SA_ONSTACK 已生效；SA_NOCLDSTOP 存而不执行（依赖停止/继续状态机） | 缺陷 11 |
+| sa_flags | SA_NODEFER、SA_RESETHAND、SA_ONSTACK 与 SA_NOCLDSTOP 均已生效（子进程停止/继续状态机已实现，支持 SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU/SIGCONT、Stopped 态、`wait4(WUNTRACED/WCONTINUED)`、`waitid(WSTOPPED/WCONTINUED/WNOWAIT)` 与 `CLD_STOPPED`/`CLD_CONTINUED` 通知） | 与 Linux 一致（原缺陷 11 已修复） |
 | sigaltstack | 备用栈按线程独立维护（`fork` 继承、`clone(CLONE_THREAD|CLONE_VM)` 新线程重置为 `SS_DISABLE`、`execve` 重置）；启用时按架构校验 `MINSIGSTKSZ`（rv64 2048、la64 4096，不足返 `ENOMEM`）；支持 `SS_DISABLE`、`SS_ONSTACK` 状态回写与 `SS_AUTODISARM`（投递自动解除、`rt_sigreturn` 从 `uc_stack` 恢复）；在备用栈上调用修改返 `EPERM`；非法 `ss_flags` 返 `EINVAL`；区间上界不可表达返 `EFAULT`；`SA_ONSTACK` 建帧校验不越出备用栈下界 | 与 Linux 一致（原缺陷 12 已修复）；`SA_ONSTACK` handler 期间的运行期栈溢出防护依赖常规页保护 |
 | IGN 冲刷 | rt_sigaction 转 IGN/DFL-Ign 时无条件清除该信号的待处理位，被屏蔽的信号也清除 | 与 Linux 一致：Linux 6.12 `do_sigaction` 同样无条件冲刷，POSIX 3.3.1.3 要求被屏蔽的信号也丢弃 |
 | sigtimedwait | 等待集命中时直接消费等待集内信号（含已屏蔽信号），调度器信号唤醒通道同步放宽到等待集 | 与 Linux 一致（原缺陷 10 已修复） |
@@ -461,8 +460,7 @@ IGN 或 DFL 且默认动作属 Ign/Cont 静默丢弃。同步（硬件）信号�
 | kill 族 | 按调用方与目标凭证（ruid/euid 对目标 ruid/suid）、CAP_KILL 及同会话 SIGCONT 例外鉴权，无权返回 EPERM（覆盖 kill/tkill/tgkill/rt_sigqueueinfo/rt_tgsigqueueinfo/pidfd_send_signal）；kill 的 pid 为正时发往目标线程组，pid<0 发往进程组 -pid，pid==0 发往调用者进程组，pid==-1 发往除 init 与调用者外的全部进程（任一目标获准即返 0，全部无权返 EPERM）；tgkill 要求 tid 存在且属于给定 tgid，不匹配返回 ESRCH | 与 Linux 一致（原缺陷 3 已修复） |
 | sigpending/sigsetsize | rt_sigpending 接受 sigsetsize ≤ 8 并仅回写前 sigsetsize 字节，大于 8 返回 EINVAL | 与 Linux 一致（原缺陷 9 已修复） |
 
-**欠账**（下一里程碑）：停止/继续状态机（SIGSTOP/SIGTSTP/SIGCONT、
-Stopped 态、wait4 WUNTRACED/WCONTINUED）；控制终端与作业控制信号；RT 信号排队；ITIMER_VIRTUAL/ITIMER_PROF；
+**欠账**（下一里程碑）：控制终端作业控制信号与孤儿进程组 SIGHUP/SIGCONT；RT 信号排队；ITIMER_VIRTUAL/ITIMER_PROF；
 restart_syscall(219) 精确重启。
 
 ## 5. sync 锁模型
