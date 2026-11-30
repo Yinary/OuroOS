@@ -330,7 +330,7 @@ pub(super) fn mounts() -> Result<String, Errno> {
     let mut out = String::new();
     out.try_reserve(128).map_err(|_| Errno::NoMem)?;
     let root_disk = super::ext4::root_disk_name();
-    let mode = if cfg!(feature = "rsext4-readonly") {
+    let mode = if super::ext4::is_readonly() {
         "ro"
     } else {
         "rw"

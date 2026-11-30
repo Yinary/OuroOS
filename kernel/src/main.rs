@@ -57,7 +57,11 @@ fn rust_main(hartid: usize) {
     #[cfg(all(debug_assertions, target_arch = "loongarch64"))]
     trap::self_test_unaligned();
     drivers::init().expect("block device initialization failed");
-    fs::init().expect("root filesystem initialization failed");
+    if let Err(err) = fs::init() {
+        log::error!(
+            "root filesystem initialization failed: {err:?}; continuing without root volume"
+        );
+    }
     // 自检：trap 回调链路——断点必须恰好送达一次（每次启动）
     ebreak();
     assert_eq!(

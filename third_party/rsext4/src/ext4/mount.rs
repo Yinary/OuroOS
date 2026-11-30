@@ -155,6 +155,7 @@ impl Ext4FileSystem {
 
         if options.readonly {
             let supported = Ext4Superblock::EXT4_FEATURE_INCOMPAT_FILETYPE
+                | Ext4Superblock::EXT4_FEATURE_INCOMPAT_RECOVER
                 | Ext4Superblock::EXT4_FEATURE_INCOMPAT_EXTENTS
                 | Ext4Superblock::EXT4_FEATURE_INCOMPAT_64BIT
                 | Ext4Superblock::EXT4_FEATURE_INCOMPAT_FLEX_BG;
@@ -291,49 +292,49 @@ impl Ext4FileSystem {
 
                 let j_sb = JournalSuperBllockS::from_disk_bytes(&journal_data);
 
-                // OuroOS patch: 描述符格式按盘上 journal 特性选择写入端——
-                // 无特性时写 classic tag；64bit + checksum_v3 时写 16 字节 v3
-                // tag（累积 crc32c + 描述符块尾校验）。其余特性组合仍拒绝。
-                if !options.replay_journal {
-                    if j_sb.s_header.h_magic != JBD2_MAGIC
-                        || j_sb.s_header.h_blocktype != JBD2_BLOCKTYPE_SUPERBLOCK_V2
-                        || j_sb.s_blocksize != BLOCK_SIZE as u32
-                        || j_sb.s_first == 0
-                        || j_sb.s_maxlen as usize > journal_blocks.len()
-                        || j_sb.s_maxlen.saturating_sub(j_sb.s_first) < JBD2_BUFFER_MAX as u32 + 2
-                        || j_sb.s_nr_users != 1
-                    {
-                        return Err(Ext4Error::corrupted());
-                    }
-                    let incompat = j_sb.s_feature_incompat;
-                    let has_64bit = incompat & JBD2_FEATURE_INCOMPAT_64BIT != 0;
-                    let v3_csum = incompat & JBD2_FEATURE_INCOMPAT_CSUM_V3 != 0;
-                    // 写入端只支持两种布局：无特性 classic（8B tag+UUID）与
-                    // 64bit+csum_v3（16B tag3）。"仅 64BIT 无 v3" 需要 classic
-                    // tag 附带 4B 高块号扩展，恢复端按 classic 8B 步进会从
-                    // 错误偏移解释 tag/UUID，必须精确拒绝。
-                    if needs_recovery
-                        || j_sb.s_start != 0
-                        || j_sb.s_errno != 0
-                        || j_sb.s_feature_compat != 0
-                        || j_sb.s_feature_ro_compat != 0
-                        || incompat & !(JBD2_FEATURE_INCOMPAT_64BIT | JBD2_FEATURE_INCOMPAT_CSUM_V3)
-                            != 0
-                        || (has_64bit && !v3_csum)
-                        || (v3_csum && j_sb.s_checksum_type != JBD2_CRC32C_CHKSUM)
-                    {
-                        return Err(Ext4Error::unsupported());
-                    }
+                // OuroOS patch: 统一校验 journal 超级块结构、crc32c 校验和与特性白名单；
+                // 支持无特性 classic 与 64bit+csum_v3，仅在禁用重放时拒绝待恢复卷。
+                if j_sb.s_header.h_magic != JBD2_MAGIC
+                    || j_sb.s_header.h_blocktype != JBD2_BLOCKTYPE_SUPERBLOCK_V2
+                    || j_sb.s_blocksize != BLOCK_SIZE as u32
+                    || j_sb.s_first == 0
+                    || j_sb.s_maxlen as usize > journal_blocks.len()
+                    || j_sb.s_maxlen.saturating_sub(j_sb.s_first) < JBD2_BUFFER_MAX as u32 + 2
+                    || j_sb.s_nr_users != 1
+                {
+                    return Err(Ext4Error::corrupted());
+                }
+                let incompat = j_sb.s_feature_incompat;
+                let has_64bit = incompat & JBD2_FEATURE_INCOMPAT_64BIT != 0;
+                let v3_csum = incompat & JBD2_FEATURE_INCOMPAT_CSUM_V3 != 0;
+                if j_sb.s_feature_compat != 0
+                    || j_sb.s_feature_ro_compat != 0
+                    || incompat & !(JBD2_FEATURE_INCOMPAT_64BIT | JBD2_FEATURE_INCOMPAT_CSUM_V3)
+                        != 0
+                    || (has_64bit && !v3_csum)
+                    || (v3_csum && j_sb.s_checksum_type != JBD2_CRC32C_CHKSUM)
+                {
+                    return Err(Ext4Error::unsupported());
+                }
+                if (v3_csum || j_sb.s_checksum_type == JBD2_CRC32C_CHKSUM)
+                    && crate::checksum::jbd2_superblock_csum32(&j_sb) != j_sb.s_checksum
+                {
+                    error!("Journal superblock checksum mismatch");
+                    return Err(Ext4Error::corrupted());
+                }
+                if !options.replay_journal && (needs_recovery || j_sb.s_start != 0 || j_sb.s_errno != 0)
+                {
+                    return Err(Ext4Error::unsupported());
+                }
+                if options.replay_journal && j_sb.s_errno != 0 {
+                    error!("Journal superblock recorded error errno={}", j_sb.s_errno);
+                    return Err(Ext4Error::corrupted());
                 }
 
+                let has_pending_log = needs_recovery || j_sb.s_start != 0;
                 block_dev.set_journal_superblock_with_mapping(j_sb, journal_blocks)?;
 
-                if needs_recovery && options.replay_journal {
-                    // Replay before touching ordinary filesystem metadata.
-                    // Until this completes, home blocks may be stale. A clean
-                    // filesystem with journaling enabled still needs JBD2
-                    // state initialized for future metadata writes, but it
-                    // must not force replay without the ext4 recovery bit.
+                if has_pending_log && options.replay_journal {
                     let original_journal_use = block_dev.is_use_journal();
                     if !original_journal_use {
                         info!("Filesystem needs journal recovery; enabling replay for mount");
@@ -352,6 +353,10 @@ impl Ext4FileSystem {
                     // mounting from the recovered on-disk state.
                     fs.reload_after_journal_replay(block_dev)?;
                     fs.clear_recovery_state();
+                    if !options.readonly && block_dev.is_use_journal() {
+                        fs.set_recovery_state();
+                        fs.persist_mount_state(block_dev)?;
+                    }
                 } else if !options.readonly && block_dev.is_use_journal() {
                     fs.set_recovery_state();
                     fs.persist_mount_state(block_dev)?;

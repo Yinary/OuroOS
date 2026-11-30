@@ -951,7 +951,7 @@ pub(crate) fn check_write_access(ino: u32) -> Result<(), Errno> {
         check_write_open(ino)
     } else if procfs::pid_ino_parts(ino).is_some()
         || ino >= procfs::CPUINFO
-        || ino & FAT_INODE == 0 && cfg!(feature = "rsext4-readonly")
+        || ino & FAT_INODE == 0 && ext4::is_readonly()
     {
         Err(Errno::ReadOnly)
     } else {

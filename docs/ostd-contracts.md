@@ -514,8 +514,8 @@ IGN 或 DFL 且默认动作属 Ign/Cont 静默丢弃。同步（硬件）信号�
 | 执行前提 | 单核、内核路径不可抢占；FS 与驱动使用 `spin::Mutex`，不受 DebugMutex 持锁深度检查保护 |
 | 根卷选择 | 扫描式：逐盘先试分区 1..4 再试整盘，取第一个可挂载的 Ext4；无可挂载卷允许继续启动。启动优先级：内嵌调试 ELF > 盘上 /init > 根卷无 /init 时启动内嵌 official-init（官方原盘布局）> 全无则 demo kthreads + 五任务 |
 | Ext4 块大小与几何 | 仅 4 KiB 块；校验 magic、卷块数、非零 blocks/inodes_per_group，声明的块范围不得超过分区 |
-| Ext4 可写准入 | incompat/ro_compat 使用适配器白名单，卷状态必须为 `EXT4_VALID_FS`；有日志时还要求日志 inode 为 8、无外部日志、卷块数不超过 2^32；JBD2 日志只允许两种写入布局：无特性 classic 与 64bit+checksum_v3 同时置位（crc32c 类型强制）；"仅 64BIT 无 checksum_v3"与"仅 checksum_v3 无 64BIT"均精确拒绝（两布局的 tag 步进/高块号与恢复端不兼容） |
-| 只读与恢复 | `rsext4-readonly` 禁止 Ext4 适配层写入；挂载选项关闭日志重放，可写准入条件不作为只读卷的完整特性校验保证 |
+| Ext4 可写准入 | incompat/ro_compat 使用适配器白名单；有日志卷允许 `EXT4_FEATURE_INCOMPAT_RECOVER` 与未干净卸载状态并在挂载前自动执行 JBD2 两阶段重放（要求日志 inode 为 8、无外部日志、卷块数不超过 2^32 且非 `EXT4_ERROR_FS`）；JBD2 日志允许无特性 classic 与 64bit+checksum_v3（crc32c 类型强制），其余组合精确拒绝；可写准入不满足或日志恢复失败时自动降级为只读挂载（`noload`），启动入口不再因根卷失败 `expect` panic |
+| 只读与恢复 | `rsext4-readonly` 或运行期降级只读禁止 Ext4 适配层写入（`/proc/mounts` 报告 `ro`，`statfs` 置 `ST_RDONLY`）；可写有日志卷默认开启 `replay_journal` 并在重放后重新持久化恢复位 |
 | Ext4 元数据布局 | rsext4 按超级块的 `s_desc_size`、`s_inode_size` 读取布局，不固定为 64 字节描述符或 128 字节 inode；4 KiB 限制来自后端 `BLOCK_SIZE` |
 | inode 标识 | 最高位区分 FAT 与 Ext4；Ext4 拒绝该位已置位的 inode，FAT 从 `0x8000_0000` 分配虚拟编号 |
 | 共享页与普通读写 | read 叠加已有共享页，write 更新后端后同步已有共享页；truncate 改变长度前检查存活共享页，当前单核非抢占路径中检查后直接进入截断，不允许中途调度；成功初始化的共享页在最后释放时尝试写回，长度限于当前 EOF 内；失败限制见 §6.5 |
@@ -554,7 +554,7 @@ IGN 或 DFL 且默认动作属 Ign/Cont 静默丢弃。同步（硬件）信号�
 | 共享页一致性失败 | `coherent` 的页内访问失败只记日志并跳过更新；最后释放时写回失败仍释放页。需明确错误传播、数据持有者和恢复策略 |
 | 堆与栈预算 | exec 整镜像读入 Vec，rsext4 单次 extent run 可分配 1 MiB；I/O 和目录临时缓冲区虽可失败分配，仍有分配开销，部分路径保留页大小栈缓冲区。需测量内存与性能成本 |
 | 分配失败覆盖 | 内核堆已改为按需动态扩展，管道 `VecDeque` 扩容与第三方 `rsext4` 运行期缓存/块读写/目录/extent/重放缓冲均已收口为可失败 `try_reserve_exact`（返回 `ENOMEM`） |
-| 脏卷启动与恢复 | 可写挂载拒绝需恢复的卷，入口对初始化错误使用 expect；无日志重放或降级策略。需确定恢复、只读降级或诊断退出方案 |
+| 脏卷启动与恢复 | 已收口（`fs/jbd2-recovery`）：可写有日志卷挂载时自动执行两阶段 JBD2 重放（含跨事务 revoke 与 v3 校验和验证）；恢复失败、带 `EXT4_ERROR_FS` 或无日志脏卷自动降级为只读挂载，启动入口记录错误日志不再 `expect` panic |
 | FAT 卸载失败 | 先移除挂载记录，再调用消费式 unmount；失败时记录已丢失。需确定可重试的同步与卸载流程 |
 | 目录完整性与后端审计 | 已收口（`fs/rsext4-audit`）：目录线性查找与 `read_dir_at` 校验和失败返回 `EUCLEAN`，目录项迭代强校验对齐与长度，第三方运行期路径的 `unwrap`/`expect`/`unreachable!` 与不可失败分配均已清除 |
 | 块设备框架边界 | 同步轮询，无中断驱动或请求队列；DMA 页仍走受限的裸 `frame_alloc`，初始化分配失败返回物理 0。需完善失败处理与请求生命周期 |
