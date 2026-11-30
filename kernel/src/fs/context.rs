@@ -100,6 +100,39 @@ fn rename_directories(old_path: &str, new_path: &str) {
     }
 }
 
+fn exchange_directories(old_path: &str, new_path: &str) {
+    for dir in DIRECTORIES.lock().iter().filter_map(Weak::upgrade) {
+        let mut cur = dir.path.lock();
+        if cur.as_str() == old_path {
+            if let Ok(updated) = string(new_path) {
+                *cur = updated;
+            }
+        } else if cur.as_str() == new_path {
+            if let Ok(updated) = string(old_path) {
+                *cur = updated;
+            }
+        } else if let Some(suffix) = cur.strip_prefix(old_path) {
+            if suffix.starts_with('/') {
+                let mut updated = String::new();
+                if updated.try_reserve(new_path.len() + suffix.len()).is_ok() {
+                    updated.push_str(new_path);
+                    updated.push_str(suffix);
+                    *cur = updated;
+                }
+            }
+        } else if let Some(suffix) = cur.strip_prefix(new_path) {
+            if suffix.starts_with('/') {
+                let mut updated = String::new();
+                if updated.try_reserve(old_path.len() + suffix.len()).is_ok() {
+                    updated.push_str(old_path);
+                    updated.push_str(suffix);
+                    *cur = updated;
+                }
+            }
+        }
+    }
+}
+
 /// 标记已从名字空间移除的目录；现有引用继续持有 inode。
 pub(super) fn detach_directory(ino: u32) {
     for path in DIRECTORIES.lock().iter().filter_map(Weak::upgrade) {
@@ -1194,8 +1227,24 @@ impl Context {
         old: &str,
         new_dir: usize,
         new: &str,
-        no_replace: bool,
+        flags: u32,
+        credentials: &crate::task::Credentials,
     ) -> Result<(), Errno> {
+        const CAP_MKNOD: u32 = 27;
+        let valid_mask = fs::RENAME_NOREPLACE | fs::RENAME_EXCHANGE | fs::RENAME_WHITEOUT;
+        if flags & !valid_mask != 0 {
+            return Err(Errno::Invalid);
+        }
+        let exchange = flags & fs::RENAME_EXCHANGE != 0;
+        let no_replace = flags & fs::RENAME_NOREPLACE != 0;
+        let whiteout = flags & fs::RENAME_WHITEOUT != 0;
+        if exchange && (no_replace || whiteout) {
+            return Err(Errno::Invalid);
+        }
+        if whiteout && !credentials.has_cap(CAP_MKNOD) {
+            return Err(Errno::Perm);
+        }
+
         let (old_path, old_parent, old_name) = self.entry_path(old_dir, old, None)?;
         let (new_path, new_parent, new_name) = self.entry_path(new_dir, new, None)?;
         let source = fs::query(&old_path, false)?;
@@ -1204,6 +1253,46 @@ impl Context {
             Err(Errno::NoEntry) => None,
             Err(error) => return Err(error),
         };
+        if exchange {
+            let Some(ref dst) = target else {
+                return Err(Errno::NoEntry);
+            };
+            if old.ends_with('/') && source.mode & 0xf000 != 0x4000 {
+                return Err(Errno::NotDir);
+            }
+            if new.ends_with('/') && dst.mode & 0xf000 != 0x4000 {
+                return Err(Errno::NotDir);
+            }
+            if source.dev != dst.dev {
+                return Err(Errno::CrossDevice);
+            }
+            if source.mode & 0xf000 == 0x4000
+                && contains(&old_path, &new_path)
+                && old_path != new_path
+            {
+                return Err(Errno::Invalid);
+            }
+            if dst.mode & 0xf000 == 0x4000 && contains(&new_path, &old_path) && old_path != new_path
+            {
+                return Err(Errno::Invalid);
+            }
+            if fs::contains_mount(&old_path) || fs::contains_mount(&new_path) {
+                return Err(Errno::Busy);
+            }
+            fs::rename(
+                old_parent,
+                &old_name,
+                new_parent,
+                &new_name,
+                flags,
+                (credentials.fsuid, credentials.fsgid),
+            )?;
+            if source.mode & 0xf000 == 0x4000 || dst.mode & 0xf000 == 0x4000 {
+                exchange_directories(&old_path, &new_path);
+            }
+            return Ok(());
+        }
+
         if (old.ends_with('/') || new.ends_with('/')) && source.mode & 0xf000 != 0x4000 {
             return Err(Errno::NotDir);
         }
@@ -1221,17 +1310,35 @@ impl Context {
             return Err(Errno::Busy);
         }
         if !no_replace
+            && !whiteout
             && target
                 .as_ref()
                 .is_some_and(|t| t.dev == source.dev && t.ino == source.ino)
         {
-            fs::rename(old_parent, &old_name, new_parent, &new_name, false)?;
+            fs::rename(
+                old_parent,
+                &old_name,
+                new_parent,
+                &new_name,
+                0,
+                (credentials.fsuid, credentials.fsgid),
+            )?;
             return Ok(());
         }
-        if target.as_ref().is_some_and(|t| t.mode & 0xf000 == 0x4000) && directory_busy(&new_path) {
-            return Err(Errno::Busy);
+        let reclaimed = fs::rename(
+            old_parent,
+            &old_name,
+            new_parent,
+            &new_name,
+            flags,
+            (credentials.fsuid, credentials.fsgid),
+        )?;
+        // 若覆盖了一个正在使用的空目录，解除其活跃目录项映射（已打开 FD 保持 detached）。
+        if let Some(ref dst) = target {
+            if dst.mode & 0xf000 == 0x4000 {
+                detach_directory(dst.ino as u32);
+            }
         }
-        let reclaimed = fs::rename(old_parent, &old_name, new_parent, &new_name, no_replace)?;
         let is_dir = source.mode & 0xf000 == 0x4000;
         if is_dir {
             rename_directories(&old_path, &new_path);

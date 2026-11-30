@@ -70,3 +70,4 @@ Cargo 清单移除了随上游测试程序提供的目标。内核默认启用�
   1. 新增 `xattr.rs`，实现标准外部扩展属性块（`i_file_acl`、`EXT4_XATTR_MAGIC=0xEA02_0000`、命名空间索引、条目/块哈希与 `METADATA_CSUM` crc32c 校验、共享块写时复制、`modify_via_journal` 日志写入及 `release_inode_xattr_block` 引用递减回收）；
   2. 解除 `file/delete.rs`、`file/io.rs`（截断保留 `xattr` 扇区记账）与 `file/rename.rs` 对带外部扩展属性块 inode 的拒绝限制，并在 `free_inode` 中回收外部 xattr 块；
   3. 提供 `get_inode_user_flags`/`set_inode_user_flags` 将 `FS_IMMUTABLE_FL`/`FS_APPEND_FL` 持久化至盘上 `inode.i_flags`。
+- 扩展重命名原语（`fs/rename-extended`）：`file/rename.rs` 新增 `exchange_entries`（支持同/跨目录原子交换任意类型节点、子树防环、`..` 与父目录链接计数更新及失败回滚），与 `create_special_inode` 配合支撑 `RENAME_EXCHANGE` 与 `RENAME_WHITEOUT`。
