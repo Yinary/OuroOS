@@ -7,7 +7,7 @@ use super::Errno;
 use crate::mm::{address_space::UserAddressSpace, user_access};
 use crate::task::signal::{
     default_action, DefaultAction, SignalDisposition, SignalGroup, SignalSet, SignalSetExt,
-    ThreadSig, SIGKILL, SIGSTOP, SIG_DFL, SIG_IGN, SS_DISABLE,
+    ThreadSig, SIGKILL, SIGSTOP, SIG_DFL, SIG_IGN,
 };
 
 /// SA_* 与 SIG_BLOCK/UNBLOCK/SETMASK 的 UAPI 值
@@ -183,8 +183,8 @@ pub(super) fn rt_sigpending(
 const STACK_T_SIZE: usize = 24;
 
 /// sigaltstack(2)：备用栈登记的换读，成功返回 0。`sp` 为陷入前的用户 sp。
-/// uss 非空时先做在栈检查；uoldss 非空回写当前登记。
-/// 偏差登记 docs/ostd-contracts.md §4.5。
+/// 遵循 Linux `do_sigaltstack`：先快照旧登记，uss 非空时先校验并应用（校验 MINSIGSTKSZ、
+/// 在栈保护 EPERM、SS_DISABLE/SS_AUTODISARM 标志与区间不溢出），最后写出 uoldss（写失败回滚）。
 pub(super) fn rt_sigaltstack(
     space: &UserAddressSpace,
     sp: usize,
@@ -192,37 +192,24 @@ pub(super) fn rt_sigaltstack(
     uoldss: usize,
     state: &mut ThreadSig,
 ) -> Result<usize, Errno> {
-    if uoldss != 0 {
-        let (ss_sp, ss_size, ss_flags) = match state.alt_stack() {
-            Some((ss_sp, ss_size)) => (ss_sp, ss_size, state.alt_stack_flags(sp)),
-            None => (0, 0, SS_DISABLE),
-        };
-        let mut out = [0u8; STACK_T_SIZE];
-        out[0..8].copy_from_slice(&ss_sp.to_ne_bytes());
-        out[8..12].copy_from_slice(&ss_flags.to_ne_bytes());
-        out[16..24].copy_from_slice(&ss_size.to_ne_bytes());
-        user_access::copy_to_user(space, uoldss, &out).map_err(|_| Errno::Fault)?;
-    }
+    let old_stack = state.alt_stack();
+    let (old_sp, old_flags, old_size) = old_stack.snapshot(sp);
     if uss != 0 {
         let mut raw = [0u8; STACK_T_SIZE];
         user_access::copy_from_user(space, uss, &mut raw).map_err(|_| Errno::Fault)?;
-        if state.on_alt_stack(sp) {
-            return Err(Errno::Perm);
-        }
-        let flags = u32::from_ne_bytes(raw[8..12].try_into().unwrap_or([0; 4]));
-        if flags as i32 == SS_DISABLE {
-            state.set_alt_stack(0, 0, false);
-        } else if flags == 0 {
-            let ss_sp = usize::from_ne_bytes(raw[0..8].try_into().unwrap_or([0; 8]));
-            let ss_size = usize::from_ne_bytes(raw[16..24].try_into().unwrap_or([0; 8]));
-            // 区间上界不可表达：按 access_ok 失败返回 EFAULT，拒绝登记。
-            if ss_sp.checked_add(ss_size).is_none() {
-                return Err(Errno::Fault);
-            }
-            // size != 0 即启用；size=0 等价于禁用。
-            state.set_alt_stack(ss_sp, ss_size, ss_size != 0);
-        } else {
-            return Err(Errno::Invalid);
+        let ss_sp = usize::from_ne_bytes(raw[0..8].try_into().unwrap_or([0; 8]));
+        let ss_flags = i32::from_ne_bytes(raw[8..12].try_into().unwrap_or([0; 4]));
+        let ss_size = usize::from_ne_bytes(raw[16..24].try_into().unwrap_or([0; 8]));
+        state.apply_alt_stack(sp, ss_sp, ss_flags, ss_size)?;
+    }
+    if uoldss != 0 {
+        let mut out = [0u8; STACK_T_SIZE];
+        out[0..8].copy_from_slice(&old_sp.to_ne_bytes());
+        out[8..12].copy_from_slice(&old_flags.to_ne_bytes());
+        out[16..24].copy_from_slice(&old_size.to_ne_bytes());
+        if user_access::copy_to_user(space, uoldss, &out).is_err() {
+            state.set_alt_stack(old_stack);
+            return Err(Errno::Fault);
         }
     }
     Ok(0)

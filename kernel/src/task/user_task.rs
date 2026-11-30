@@ -196,11 +196,14 @@ pub fn user_task_entry() -> ! {
                                 &d,
                                 blocked_now,
                                 save_mask,
-                                // SA_ONSTACK 选栈依据：当前登记的备用栈。
+                                // SA_ONSTACK 选栈依据：当前线程登记的备用栈。
                                 thread.signal.alt_stack(),
                             ) {
-                                Ok(new_blocked) => {
+                                Ok((new_blocked, disarm_alt)) => {
                                     thread.signal.setmask(new_blocked);
+                                    if disarm_alt {
+                                        thread.signal.reset_alt_stack();
+                                    }
                                     if d.flags & crate::syscall::signal::SA_RESETHAND != 0 {
                                         rec.signal
                                             .set_disposition(sig, SignalDisposition::default());

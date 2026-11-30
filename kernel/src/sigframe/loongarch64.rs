@@ -8,10 +8,10 @@ use polyhal_trap::trapframe::{TrapFrame, TrapFrameArgs};
 use crate::mm::{address_space::UserAddressSpace, user_access};
 use crate::syscall::signal::{SA_NODEFER, SA_ONSTACK};
 use crate::task::signal::{
-    SigInfoSlot, SignalDisposition, SignalSet, SignalSetExt, SIGKILL, SIGSTOP, SS_DISABLE,
+    AltStack, SigInfoSlot, SignalDisposition, SignalSet, SignalSetExt, SIGKILL, SIGSTOP,
 };
 
-use super::{fill_siginfo, frame_addr, on_alt_stack, FrameError};
+use super::{fill_siginfo, frame_addr, FrameError, RestoredStack};
 
 /// ucontext 起点（siginfo 之后）：uc_flags/uc_link 在此连续 16 字节。
 const OFF_UCONTEXT: usize = 128;
@@ -63,6 +63,7 @@ fn read(space: &UserAddressSpace, vaddr: usize, dst: &mut [u8]) -> Result<(), Fr
 /// 在用户栈（或备用栈）上构造 rt_sigframe（含 extcontext 链）并改写
 /// `frame` 进入 handler；写入失败返回 [`FrameError::Access`]。
 /// `blocked_now` 为当前屏蔽集合，`save_mask` 写入 uc_sigmask 供恢复。
+/// 返回 `(handler 期间屏蔽字, 是否自动解除备用栈)`。
 #[allow(clippy::too_many_arguments)] // 建帧需要完整现场、处置与两份掩码。
 pub fn build_deliver(
     frame: &mut TrapFrame,
@@ -72,31 +73,28 @@ pub fn build_deliver(
     d: &SignalDisposition,
     blocked_now: SignalSet,
     save_mask: SignalSet,
-    alt: Option<(usize, usize)>,
-) -> Result<SignalSet, FrameError> {
-    // SA_ONSTACK 且登记了备用栈时从栈顶落帧，否则从当前用户栈落帧。
+    alt: AltStack,
+) -> Result<(SignalSet, bool), FrameError> {
+    // SA_ONSTACK 且登记了备用栈（且当前不在该备用栈上）时从栈顶落帧，否则从当前用户栈落帧。
     let cur_sp = frame[TrapFrameArgs::SP];
-    let stack_top = match alt {
-        Some((alt_sp, alt_size))
-            if d.flags & SA_ONSTACK != 0 && !on_alt_stack(cur_sp, alt_sp, alt_size) =>
-        {
-            // 登记区间上界不可表达时该备用栈不可用，回退主栈。
-            alt_sp.checked_add(alt_size).unwrap_or(cur_sp)
-        }
-        _ => cur_sp,
+    let use_alt = d.flags & SA_ONSTACK != 0 && alt.enabled && !alt.on_stack(cur_sp);
+    let stack_top = if use_alt {
+        alt.sp.checked_add(alt.size).ok_or(FrameError::Access)?
+    } else {
+        cur_sp
     };
-    // 帧基址下溢视为用户地址访问失败。
+    // 帧基址下溢或超出备用栈下界视为用户地址访问失败。
     let base = stack_top
         .checked_sub(FRAME_SIZE)
         .ok_or(FrameError::Access)?
         & !0xF;
+    if use_alt && base < alt.sp {
+        return Err(FrameError::Access);
+    }
 
     // 写帧头：siginfo 与 ucontext（uc_flags/uc_link 为零），
-    // uc_stack 回写当前备用栈登记。
-    let (ss_sp, ss_size, ss_flags) = match alt {
-        Some((ss_sp, ss_size)) => (ss_sp, ss_size, 0i32),
-        None => (0, 0, SS_DISABLE),
-    };
+    // uc_stack 回写投递前的备用栈快照（含 SS_DISABLE / SS_ONSTACK / SS_AUTODISARM）。
+    let (ss_sp, ss_flags, ss_size) = alt.snapshot(cur_sp);
     let mut siginfo = [0u8; 128];
     fill_siginfo(&mut siginfo, sig, slot);
     write(space, base, &siginfo)?;
@@ -160,15 +158,26 @@ pub fn build_deliver(
     if d.flags & SA_NODEFER == 0 {
         new_blocked.add(sig);
     }
-    Ok(new_blocked)
+    Ok((new_blocked, use_alt && alt.autodisarm()))
 }
 
 /// rt_sigreturn 本体：从 r3 指向的帧校验并恢复现场，
-/// 返回帧中保存的 handler 前 blocked；校验失败返回 [`FrameError::BadFrame`]。
-pub fn restore(frame: &mut TrapFrame, space: &UserAddressSpace) -> Result<SignalSet, FrameError> {
+/// 返回帧中保存的 `(handler 前 blocked, uc_stack)`；校验失败返回 [`FrameError::BadFrame`]。
+pub fn restore(
+    frame: &mut TrapFrame,
+    space: &UserAddressSpace,
+) -> Result<(SignalSet, RestoredStack), FrameError> {
     let base = frame[TrapFrameArgs::SP];
 
     // 校验前移：整段读出并核验，全部通过才写回现场。
+    let mut uc_stack = [0u8; 24];
+    read(space, frame_addr(base, OFF_UC_STACK)?, &mut uc_stack)?;
+    let restored_stack = RestoredStack {
+        sp: usize::from_ne_bytes(uc_stack[0..8].try_into().expect("8 bytes")),
+        flags: i32::from_ne_bytes(uc_stack[8..12].try_into().expect("4 bytes")),
+        size: usize::from_ne_bytes(uc_stack[16..24].try_into().expect("8 bytes")),
+    };
+
     let mut sigmask = [0u8; 8];
     read(space, frame_addr(base, OFF_UC_SIGMASK)?, &mut sigmask)?;
     let mut old_blocked = SignalSet::from_ne_bytes(sigmask);
@@ -236,5 +245,5 @@ pub fn restore(frame: &mut TrapFrame, space: &UserAddressSpace) -> Result<Signal
         }
         frame.fcsr = u32::from_ne_bytes(fpu[264..268].try_into().expect("4 bytes"));
     }
-    Ok(old_blocked)
+    Ok((old_blocked, restored_stack))
 }

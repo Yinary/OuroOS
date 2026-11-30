@@ -168,6 +168,17 @@ pub const SI_TKILL: i32 = -6;
 pub(crate) const SS_ONSTACK: i32 = 1;
 /// stack_t ss_flags：SS_DISABLE，备用栈未启用。
 pub(crate) const SS_DISABLE: i32 = 2;
+/// stack_t ss_flags：SS_AUTODISARM，投递到备用栈后自动解除登记并在 sigreturn 时恢复。
+pub(crate) const SS_AUTODISARM: i32 = i32::MIN;
+/// stack_t ss_flags 高位修饰标志掩码。
+pub(crate) const SS_FLAG_BITS: i32 = SS_AUTODISARM;
+
+/// 启用备用栈要求的最小字节数（Linux UAPI MINSIGSTKSZ）。
+#[cfg(target_arch = "riscv64")]
+pub(crate) const MINSIGSTKSZ: usize = 2048;
+/// 启用备用栈要求的最小字节数（Linux UAPI MINSIGSTKSZ）。
+#[cfg(target_arch = "loongarch64")]
+pub(crate) const MINSIGSTKSZ: usize = 4096;
 
 /// 每信号一个信息槽（信号号由槽位下标隐含）：siginfo 字段子集。
 #[derive(Debug, Clone, Copy, Default)]
@@ -190,32 +201,38 @@ pub struct SigInfoSlot {
     pub fault: Option<UserFault>,
 }
 
-/// 信号备用栈登记（sigaltstack(2)）；enabled=false 时 sp/size 不解释。
+/// 信号备用栈登记（sigaltstack(2)）；enabled=false 时 sp/size/flags 不解释。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AltStack {
     /// 栈基址（低地址端；用户栈向下增长）。
-    sp: usize,
-    /// 字节数；为 0 即未启用。
-    size: usize,
+    pub sp: usize,
+    /// 字节数；启用时至少为 MINSIGSTKSZ。
+    pub size: usize,
+    /// 高位修饰标志（当前仅支持 SS_AUTODISARM）。
+    pub flags: i32,
     /// 是否启用（对应 sas_ss_size != 0）。
-    enabled: bool,
+    pub enabled: bool,
 }
 
 impl AltStack {
     /// 用户栈指针 sp 是否落在备用栈区间内。
-    fn on_stack(&self, sp: usize) -> bool {
+    pub(crate) fn on_stack(&self, sp: usize) -> bool {
         self.enabled && sp > self.sp && sp - self.sp <= self.size
     }
 
-    /// sas_ss_flags 取值：未启用 SS_DISABLE、在栈上 SS_ONSTACK、否则 0。
-    fn flags(&self, sp: usize) -> i32 {
+    /// 返回写入 `old_ss` / `uc_stack` 的 `(ss_sp, ss_flags, ss_size)`（对齐 Linux `__save_altstack`）。
+    pub(crate) fn snapshot(&self, sp: usize) -> (usize, i32, usize) {
         if !self.enabled {
-            SS_DISABLE
-        } else if self.on_stack(sp) {
-            SS_ONSTACK
+            (0, SS_DISABLE, 0)
         } else {
-            0
+            let mode = if self.on_stack(sp) { SS_ONSTACK } else { 0 };
+            (self.sp, mode | self.flags, self.size)
         }
+    }
+
+    /// 是否启用了 SS_AUTODISARM。
+    pub(crate) fn autodisarm(&self) -> bool {
+        self.enabled && (self.flags & SS_AUTODISARM != 0)
     }
 }
 
@@ -473,32 +490,73 @@ impl ThreadSig {
         self.blocked
     }
 
-    /// 备用栈登记；启用时返回 (基址, 字节数)。
-    pub fn alt_stack(&self) -> Option<(usize, usize)> {
+    /// 当前线程的备用栈登记。
+    pub fn alt_stack(&self) -> AltStack {
         self.alt_stack
-            .enabled
-            .then_some((self.alt_stack.sp, self.alt_stack.size))
     }
 
-    /// 当前用户栈指针 sp 是否在备用栈区间内。
-    pub fn on_alt_stack(&self, sp: usize) -> bool {
-        self.alt_stack.on_stack(sp)
+    /// 设置备用栈登记（用于回滚或直接写入已校验状态）。
+    pub fn set_alt_stack(&mut self, stack: AltStack) {
+        self.alt_stack = stack;
     }
 
-    /// sas_ss_flags 的当前取值（old stack_t 的 ss_flags 回写）。
-    pub fn alt_stack_flags(&self, sp: usize) -> i32 {
-        self.alt_stack.flags(sp)
+    /// 解除当前线程的备用栈登记（SS_AUTODISARM 投递后调用）。
+    pub fn reset_alt_stack(&mut self) {
+        self.alt_stack = AltStack::default();
     }
 
-    /// 设置备用栈登记。
-    pub fn set_alt_stack(&mut self, sp: usize, size: usize, enabled: bool) {
-        self.alt_stack = AltStack { sp, size, enabled };
+    /// 校验并应用 `stack_t`（供 `sigaltstack(2)` 与 `rt_sigreturn` 共用）。
+    /// `sp` 为判定是否在备用栈上的用户栈指针（`rt_sigreturn` 须传入恢复后的用户 `sp`）。
+    pub fn apply_alt_stack(
+        &mut self,
+        sp: usize,
+        ss_sp: usize,
+        ss_flags: i32,
+        ss_size: usize,
+    ) -> Result<(), crate::syscall::Errno> {
+        use crate::syscall::Errno;
+        if self.alt_stack.on_stack(sp) {
+            return Err(Errno::Perm);
+        }
+        let mode = ss_flags & !SS_FLAG_BITS;
+        if mode == SS_DISABLE {
+            if ss_flags != SS_DISABLE {
+                return Err(Errno::Invalid);
+            }
+            self.alt_stack = AltStack::default();
+            return Ok(());
+        }
+        if mode != 0 {
+            return Err(Errno::Invalid);
+        }
+        if ss_size < MINSIGSTKSZ {
+            return Err(Errno::NoMem);
+        }
+        if ss_sp.checked_add(ss_size).is_none() {
+            return Err(Errno::Fault);
+        }
+        self.alt_stack = AltStack {
+            sp: ss_sp,
+            size: ss_size,
+            flags: ss_flags & SS_FLAG_BITS,
+            enabled: true,
+        };
+        Ok(())
     }
 
-    /// fork(2) 后子线程的信号状态：屏蔽与备用栈继承自父线程，挂起清零。
+    /// fork(2) 后子进程主线程的信号状态：屏蔽与备用栈继承自父线程，挂起清零。
     pub fn fork_from(&mut self, parent: &ThreadSig) {
         self.blocked = parent.blocked;
         self.alt_stack = parent.alt_stack;
+        self.pending = 0;
+        self.info = [SigInfoSlot::default(); 65];
+    }
+
+    /// clone(CLONE_THREAD|CLONE_VM) 新线程的信号状态：继承屏蔽字，挂起清零，备用栈重置为禁用
+    /// （对齐 Linux copy_process 中 CLONE_VM 触发 sas_ss_reset，避免共享地址空间的线程踩踏同一备用栈）。
+    pub fn clone_thread_from(&mut self, parent: &ThreadSig) {
+        self.blocked = parent.blocked;
+        self.alt_stack = AltStack::default();
         self.pending = 0;
         self.info = [SigInfoSlot::default(); 65];
     }

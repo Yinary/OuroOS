@@ -410,7 +410,6 @@ FS 通过 `fs::mapping` 注册 MM 映射钩子：注册后，长度改变先由 
 |---|---|---|---|
 | 缺陷 2 | §4.3 fchmod、fchown | 不校验属主，任何进程都能改权限位和属主 | chmod(2)、chown(2)：有效号不是属主且没有特权时报 EPERM |
 | 缺陷 11 | §4.5 sa_flags | SA_NOCLDSTOP 只保存不执行 | sigaction(2)：子进程停止/继续状态机未实现（SA_NODEFER 与 SA_RESETHAND 已修复） |
-| 缺陷 12 | §4.5 sigaltstack | 备用栈不分线程；不检查 MINSIGSTKSZ；rt_sigreturn 不恢复登记 | sigaltstack(2)：备用栈属于线程；启用时 ss_size 小于 MINSIGSTKSZ 报 ENOMEM |
 | 缺陷 13 | §4.2 vfork | 子进程不与父进程共享地址空间 | vfork(2)：子进程与父进程共享全部内存，父进程挂起到子进程 exec 或退出 |
 
 **设计决策（为什么这样选）**：仅收录有明确理由的架构取舍；每条回答“为什么”与对应代价。没有正当理由的限制归入欠账或缺陷，不称作设计。
@@ -453,7 +452,7 @@ IGN 或 DFL 且默认动作属 Ign/Cont 静默丢弃。同步（硬件）信号�
 | 项 | 偏差 | 性质 |
 |---|---|---|
 | sa_flags | SA_NODEFER、SA_RESETHAND、SA_ONSTACK 已生效；SA_NOCLDSTOP 存而不执行（依赖停止/继续状态机） | 缺陷 11 |
-| sigaltstack | 单进程无 per-thread；MINSIGSTKSZ 不查（size=0 即禁用）；SS_ONSTACK/AUTODISARM 输入 EINVAL；rt_sigreturn 不回改登记（Linux restore_altstack 会）；登记区间不可表达返回 EFAULT，SA_ONSTACK 运行时溢出防护未做 | 缺陷 12 |
+| sigaltstack | 备用栈按线程独立维护（`fork` 继承、`clone(CLONE_THREAD|CLONE_VM)` 新线程重置为 `SS_DISABLE`、`execve` 重置）；启用时按架构校验 `MINSIGSTKSZ`（rv64 2048、la64 4096，不足返 `ENOMEM`）；支持 `SS_DISABLE`、`SS_ONSTACK` 状态回写与 `SS_AUTODISARM`（投递自动解除、`rt_sigreturn` 从 `uc_stack` 恢复）；在备用栈上调用修改返 `EPERM`；非法 `ss_flags` 返 `EINVAL`；区间上界不可表达返 `EFAULT`；`SA_ONSTACK` 建帧校验不越出备用栈下界 | 与 Linux 一致（原缺陷 12 已修复）；`SA_ONSTACK` handler 期间的运行期栈溢出防护依赖常规页保护 |
 | IGN 冲刷 | rt_sigaction 转 IGN/DFL-Ign 时无条件清除该信号的待处理位，被屏蔽的信号也清除 | 与 Linux 一致：Linux 6.12 `do_sigaction` 同样无条件冲刷，POSIX 3.3.1.3 要求被屏蔽的信号也丢弃 |
 | sigtimedwait | 等待集命中时直接消费等待集内信号（含已屏蔽信号），调度器信号唤醒通道同步放宽到等待集 | 与 Linux 一致（原缺陷 10 已修复） |
 | sigqueueinfo | RT 信号无排队（位图合并语义）；保留码 si_value 经 addr 槽落位 | 未实现：实时信号排队，见欠账 |

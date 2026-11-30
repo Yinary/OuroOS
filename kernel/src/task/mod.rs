@@ -901,7 +901,7 @@ mod registry {
         let mut timer_slack_ns = DEFAULT_TIMER_SLACK_NS;
         let mut no_new_privs = false;
         if let Some(parent) = reg.thread(parent_tid) {
-            signal.fork_from(&parent.signal);
+            signal.clone_thread_from(&parent.signal);
             comm = parent.comm;
             timer_slack_ns = parent.timer_slack_ns;
             no_new_privs = parent.no_new_privs;

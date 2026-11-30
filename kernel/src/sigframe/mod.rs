@@ -15,6 +15,14 @@ pub use riscv64::{build_deliver, restore};
 
 use crate::task::signal::{SigInfoSlot, SIGCHLD};
 
+/// rt_sigreturn 从信号帧 `uc_stack` 读回的备用栈登记（供 `restore_altstack` 恢复）。
+#[derive(Debug, Clone, Copy)]
+pub struct RestoredStack {
+    pub sp: usize,
+    pub flags: i32,
+    pub size: usize,
+}
+
 /// 帧构造/恢复失败。
 #[derive(Debug)]
 pub enum FrameError {
@@ -27,11 +35,6 @@ pub enum FrameError {
 /// 合成帧内字段地址 `base + off`；溢出返回 [`FrameError::Access`]。
 pub(super) fn frame_addr(base: usize, off: usize) -> Result<usize, FrameError> {
     base.checked_add(off).ok_or(FrameError::Access)
-}
-
-/// 用户栈指针 sp 是否落在备用栈区间内。
-pub(super) fn on_alt_stack(sp: usize, base: usize, size: usize) -> bool {
-    sp > base && sp - base <= size
 }
 
 /// 组装 128 字节 siginfo 写入 `out`（字段偏移见 asm-generic/siginfo.h）。
