@@ -141,7 +141,7 @@ pub fn build_deliver(
 pub fn restore(
     frame: &mut TrapFrame,
     space: &UserAddressSpace,
-) -> Result<(SignalSet, RestoredStack), FrameError> {
+) -> Result<(SignalSet, RestoredStack, Option<i32>), FrameError> {
     let base = frame[TrapFrameArgs::SP];
 
     // 校验前移：整段读出并核验，全部通过才写回现场。
@@ -185,5 +185,5 @@ pub fn restore(
         *f = u64::from_ne_bytes(fp[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
     }
     frame.fcsr = u32::from_ne_bytes(fp[256..260].try_into().expect("4 bytes")) as usize;
-    Ok((old_blocked, restored_stack))
+    Ok((old_blocked, restored_stack, None))
 }

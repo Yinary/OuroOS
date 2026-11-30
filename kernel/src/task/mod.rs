@@ -579,6 +579,22 @@ impl Registry {
         self.threads.retain(|t| t.tgid != tgid);
     }
 
+    /// 统计目标线程组（组级 + 组内全部线程）当前已排队的信号实例总数（供 `RLIMIT_SIGPENDING` 限额校验）。
+    pub(crate) fn group_pending_count(&self, tgid: Pid) -> usize {
+        let group_n = self
+            .records
+            .iter()
+            .find(|r| r.pid == tgid)
+            .map_or(0, |r| r.signal.pending_count());
+        let threads_n: usize = self
+            .threads
+            .iter()
+            .filter(|t| t.tgid == tgid)
+            .map(|t| t.signal.pending_count())
+            .sum();
+        group_n.saturating_add(threads_n)
+    }
+
     /// 把线程号或进程号解析为线程组下标：先按 tid 查线程记录取其 tgid，找不到时按组记录自身的 pid 匹配。
     pub(crate) fn group_index(&self, pid: Pid) -> Option<usize> {
         let tgid = match self.thread(pid) {

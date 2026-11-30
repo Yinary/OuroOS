@@ -121,7 +121,6 @@ pub fn build_deliver(
     write(space, frame_addr(base, OFF_SC_PC)?, &sc)?;
 
     // FPU 块：sctx_info + regs[32] + fcc + fcsr（小端）。
-    // fcsr_pending 未实现，偏差登记 docs/ostd-contracts.md §4.5。
     let mut fpu = [0u8; FPU_BLOCK_SIZE];
     fpu[..4].copy_from_slice(&FPU_CTX_MAGIC.to_ne_bytes());
     fpu[4..8].copy_from_slice(&(FPU_BLOCK_SIZE as u32).to_ne_bytes());
@@ -135,6 +134,8 @@ pub fn build_deliver(
     fpu[SCTX_INFO_SIZE + 256..SCTX_INFO_SIZE + 264].copy_from_slice(&fcc.to_ne_bytes());
     fpu[SCTX_INFO_SIZE + 264..SCTX_INFO_SIZE + 268].copy_from_slice(&frame.fcsr.to_ne_bytes());
     write(space, frame_addr(base, OFF_SC_EXT)?, &fpu)?;
+    // 进入 handler 时清除 FCSR0 异常 Cause 位，避免旧状态干扰 handler。
+    frame.fcsr &= !FPU_CSR_ALL_X;
 
     // END 结点：magic=size=0（16 字节全零一次写入）。
     write(space, frame_addr(base, OFF_SC_END)?, &[0u8; SCTX_INFO_SIZE])?;
@@ -161,12 +162,44 @@ pub fn build_deliver(
     Ok((new_blocked, use_alt && alt.autodisarm()))
 }
 
+/// LoongArch FCSR0 Cause 位掩码（bit 24..=28：I/U/O/Z/V）。
+const FPU_CSR_ALL_X: u32 = 0x1f00_0000;
+/// LoongArch FCSR0 Enable 位掩码（bit 0..=4：I/U/O/Z/V）。
+const FPU_CSR_ALL_E: u32 = 0x0000_001f;
+const FPU_CSR_INV_X: u32 = 0x1000_0000;
+const FPU_CSR_DIV_X: u32 = 0x0800_0000;
+const FPU_CSR_OVF_X: u32 = 0x0400_0000;
+const FPU_CSR_UDF_X: u32 = 0x0200_0000;
+const FPU_CSR_INE_X: u32 = 0x0100_0000;
+
+/// 按 LoongArch FCSR0 挂起异常位映射 SIGFPE 的 `si_code`。
+fn fcsr_pending_fpe_code(fcsr: u32) -> Option<i32> {
+    let pending = (fcsr & FPU_CSR_ALL_X) & ((fcsr & FPU_CSR_ALL_E) << 24);
+    if pending == 0 {
+        return None;
+    }
+    use crate::task::signal::{FPE_FLTDIV, FPE_FLTINV, FPE_FLTOVF, FPE_FLTRES, FPE_FLTUND};
+    if pending & FPU_CSR_INV_X != 0 {
+        Some(FPE_FLTINV)
+    } else if pending & FPU_CSR_DIV_X != 0 {
+        Some(FPE_FLTDIV)
+    } else if pending & FPU_CSR_OVF_X != 0 {
+        Some(FPE_FLTOVF)
+    } else if pending & FPU_CSR_UDF_X != 0 {
+        Some(FPE_FLTUND)
+    } else if pending & FPU_CSR_INE_X != 0 {
+        Some(FPE_FLTRES)
+    } else {
+        None
+    }
+}
+
 /// rt_sigreturn 本体：从 r3 指向的帧校验并恢复现场，
-/// 返回帧中保存的 `(handler 前 blocked, uc_stack)`；校验失败返回 [`FrameError::BadFrame`]。
+/// 返回帧中保存的 `(handler 前 blocked, uc_stack, fpe_code)`；校验失败返回 [`FrameError::BadFrame`]。
 pub fn restore(
     frame: &mut TrapFrame,
     space: &UserAddressSpace,
-) -> Result<(SignalSet, RestoredStack), FrameError> {
+) -> Result<(SignalSet, RestoredStack, Option<i32>), FrameError> {
     let base = frame[TrapFrameArgs::SP];
 
     // 校验前移：整段读出并核验，全部通过才写回现场。
@@ -235,6 +268,7 @@ pub fn restore(
     for (i, r) in frame.regs[1..].iter_mut().enumerate() {
         *r = usize::from_ne_bytes(regs[(i + 1) * 8..(i + 2) * 8].try_into().expect("8 bytes"));
     }
+    let mut fpe_code = None;
     if let Some(fpu) = fpu {
         for (i, f) in frame.fp.iter_mut().enumerate() {
             *f = u64::from_ne_bytes(fpu[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
@@ -243,7 +277,9 @@ pub fn restore(
         for (i, b) in frame.fcc.iter_mut().enumerate() {
             *b = (fcc >> (i * 8)) as u8;
         }
-        frame.fcsr = u32::from_ne_bytes(fpu[264..268].try_into().expect("4 bytes"));
+        let restored_fcsr = u32::from_ne_bytes(fpu[264..268].try_into().expect("4 bytes"));
+        fpe_code = fcsr_pending_fpe_code(restored_fcsr);
+        frame.fcsr = restored_fcsr & !FPU_CSR_ALL_X;
     }
-    Ok((old_blocked, restored_stack))
+    Ok((old_blocked, restored_stack, fpe_code))
 }
