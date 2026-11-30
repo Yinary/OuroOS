@@ -440,6 +440,15 @@ pub fn lookup(path: &str) -> Result<u32, Errno> {
     if path == "/proc/sys/kernel/sem" {
         return Ok(procfs::SYS_SEM);
     }
+    if path == "/proc/sys/kernel/shmmax" {
+        return Ok(procfs::SYS_SHMMAX);
+    }
+    if path == "/proc/sys/kernel/shmall" {
+        return Ok(procfs::SYS_SHMALL);
+    }
+    if path == "/proc/sys/kernel/shmmni" {
+        return Ok(procfs::SYS_SHMMNI);
+    }
     if path == "/proc/sys/kernel/keys" {
         return Ok(procfs::SYS_KERNEL_KEYS_DIR);
     }
@@ -466,6 +475,9 @@ pub fn lookup(path: &str) -> Result<u32, Errno> {
     }
     if path == "/proc/sysvipc/sem" {
         return Ok(procfs::SYSVIPC_SEM);
+    }
+    if path == "/proc/sysvipc/shm" {
+        return Ok(procfs::SYSVIPC_SHM);
     }
     if path == "/proc/sys/fs" {
         return Ok(procfs::SYS_FS_DIR);
@@ -577,6 +589,9 @@ pub fn stat(ino: u32) -> Result<(u16, u64, u16, u64), Errno> {
             0,
         ));
     }
+    if ino == procfs::SYSVIPC_SHM {
+        return Ok((0o100444, crate::mm::shm::proc_sysvipc()?.len() as u64, 1, 0));
+    }
     if ino == procfs::SYS_MSGMNI {
         return Ok((
             0o100444,
@@ -603,6 +618,30 @@ pub fn stat(ino: u32) -> Result<(u16, u64, u16, u64), Errno> {
     }
     if ino == procfs::SYS_SEM {
         return Ok((0o100444, procfs::sys_kernel_ipc("sem")?.len() as u64, 1, 0));
+    }
+    if ino == procfs::SYS_SHMMAX {
+        return Ok((
+            0o100644,
+            procfs::sys_kernel_ipc("shmmax")?.len() as u64,
+            1,
+            0,
+        ));
+    }
+    if ino == procfs::SYS_SHMALL {
+        return Ok((
+            0o100644,
+            procfs::sys_kernel_ipc("shmall")?.len() as u64,
+            1,
+            0,
+        ));
+    }
+    if ino == procfs::SYS_SHMMNI {
+        return Ok((
+            0o100644,
+            procfs::sys_kernel_ipc("shmmni")?.len() as u64,
+            1,
+            0,
+        ));
     }
     if ino == procfs::PID_MAX {
         return Ok((0o100444, procfs::pid_max().len() as u64, 1, 0));
@@ -1260,8 +1299,12 @@ pub fn is_procfs_text(path: &str) -> bool {
             | "/proc/sys/kernel/msgmax"
             | "/proc/sys/kernel/msgmnb"
             | "/proc/sys/kernel/sem"
+            | "/proc/sys/kernel/shmmax"
+            | "/proc/sys/kernel/shmall"
+            | "/proc/sys/kernel/shmmni"
             | "/proc/sysvipc/msg"
             | "/proc/sysvipc/sem"
+            | "/proc/sysvipc/shm"
             | "/proc/sys/fs/pipe-max-size"
             | "/proc/sys/fs/aio-max-nr"
             | "/proc/sys/fs/aio-nr"
@@ -1316,6 +1359,9 @@ pub fn procfs_text(path: &str) -> Result<alloc::string::String, Errno> {
     }
     if path == "/proc/sysvipc/sem" {
         return crate::ipc::sem::proc_sysvipc();
+    }
+    if path == "/proc/sysvipc/shm" {
+        return crate::mm::shm::proc_sysvipc();
     }
     if path == "/proc/sys/fs/pipe-max-size" {
         let mut s = alloc::string::String::new();

@@ -699,8 +699,8 @@ pub fn dispatch_unlocked(
         sysnr::SHMGET | sysnr::SHMCTL | sysnr::SHMAT | sysnr::SHMDT => {
             let ret = match nr {
                 sysnr::SHMGET => memory::shmget(a0, a1, a2, tgid, credentials),
-                sysnr::SHMCTL => memory::shmctl(space, a0, a1, a2),
-                sysnr::SHMAT => memory::shmat(space, a0, a1, a2, tgid),
+                sysnr::SHMCTL => memory::shmctl(space, a0, a1, a2, credentials),
+                sysnr::SHMAT => memory::shmat(space, a0, a1, a2, tgid, credentials),
                 _ => memory::shmdt(space, a0, tgid),
             };
             cx[TrapFrameArgs::RET] = to_abi(ret);

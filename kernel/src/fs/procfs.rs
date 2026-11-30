@@ -113,10 +113,15 @@ pub(super) const KEYS_GC_DELAY: u32 = u32::MAX - 46;
 /// /proc/keys 与 /proc/key-users 只读诊断节点。
 pub(super) const PROC_KEYS: u32 = u32::MAX - 47;
 pub(super) const PROC_KEY_USERS: u32 = u32::MAX - 48;
+/// /proc/sysvipc/shm 与 /proc/sys/kernel/{shmmax,shmall,shmmni} 只读节点。
+pub(super) const SYSVIPC_SHM: u32 = u32::MAX - 49;
+pub(super) const SYS_SHMMAX: u32 = u32::MAX - 50;
+pub(super) const SYS_SHMALL: u32 = u32::MAX - 51;
+pub(super) const SYS_SHMMNI: u32 = u32::MAX - 52;
 
 /// 判断 inode 是否属于虚拟节点区间（固定虚拟节点或 /proc/<pid> 派生节点）。
 pub(crate) fn is_virtual_ino(ino: u32) -> bool {
-    ino >= PROC_KEY_USERS || pid_ino_parts(ino).is_some()
+    ino >= SYS_SHMMNI || pid_ino_parts(ino).is_some()
 }
 
 /// 返回虚拟节点对应的文件系统魔数（`/dev/*` 与 `/boot/*` 为 TMPFS_MAGIC，`/proc/*` 为 PROC_SUPER_MAGIC）。
@@ -181,7 +186,7 @@ pub(super) fn sys_fs_inotify(name: &str) -> Result<String, Errno> {
     Ok(out)
 }
 
-/// /proc/sys/kernel/{msgmni,msgmax,msgmnb,sem} 只读快照（与 ipc 模块限额常量同源）。
+/// /proc/sys/kernel/{msgmni,msgmax,msgmnb,sem,shmmax,shmall,shmmni} 只读快照（与 ipc/shm 模块限额常量同源）。
 pub(super) fn sys_kernel_ipc(name: &str) -> Result<String, Errno> {
     let mut out = String::new();
     out.try_reserve(64).map_err(|_| Errno::NoMem)?;
@@ -204,6 +209,15 @@ pub(super) fn sys_kernel_ipc(name: &str) -> Result<String, Errno> {
                 crate::ipc::sem::SEMOPM,
                 crate::ipc::sem::SEMMNI
             );
+        }
+        "shmmax" => {
+            let _ = writeln!(out, "{}", crate::mm::shm::shmmax());
+        }
+        "shmall" => {
+            let _ = writeln!(out, "{}", crate::mm::shm::shmall());
+        }
+        "shmmni" => {
+            let _ = writeln!(out, "{}", crate::mm::shm::shmmni());
         }
         _ => return Err(Errno::NoEntry),
     }
