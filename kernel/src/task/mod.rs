@@ -612,10 +612,103 @@ impl Drop for ProcessLease {
 /// `EXIT_REPORTS` 环形缓冲容量上限。
 const MAX_EXIT_REPORTS: usize = 512;
 
+/// 终态行积攒日志：保存最近 `MAX_EXIT_REPORTS` 条终态，并维护总计、异常退出、
+/// 满容淘汰与 OOM 丢弃计数及最近一条丢弃项（优先保留异常退出），避免静默掩盖异常。
+struct ExitReportLog {
+    entries: VecDeque<(Pid, &'static str, ExitInfo)>,
+    total: usize,
+    abnormal_total: usize,
+    evicted: usize,
+    evicted_abnormal: usize,
+    dropped_oom: usize,
+    dropped_oom_abnormal: usize,
+    last_dropped: Option<(Pid, &'static str, ExitInfo)>,
+}
+
+impl ExitReportLog {
+    const fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            total: 0,
+            abnormal_total: 0,
+            evicted: 0,
+            evicted_abnormal: 0,
+            dropped_oom: 0,
+            dropped_oom_abnormal: 0,
+            last_dropped: None,
+        }
+    }
+
+    #[inline]
+    fn is_abnormal(exit: ExitInfo) -> bool {
+        !matches!(exit, ExitInfo::Exited(0))
+    }
+
+    /// 登记一条任务终态：满容时淘汰最旧条目并计入淘汰统计；预留失败时不丢统计，
+    /// 累加 OOM 丢弃计数并以零堆分配保底保存最近一条丢弃项（异常退出优先）。
+    fn record(&mut self, pid: Pid, name: &'static str, exit: ExitInfo) {
+        self.record_inner(pid, name, exit, true);
+    }
+
+    fn record_inner(&mut self, pid: Pid, name: &'static str, exit: ExitInfo, allow_alloc: bool) {
+        self.total = self.total.saturating_add(1);
+        let abnormal = Self::is_abnormal(exit);
+        if abnormal {
+            self.abnormal_total = self.abnormal_total.saturating_add(1);
+        }
+        if self.entries.len() >= MAX_EXIT_REPORTS {
+            if let Some((_, _, old)) = self.entries.pop_front() {
+                self.evicted = self.evicted.saturating_add(1);
+                if Self::is_abnormal(old) {
+                    self.evicted_abnormal = self.evicted_abnormal.saturating_add(1);
+                }
+            }
+        }
+        let has_slot = self.entries.len() < self.entries.capacity();
+        let can_push = self.entries.len() < MAX_EXIT_REPORTS
+            && (has_slot || (allow_alloc && self.entries.try_reserve(1).is_ok()));
+        if can_push {
+            self.entries.push_back((pid, name, exit));
+        } else {
+            self.dropped_oom = self.dropped_oom.saturating_add(1);
+            if abnormal {
+                self.dropped_oom_abnormal = self.dropped_oom_abnormal.saturating_add(1);
+            }
+            let keep_existing_abnormal = self
+                .last_dropped
+                .is_some_and(|(_, _, prev)| Self::is_abnormal(prev))
+                && !abnormal;
+            if !keep_existing_abnormal {
+                self.last_dropped = Some((pid, name, exit));
+            }
+        }
+    }
+}
+
+/// 格式化单条终态报告文本。
+fn format_exit_line(pid: Pid, name: &'static str, exit: ExitInfo) -> alloc::string::String {
+    match exit {
+        ExitInfo::Exited(code) => {
+            alloc::format!("[task] pid {} ({}): exited with status {}", pid, name, code)
+        }
+        ExitInfo::Signaled { sig, fault } => match fault {
+            Some(f) => alloc::format!(
+                "[task] pid {} ({}): killed by {:?} @ {:#x}, pc {:#x}",
+                pid,
+                name,
+                f.kind,
+                f.info,
+                f.pc
+            ),
+            None => alloc::format!("[task] pid {} ({}): killed by signal {}", pid, name, sig),
+        },
+    }
+}
+
 /// 终态行积攒表：收割即删后注册表不留历史，输出推迟到时代结束，
 /// 避免混入用户程序的测试输出块（官方 oracle 按 START/END 判定）。
-static EXIT_REPORTS: DebugMutex<VecDeque<(Pid, &'static str, ExitInfo)>> =
-    DebugMutex::new("EXIT_REPORTS", VecDeque::new());
+static EXIT_REPORTS: DebugMutex<ExitReportLog> =
+    DebugMutex::new("EXIT_REPORTS", ExitReportLog::new());
 
 /// 元素数远小于容量时缩容，分配失败则保留原缓冲。
 fn maybe_shrink_vec<T>(v: &mut Vec<T>, min_cap: usize) {
@@ -1108,16 +1201,8 @@ mod registry {
             rec.posix_timers.clear();
             // 快照置僵尸（procfs 可见的存活规则与注册表一致）
             proc_table_mark_zombie(pid);
-            // 积攒终态行；满容淘汰最旧条目，分配失败则丢弃。
-            {
-                let mut reports = EXIT_REPORTS.lock();
-                if reports.len() >= MAX_EXIT_REPORTS {
-                    reports.pop_front();
-                }
-                if reports.len() < MAX_EXIT_REPORTS && reports.try_reserve(1).is_ok() {
-                    reports.push_back((pid, rec.name, exit));
-                }
-            }
+            // 积攒终态行；满容淘汰与预留失败均计入统计，避免静默掩盖异常退出。
+            EXIT_REPORTS.lock().record(pid, rec.name, exit);
             if let Some(local) = rec.space.as_ref() {
                 let space = local.as_space();
                 rec.max_rss_kib = rec.max_rss_kib.max(space.max_rss_kib());
@@ -1342,29 +1427,60 @@ mod registry {
     }
 
     /// 启动自检：注册表内不应再有未退出的任务（每次启动）。
-    /// 终态报告在退出时积攒，这里统一输出。
+    /// 终态报告在退出时积攒，这里统一输出；若存在满容淘汰或 OOM 丢弃则追加汇总上报。
     pub fn report_all() {
-        for (pid, name, exit) in EXIT_REPORTS.lock().iter() {
-            let line = match exit {
-                ExitInfo::Exited(code) => {
-                    alloc::format!("[task] pid {} ({}): exited with status {}", pid, name, code)
-                }
-                ExitInfo::Signaled { sig, fault } => match fault {
-                    Some(f) => alloc::format!(
-                        "[task] pid {} ({}): killed by {:?} @ {:#x}, pc {:#x}",
-                        pid,
-                        name,
-                        f.kind,
-                        f.info,
-                        f.pc
-                    ),
-                    None => {
-                        alloc::format!("[task] pid {} ({}): killed by signal {}", pid, name, sig)
-                    }
-                },
-            };
+        let still_alive = REGISTRY
+            .lock()
+            .records
+            .iter()
+            .filter(|r| r.exit.is_none())
+            .count();
+        assert_eq!(
+            still_alive, 0,
+            "registry still contains {} non-exited tasks at report_all",
+            still_alive
+        );
+        let reports = EXIT_REPORTS.lock();
+        for &(pid, name, exit) in reports.entries.iter() {
+            let line = format_exit_line(pid, name, exit);
             println!("{}", line);
             crate::dmesg::append(&line);
+        }
+        log::info!(
+            "task: exit report summary: total={}, retained={}, abnormal={}, evicted={} (abnormal={}), dropped_oom={} (abnormal={})",
+            reports.total,
+            reports.entries.len(),
+            reports.abnormal_total,
+            reports.evicted,
+            reports.evicted_abnormal,
+            reports.dropped_oom,
+            reports.dropped_oom_abnormal
+        );
+        if reports.dropped_oom > 0 || reports.evicted > 0 {
+            let summary = alloc::format!(
+                "[task] exit report summary: total={}, retained={}, evicted={} (abnormal={}), dropped_oom={} (abnormal={}), abnormal_total={}",
+                reports.total,
+                reports.entries.len(),
+                reports.evicted,
+                reports.evicted_abnormal,
+                reports.dropped_oom,
+                reports.dropped_oom_abnormal,
+                reports.abnormal_total
+            );
+            if reports.dropped_oom > 0 || reports.evicted_abnormal > 0 {
+                log::warn!("{}", summary);
+            }
+            println!("{}", summary);
+            crate::dmesg::append(&summary);
+            if let Some((pid, name, exit)) = reports.last_dropped {
+                let dropped_line = alloc::format!(
+                    "[task] last dropped exit report: {}",
+                    format_exit_line(pid, name, exit)
+                );
+                log::warn!("{}", dropped_line);
+                println!("{}", dropped_line);
+                crate::dmesg::append(&dropped_line);
+            }
         }
     }
 }
@@ -1386,8 +1502,70 @@ pub fn spawn_kernel(name: &'static str, entry: fn()) -> Result<Pid, SpawnError> 
 /// 初始化调度器；必须在任何 spawn 之前调用（spawn 会入队）。
 pub fn init() {
     sched::init();
+    #[cfg(debug_assertions)]
+    self_test_exit_reports();
     let pid = spawn_kernel("init", init_task).expect("init allocation failed");
     INIT_PID.store(pid, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// 调试构建自检：验证 `ExitReportLog` 的正常/异常计数、满容淘汰统计与 OOM 丢弃保底策略。
+#[cfg(debug_assertions)]
+fn self_test_exit_reports() {
+    let mut log = ExitReportLog::new();
+    // 1. OOM 丢弃（无容量且禁止扩容）：异常退出优先保留在 last_dropped 中。
+    log.record_inner(
+        10,
+        "oom-sig",
+        ExitInfo::Signaled {
+            sig: 11,
+            fault: None,
+        },
+        false,
+    );
+    log.record_inner(11, "oom-ok", ExitInfo::Exited(0), false);
+    assert_eq!(log.total, 2);
+    assert_eq!(log.abnormal_total, 1);
+    assert_eq!(log.dropped_oom, 2);
+    assert_eq!(log.dropped_oom_abnormal, 1);
+    assert!(matches!(
+        log.last_dropped,
+        Some((10, "oom-sig", ExitInfo::Signaled { sig: 11, .. }))
+    ));
+    // 后续异常丢弃可刷新 last_dropped。
+    log.record_inner(12, "oom-err", ExitInfo::Exited(42), false);
+    assert_eq!(log.dropped_oom, 3);
+    assert_eq!(log.dropped_oom_abnormal, 2);
+    assert!(matches!(
+        log.last_dropped,
+        Some((12, "oom-err", ExitInfo::Exited(42)))
+    ));
+
+    // 2. 满容淘汰统计：头部放入 2 条异常 + 3 条正常，填满并超额 5 条触发淘汰。
+    let mut ring = ExitReportLog::new();
+    ring.record(1, "abn-1", ExitInfo::Exited(1));
+    ring.record(2, "ok-1", ExitInfo::Exited(0));
+    ring.record(
+        3,
+        "abn-2",
+        ExitInfo::Signaled {
+            sig: 9,
+            fault: None,
+        },
+    );
+    ring.record(4, "ok-2", ExitInfo::Exited(0));
+    ring.record(5, "ok-3", ExitInfo::Exited(0));
+    for pid in 6..=(MAX_EXIT_REPORTS + 5) {
+        ring.record(pid, "fill", ExitInfo::Exited(0));
+    }
+    assert_eq!(ring.entries.len(), MAX_EXIT_REPORTS);
+    assert_eq!(ring.total, MAX_EXIT_REPORTS + 5);
+    assert_eq!(ring.abnormal_total, 2);
+    assert_eq!(ring.evicted, 5);
+    assert_eq!(ring.evicted_abnormal, 2);
+    assert_eq!(ring.dropped_oom, 0);
+    log::info!(
+        "task: exit report accounting self-test passed (ring eviction, OOM drop & abnormal preservation)"
+    );
 }
 static INIT_PID: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 fn init_task() {
