@@ -401,7 +401,7 @@ FS 通过 `fs::mapping` 注册 MM 映射钩子：注册后，长度改变先由 
 | 基础调用 | 伪终端（PTY）、完整 TTY 行规程与 `SIGWINCH` 尚未实现；文件锁强制锁与异步通知未实现 |
 | 信号残余 | core 位与控制终端作业控制信号等偏差与欠账集中登记 §4.5 |
 | ELF（动态库） | 内核不加载 DT_NEEDED 库（由用户态解释器完成）；`dlopen` 复杂场景待进一步覆盖 |
-| mm | 用户可捕获的 `SIGBUS` 文件后备故障信号处理器；用户页执行禁止（NX）；通用读写页缓存与换出 |
+| mm | 用户页执行禁止（NX）；换出（swap） |
 | fs | FAT `getdents`/重命名/符号链接；Ext4 外部 xattr 持久化与异常断电后自动日志重放 |
 
 **待修缺陷**：行为与 Linux 不同，并经手册页或 Linux 6.12 源码确认属于错误。
@@ -624,7 +624,7 @@ msync 按相交 VMA 的文件偏移选择缓存页，再同步 Ext4 后端，失
 
 getrlimit/setrlimit/prlimit64 支持全部 16 项 `RLIMIT_*`（0..=15）及跨进程查询修改（同属主或 `CAP_SYS_RESOURCE` 授权），限额随 fork 复制并跨 exec 保留；除已有的 `DATA`/`STACK`/`MEMLOCK`/`AS`/`NOFILE`/`SIGPENDING`/`MSGQUEUE` 外，同时运行时强制执行 `CPU`（`SIGXCPU`/`SIGKILL`）、`FSIZE`（`EFBIG` + `SIGXFSZ`）、`NPROC`（`EAGAIN`）、`LOCKS`（`ENOLCK`）、`NICE` 与 `RTPRIO` 约束。
 
-文件映射持有 inode；fork 复制已驻留私有页，共享页保持别名。mremap 增加的页按首次访问时的文件长度与内容填充。截断撤销超出新长度的驻留页，清除最后一页被截的字节。整页超出 EOF 和后端 I/O 失败分别产生 BUS_ADRERR 和 BUS_OBJERR；缺页内存不足终止当前任务（wait4 状态 9）。文件后备故障按默认 SIGBUS 退出，wait4 可见相应状态，尚无可捕获的用户信号处理器。存储分支原有 `tests/fs_truncate.rs::mappings` 断言存活映射下返回 EOPNOTSUPP。
+文件映射持有 inode；fork 复制已驻留私有页，共享页保持别名。mremap 增加的页按首次访问时的文件长度与内容填充。截断撤销超出新长度的驻留页（含 `MAP_SHARED` 与 `MAP_PRIVATE`），清除最后一页被截的字节；缺页处理前先同步截断失效状态，整页超出 EOF 和后端 I/O 失败分别以 `BUS_ADRERR`（2）和 `BUS_OBJERR`（3）携带故障 `si_addr` 经线程定向 `force_signal` 投递可捕获的 `SIGBUS`（用户注册 `SA_SIGINFO` 处理器可通过 `siglongjmp` 恢复，未安装处理器或阻塞同期故障时按默认 `SIGBUS` 终止）；缺页内存不足终止当前任务（wait4 状态 9）。存储分支原有 `tests/fs_truncate.rs::mappings` 断言存活映射下返回 EOPNOTSUPP。
 
 ### 原版 LTP 所需的跨模块接口
 

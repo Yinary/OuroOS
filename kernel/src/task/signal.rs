@@ -882,8 +882,9 @@ pub fn send_signal(target: Pid, sig: u8, slot: SigInfoSlot) -> Result<(), Errno>
     Ok(())
 }
 
-/// force 语义的信号产生入口：重置 IGN 处置并解蔽后入队，
-/// 同步信号因此不可屏蔽或忽略。
+/// force 语义的同步故障信号产生入口：若目标线程已屏蔽该信号或进程处置为 `SIG_IGN`，
+/// 按 POSIX/Linux `force_sig_fault` 将处置重置为 `SIG_DFL` 并解除屏蔽，防止同步硬件异常陷入死循环；
+/// 同时直接投递至触发故障的目标线程自身挂起队列（多线程下不被其他线程抢走）。
 /// 调用方不得持 REGISTRY 锁。
 pub fn force_signal(target: Pid, sig: u8, slot: SigInfoSlot) {
     let mut locked = REGISTRY.lock();
@@ -897,19 +898,25 @@ pub fn force_signal(target: Pid, sig: u8, slot: SigInfoSlot) {
     super::deliver_jobctl_side_effects(reg, index, sig);
     let mut one: SignalSet = 0;
     one.add(sig);
-    let blocked = match reg.threads.iter_mut().find(|t| t.tid == target) {
-        Some(thread) => {
-            thread.signal.unblock(one);
-            thread.signal.blocked()
+    let mut was_blocked = false;
+    let mut queued_to_thread = false;
+    if let Some(thread) = reg.threads.iter_mut().find(|t| t.tid == target) {
+        was_blocked = thread.signal.blocked().has(sig);
+        thread.signal.unblock(one);
+        if thread.signal.try_queue(sig, slot).is_ok() {
+            queued_to_thread = true;
         }
-        None => 0,
-    };
+    }
     let rec = &mut reg.records[index];
-    if rec.signal.disposition(sig).handler == SIG_IGN {
+    if was_blocked || rec.signal.disposition(sig).handler == SIG_IGN {
         rec.signal
             .set_disposition(sig, SignalDisposition::default());
     }
-    rec.signal.generate(sig, slot, blocked);
+    if !queued_to_thread {
+        rec.signal.generate(sig, slot, 0);
+    } else {
+        super::sched::request_signal_wake();
+    }
 }
 
 impl Default for SignalGroup {
