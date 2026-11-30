@@ -4004,17 +4004,17 @@ fn sched_rr_get_interval(parent: Pid, pid_arg: usize, tp: usize) -> Result<usize
         return Err(Errno::Invalid);
     }
     let target = sched_target(parent, pid_arg)?;
+    let (policy, _) = super::sched::sched_of(target).ok_or(Errno::NoProcess)?;
     let reg = REGISTRY.lock();
-    if reg.thread(target).is_none() {
-        return Err(Errno::NoProcess);
-    }
     let space = reg
         .group(parent)
         .and_then(|r| r.space.as_ref())
         .ok_or(Errno::NoProcess)?
         .as_space();
     let mut data = [0u8; 16];
-    data[8..16].copy_from_slice(&(crate::config::TICK_MS * 1_000_000).to_ne_bytes());
+    if policy != super::sched::SCHED_FIFO {
+        data[8..16].copy_from_slice(&(crate::config::TICK_MS * 1_000_000).to_ne_bytes());
+    }
     crate::mm::user_access::copy_to_user(space, tp, &data).map_err(|_| Errno::Fault)?;
     Ok(0)
 }

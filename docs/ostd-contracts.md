@@ -167,7 +167,7 @@ polyhal-boot 仍走 crates.io。polyhal-trap 的补丁：#5 TrapType 直达、
 | 中断 | 任务时代内核态关中断；用户态与 idle 等待开；启动阶段（`IRQ::int_enable` 到 `task::run`）是例外，仅时钟到达 |
 | 抢占 | 只发生在用户态逃逸点；内核路径不可抢占，内核任务协作让出 |
 | 时钟 | 信号不丢失，挂起至少到调度边界送达；trap 回调不取锁 |
-| 时间片 | 固定 10 毫秒（TICK_MS=10）按时间计算；切入刷新 `slice_end`，到期轮转；等待中不占就绪队列。就绪表按调度策略选择：实时策略（SCHED_FIFO、SCHED_RR）高于普通策略（SCHED_OTHER、SCHED_BATCH），SCHED_IDLE 最低；实时策略之间优先级数值大者先运行，同等级按就绪先后轮转。就绪表出现等级更高的任务时，当前任务在回用户态前的调度检查点让出 |
+| 时间片 | 固定 10 毫秒（TICK_MS=10）按时间计算；等待中不占就绪队列。就绪表按调度策略选择：实时策略（SCHED_FIFO、SCHED_RR）高于普通策略（SCHED_OTHER、SCHED_BATCH），SCHED_IDLE 最低；实时策略之间优先级数值大者先运行。`SCHED_FIFO` 无时间片，运行至主动阻塞、`sched_yield` 让出或被更高等级任务抢占（被更高等级任务抢占时留在同优先级队首）；`SCHED_RR` 与普通策略切入刷新 `slice_end`，到期轮转至队尾。就绪表出现等级更高的任务时，当前任务在回用户态前的调度检查点让出 |
 | 定时器 | 拍每 TICK_MS 一次；当前任务的时间片终点与等待表里最早的到期时刻会提前触发时钟中断，到期者在随后的调度边界回到就绪表；中断处理不取锁，只记事件与重装定时器 |
 
 ### 3.3 数据模型
@@ -311,7 +311,7 @@ try_lock 失败即报告“持锁跨调度”。
 | waitid | 支持 P_ALL、P_PID、P_PGID 与 WEXITED、WNOHANG、WNOWAIT；infop 填 si_signo、si_code、si_pid、si_status 与 CPU 时间；未指定 WNOHANG 且无僵尸时挂起；无匹配孩子 ECHILD | WSTOPPED 与 WCONTINUED 接受但不产生事件；第五参数 rusage 不填；infop 为 NULL 时返回子进程 pid | 缺陷 4、5；未实现：停止与继续事件 |
 | getrusage | 支持 RUSAGE_SELF、RUSAGE_CHILDREN、RUSAGE_THREAD；ru_utime 与 ru_stime 取自任务记账，其余字段为 0 | 无 maxrss 与缺页统计；SIGCHLD 置 IGN 时自动收割的孩子，其时间仍计入 RUSAGE_CHILDREN | 缺陷 4 |
 | prctl | 支持 `PR_SET_PDEATHSIG`/`PR_GET_PDEATHSIG`（父进程退出时向直接存活子进程投递信号，`fork` 清零）、`PR_SET_DUMPABLE`/`PR_GET_DUMPABLE`、`PR_SET_KEEPCAPS`/`PR_GET_KEEPCAPS`、`PR_SET_NAME`/`PR_GET_NAME`（16 字节 NUL 结尾进程名，`exec` 同步基名）、`PR_CAPBSET_READ`、`PR_SET_TIMERSLACK`/`PR_GET_TIMERSLACK`、`PR_SET_CHILD_SUBREAPER`/`PR_GET_CHILD_SUBREAPER`（孤儿与僵尸优先过继最近存活 subreaper 祖先，`fork` 清零）与 `PR_SET_NO_NEW_PRIVS`/`PR_GET_NO_NEW_PRIVS`（置位不可撤销，`fork`/`exec` 继承） | 其余选项（如 seccomp、cap_ambient、TSC/FP 模式）返回 EINVAL | 未实现：seccomp 与其余 prctl 选项 |
-| sched_* 查询与亲和 | sched_setscheduler 与 sched_setparam 保存策略与优先级，并影响就绪表的选择：实时策略优先于普通策略，实时优先级数值大者先运行，SCHED_IDLE 最低；策略接受 SCHED_OTHER、SCHED_FIFO、SCHED_RR、SCHED_BATCH 与 SCHED_IDLE，实时策略的优先级限 1 到 99，其余策略必须为 0；fork、vfork 与 clone 产生的新任务继承创建者的策略、优先级与谦让值；sched_get_priority_max/min 对 SCHED_FIFO 与 SCHED_RR 返回 99/1，其余策略为 0；sched_rr_get_interval、sched_getaffinity 与 sched_setaffinity 支持按线程号查询并经调用方地址空间读写用户缓冲区；sched_rr_get_interval 返回一个时间片的长度；亲和掩码只含 0 号 CPU，sched_getaffinity 返回写入的字节数，sched_setaffinity 接受含 0 号 CPU 的掩码 | 普通策略的谦让值不参与选择（无 CFS 权重，仅保存并回读）；SCHED_FIFO 与 SCHED_RR 同样在时间片到期时轮转，FIFO 不续跑；无实时带宽限制；调度不读取亲和掩码 | 缺陷 7；未实现：谦让值不影响调度、实时带宽限制、亲和掩码 |
+| sched_* 查询与亲和 | sched_setscheduler 与 sched_setparam 保存策略与优先级，并影响就绪表的选择：实时策略优先于普通策略，实时优先级数值大者先运行，SCHED_IDLE 最低；`SCHED_FIFO` 无时间片，运行至主动阻塞、`sched_yield` 让出或被更高等级任务抢占（被抢占时留在同优先级队首），`SCHED_RR` 与普通策略按时间片到期轮转；策略接受 SCHED_OTHER、SCHED_FIFO、SCHED_RR、SCHED_BATCH 与 SCHED_IDLE，实时策略的优先级限 1 到 99，其余策略必须为 0；fork、vfork 与 clone 产生的新任务继承创建者的策略、优先级与谦让值；sched_get_priority_max/min 对 SCHED_FIFO 与 SCHED_RR 返回 99/1，其余策略为 0；sched_rr_get_interval、sched_getaffinity 与 sched_setaffinity 支持按线程号查询并经调用方地址空间读写用户缓冲区；sched_rr_get_interval 对 `SCHED_FIFO` 返回 0，对其余策略返回一个时间片的长度；亲和掩码只含 0 号 CPU，sched_getaffinity 返回写入的字节数，sched_setaffinity 接受含 0 号 CPU 的掩码 | 普通策略的谦让值不参与选择（无 CFS 权重，仅保存并回读）；无实时带宽限制；调度不读取亲和掩码 | 未实现：谦让值不影响调度、实时带宽限制、亲和掩码 |
 | 身份查询 | getpid 返回线程组号（tgid），同线程组内各线程一致；gettid 返回线程号；getuid、geteuid、getgid、getegid 取自进程记录里的凭证；getresuid 与 getresgid 写出真实、有效、保存的号；getgroups 返回补充组。`/proc/<pid>/stat` 的 pgrp 与 session、`/proc/<pid>/status` 的 Uid 与 Gid 取自同一来源，exec 的 AT_UID 等四项也取自凭证 | 语义兼容 | 无偏差 |
 | 凭证切换 | setuid、setgid、setreuid、setregid、setresuid、setresgid、setfsuid、setfsgid、setgroups 按 Linux 6.12 的 `kernel/sys.c` 实现；凭证、补充组与能力集（effective/permitted/inheritable）经 fork 继承、跨 exec 保留；capget(90)/capset(91) 维护真实进程能力集并按 `cap_emulate_setxuid` 随 UID 切换联动（支持 PR_SET_KEEPCAPS），sethostname/setdomainname、settimeofday/clock_settime、prlimit64 与 PR_CAPBSET_DROP/PR_SET_SECUREBITS 按对应能力位鉴权 | 不按凭证做文件访问、kill 等权限检查；带 setuid 位或 setgid 位的可执行文件不会在 exec 时改变凭证，AT_SECURE 恒为 0；无文件能力扩展属性与用户命名空间 | 未实现：文件/信号权限检查、setuid 位、文件能力与用户命名空间 |
 | clone | 进程 fork：退出信号必须 SIGCHLD，另接受 CLONE_CHILD_CLEARTID 与 CLONE_CHILD_SETTID；线程：退出信号必须为 0，必须同时带 CLONE_THREAD、CLONE_SIGHAND 与 CLONE_VM，另接受 CLONE_FS、CLONE_FILES、CLONE_SYSVSEM、CLONE_SETTLS 与三个 tid 标志，CLONE_DETACHED 按 Linux 忽略，其余组合返回 EINVAL；非零 stack 设置子 SP，CLONE_SETTLS 设置 TP | 不支持只共享部分资源的组合，例如共享文件表但不共享地址空间空间；无 CLONE_PARENT_SETTID | 未实现：部分共享组合、进程创建时的 CLONE_PARENT_SETTID |
@@ -413,7 +413,6 @@ FS 通过 `fs::mapping` 注册 MM 映射钩子：注册后，长度改变先由 
 | 缺陷 4 | §4.3 wait4、waitid、getrusage | wait4 忽略 rusage，waitid 不填 rusage，maxrss 与缺页统计恒为 0 | wait4(2)、waitid(2)：rusage 非空时填入资源用量；getrusage(2)：ru_maxrss 是最大常驻集大小 |
 | 缺陷 5 | §4.3 waitid | infop 为 NULL 时返回子进程号 | Linux 6.12 `kernel/exit.c` 的 `sys_waitid`：infop 为 NULL 时返回 0 |
 | 缺陷 6 | §4.3 pipe | 阻塞写超过一个分块时，管道写满就返回已写入的长度 | pipe(7)：没有设 O_NONBLOCK 时，write 阻塞到 n 字节全部写完 |
-| 缺陷 7 | §4.3 sched_* | SCHED_FIFO 线程时间片到期后与同级线程轮转 | sched(7)：SCHED_FIFO 没有时间片，线程运行到阻塞或被更高优先级抢占 |
 | 缺陷 8 | §4.3 statfs/fstatfs | 管道和控制台上返回 EOPNOTSUPP | statfs(2)：fstatfs 在管道上自 Linux 3.1 之后正常返回 |
 | 缺陷 9 | §4.5 sigpending | sigsetsize 只接受 8 | Linux 6.12 `kernel/signal.c` 的 `sys_rt_sigpending`：大于 8 才返回 EINVAL |
 | 缺陷 11 | §4.5 sa_flags | SA_NOCLDSTOP 只保存不执行 | sigaction(2)：子进程停止/继续状态机未实现（SA_NODEFER 与 SA_RESETHAND 已修复） |

@@ -102,8 +102,10 @@ pub struct Task {
     /// 调试与日志用名。
     pub(super) name: &'static str,
     /// 本时间片的终点；由调度器在切入（promote）时刷新，
-    /// 用户任务回用户态前比较当前时间与它决定让出。
+    /// 有时间片策略的用户任务回用户态前比较当前时间与它决定让出。
     pub(super) slice_end: core::time::Duration,
+    /// 是否为用户任务（内核任务协作让出，不设用户时间片定时器）。
+    pub(super) is_user: bool,
     /// 调度策略：0 其他、1 先进先出、2 轮转、3 批处理、5 空闲。
     pub(super) policy: u8,
     /// 实时策略的优先级 1 到 99；普通策略为 0。
@@ -146,6 +148,7 @@ impl Task {
             tgid,
             name,
             slice_end: core::time::Duration::ZERO,
+            is_user: false,
             policy: 0,
             priority: 0,
             nice: 0,
@@ -176,6 +179,7 @@ impl Task {
             tgid,
             name,
             slice_end: core::time::Duration::ZERO,
+            is_user: true,
             policy: 0,
             priority: 0,
             nice: 0,

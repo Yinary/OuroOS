@@ -146,51 +146,103 @@ pub(super) fn take_body() -> TaskBody {
         .expect("task body already taken")
 }
 
+/// 调度策略常量（与 UAPI 一致）。
+pub(super) const SCHED_FIFO: u8 = 1;
+const SCHED_RR: u8 = 2;
+const SCHED_IDLE: u8 = 5;
+
 /// 每个时间片的长度。
 const SLICE: core::time::Duration = core::time::Duration::from_millis(crate::config::TICK_MS);
 
-/// 回用户态前的调度检查：时钟中断之后把到期的等待者搬回就绪表；
-/// 有任务因此就绪、就绪表出现等级更高的任务，或当前任务的时间片用尽时让出。
+/// 策略是否受时间片轮转约束：SCHED_FIFO 无时间片，运行至阻塞、主动让出或被更高等级任务抢占。
+#[inline]
+fn has_timeslice(policy: u8) -> bool {
+    policy != SCHED_FIFO
+}
+
+/// 刷新当前运行任务的时间片终点与定时器登记。
+fn refresh_current_slice(task: &mut Task, now: core::time::Duration) {
+    if task.is_user && has_timeslice(task.policy) {
+        let slice_end = now + SLICE;
+        task.slice_end = slice_end;
+        timer::set_slice_end(Some(slice_end));
+    } else {
+        task.slice_end = core::time::Duration::MAX;
+        timer::set_slice_end(None);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResumeAction {
+    Continue,
+    /// 时间片到期或普通策略唤醒让出：当前任务入就绪队列队尾。
+    Rotate,
+    /// 被严格更高等级任务抢占：当前任务留在同级队首。
+    Preempt,
+}
+
+/// 回用户态前的调度检查：消费异步唤醒并把到期的等待者搬回就绪表；
+/// 就绪表出现更高等级任务时抢占（当前任务留在队首），
+/// 有时间片策略在时间片用尽或普通策略有新就绪任务时轮转到队尾。
+/// SCHED_FIFO 任务不因时间片或同/低等级唤醒让出。
 pub fn resume_check() {
-    let yield_cpu = {
+    sync::assert_no_held("resume_check");
+    let action = {
         let mut slot = SCHED.lock();
         let s = slot.as_mut().expect("scheduler not initialized");
         let now = monotonic();
+        let before = s.ready.len();
+        if has_pending_wake() {
+            s.drain_wake_requests();
+        }
         let events = timer::events();
-        let woke = if s.last_timer_event != events {
+        if s.last_timer_event != events {
             s.last_timer_event = events;
-            let before = s.ready.len();
             s.wake_expired();
-            s.ready.len() > before
-        } else {
-            false
+        }
+        let woke = s.ready.len() > before;
+        let outranked = match s.current.as_ref() {
+            Some(cur) => s.ready.iter().any(|task| rank(task) > rank(cur)),
+            None => false,
         };
-        let expired = if let Some(task) = s.current.as_mut() {
-            if now >= task.slice_end {
+        let (fifo, rt, expired) = if let Some(task) = s.current.as_mut() {
+            let is_fifo = !has_timeslice(task.policy);
+            let is_rt = rank(task).0 >= 2;
+            let exp = if is_fifo {
+                false
+            } else if now >= task.slice_end {
                 if s.ready.is_empty() && !has_pending_wake() {
                     // 无其他就绪任务与待消费唤醒时直接续期时间片，避免空转切回自身。
-                    let slice_end = now + SLICE;
-                    task.slice_end = slice_end;
-                    let timed = matches!(task.body, Some(TaskBody::User { .. }));
-                    timer::set_slice_end(timed.then_some(slice_end));
+                    refresh_current_slice(task, now);
                     false
                 } else {
                     true
                 }
             } else {
                 false
-            }
+            };
+            (is_fifo, is_rt, exp)
         } else {
-            false
+            (false, false, false)
         };
-        let outranked = match s.current.as_ref() {
-            Some(cur) => s.ready.iter().any(|task| rank(task) > rank(cur)),
-            None => false,
-        };
-        expired || woke || outranked
+        if outranked {
+            if expired {
+                ResumeAction::Rotate
+            } else {
+                ResumeAction::Preempt
+            }
+        } else if fifo {
+            ResumeAction::Continue
+        } else if expired || (woke && !rt) {
+            ResumeAction::Rotate
+        } else {
+            ResumeAction::Continue
+        }
     };
-    if yield_cpu {
-        yield_now();
+    match action {
+        ResumeAction::Continue => {}
+        ResumeAction::Rotate => yield_now(),
+        ResumeAction::Preempt => preempt_now(),
     }
 }
 
@@ -219,8 +271,8 @@ static SCHED: DebugMutex<Option<Scheduler>> = DebugMutex::new("SCHED", None);
 /// 空闲策略最低；实时策略之间比较优先级数值，其余策略数值为 0。
 fn rank(task: &Task) -> (i8, i32) {
     match task.policy {
-        1 | 2 => (2, task.priority),
-        5 => (0, 0),
+        SCHED_FIFO | SCHED_RR => (2, task.priority),
+        SCHED_IDLE => (0, 0),
         _ => (1, 0),
     }
 }
@@ -243,9 +295,8 @@ impl Scheduler {
     /// 返回其 KContext 地址（Box 保证稳定）。
     fn promote(&mut self, mut task: Box<Task>) -> *const KContext {
         task.state = TaskState::Running;
-        let slice_end = monotonic() + SLICE;
-        task.slice_end = slice_end;
-        let timed = matches!(task.body, Some(TaskBody::User { .. }));
+        let now = monotonic();
+        refresh_current_slice(&mut task, now);
         let pid = task.pid;
         let tgid = task.tgid;
         let ptr: *mut Task = &mut *task;
@@ -254,7 +305,6 @@ impl Scheduler {
         set_current(ptr);
         CURRENT_TGID.store(tgid, Ordering::Relaxed);
         sync::set_holder(pid);
-        timer::set_slice_end(timed.then_some(slice_end));
         context
     }
 
@@ -510,7 +560,11 @@ pub fn set_sched_attr(
         t.sched_dl = sched_dl;
     };
     if let Some(task) = s.current.as_mut().filter(|t| t.pid == pid) {
+        let old_policy = task.policy;
         apply(task);
+        if old_policy != policy {
+            refresh_current_slice(task, monotonic());
+        }
         return true;
     }
     if let Some(task) = s.ready.iter_mut().find(|t| t.pid == pid) {
@@ -538,8 +592,12 @@ pub fn set_sched(pid: Pid, policy: u8, priority: i32) -> bool {
         return false;
     };
     if let Some(task) = s.current.as_mut().filter(|t| t.pid == pid) {
+        let old_policy = task.policy;
         task.policy = policy;
         task.priority = priority;
+        if old_policy != policy {
+            refresh_current_slice(task, monotonic());
+        }
         return true;
     }
     if let Some(task) = s.ready.iter_mut().find(|t| t.pid == pid) {
@@ -594,19 +652,33 @@ pub(super) fn enqueue(task: Box<Task>) {
         .push_back(task);
 }
 
-/// 当前任务主动让出：回就绪队列队尾，切到队首（只有自己时切回自己）。
+/// 当前任务主动让出：回就绪队列队尾，切到最高等级就绪任务（只有自己时切回自己）。
 /// 切换前统一消费事件唤醒与到期扫描。
 pub fn yield_now() {
-    sync::assert_no_held("yield_now");
+    reschedule(false);
+}
+
+/// 当前任务被更高等级任务抢占：留在就绪队列队首以保持同级先后次序，切到更高等级任务。
+fn preempt_now() {
+    reschedule(true);
+}
+
+/// 让出当前任务并选择下一个运行任务；`to_front` 决定当前任务回到队首（抢占）或队尾（轮转/主动让出）。
+fn reschedule(to_front: bool) {
+    sync::assert_no_held("reschedule");
     let cur_ptr = current_ptr();
     let (from, to) = {
         let mut slot = SCHED.lock();
         let s = slot.as_mut().expect("scheduler not initialized");
-        let mut cur = s.current.take().expect("yield without current task");
+        let mut cur = s.current.take().expect("reschedule without current task");
         let from = cur.context_ptr();
         debug_assert_eq!(cur_ptr, &mut *cur as *mut Task);
         cur.state = TaskState::Ready;
-        s.ready.push_back(cur);
+        if to_front {
+            s.ready.push_front(cur);
+        } else {
+            s.ready.push_back(cur);
+        }
         s.drain_wake_requests();
         s.wake_expired();
         let next = s
