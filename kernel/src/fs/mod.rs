@@ -640,8 +640,26 @@ pub fn stat(ino: u32) -> Result<(u16, u64, u16, u64), Errno> {
     }
 }
 
-/// 查询 inode 所属卷的容量；失败返回对应后端错误。
+/// 合成虚拟文件系统统计快照（仅填充魔数、页大小与有效标志）。
+pub(crate) fn simple_filesystem_stats(magic: u64) -> FileSystemStats {
+    FileSystemStats {
+        kind: magic,
+        block_size: 4096,
+        blocks: 0,
+        free_blocks: 0,
+        available_blocks: 0,
+        files: 0,
+        free_files: 0,
+        id: 0,
+        flags: 0x20,
+    }
+}
+
+/// 查询 inode 所属卷的容量；虚拟节点返回对应虚拟文件系统统计，失败返回后端错误。
 pub(crate) fn filesystem_stats(ino: u32) -> Result<FileSystemStats, Errno> {
+    if let Some(magic) = procfs::virtual_fs_magic(ino) {
+        return Ok(simple_filesystem_stats(magic));
+    }
     if memfd::is_memfd_ino(ino) {
         let (total, free) = crate::mm::frame::stats();
         return Ok(FileSystemStats {

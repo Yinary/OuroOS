@@ -109,6 +109,18 @@ pub(crate) fn is_virtual_ino(ino: u32) -> bool {
     ino >= BOOT_CONFIG || pid_ino_parts(ino).is_some()
 }
 
+/// 返回虚拟节点对应的文件系统魔数（`/dev/*` 与 `/boot/*` 为 TMPFS_MAGIC，`/proc/*` 为 PROC_SUPER_MAGIC）。
+pub(super) fn virtual_fs_magic(ino: u32) -> Option<u64> {
+    if !is_virtual_ino(ino) {
+        return None;
+    }
+    match ino {
+        DEVDIR | MISC_DIR | DEVNULL | DEVZERO | DEVURANDOM | DEVRANDOM | RTC | DEVBLK
+        | BOOT_DIR | BOOT_CONFIG => Some(0x0102_1994),
+        _ => Some(0x9fa0),
+    }
+}
+
 /// `/boot/config-6.1.0-OuroOS`：如实声明本内核已启用的能力项。
 pub(super) fn kernel_config() -> &'static str {
     "CONFIG_64BIT=y\n\
