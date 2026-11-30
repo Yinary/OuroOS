@@ -549,7 +549,7 @@ IGN 或 DFL 且默认动作属 Ign/Cont 静默丢弃。同步（硬件）信号�
 | 项 | 现状 / 计划 |
 |---|---|
 | inode 与挂载身份 | 已收口基础架构（`vfs/inode-identity`）：`fs/vfs.rs` 静态划分互不相交句柄区间（修复 ext2/memfd 重叠与 FAT/procfs 高位碰撞）、统一 `VfsInodeId(dev, ino)` 与集中式挂载表；FAT 卸载先刷盘再移除挂载记录以支持失败重试 |
-| 路径与文件操作 | 状态查询已有链接与尾斜杠处理，open/exec 尚未统一；rename 目前保护在用目录并仅支持普通移动与 NOREPLACE；link/symlink、已删目录的相对路径及完整身份权限检查等缺口见 §4 |
+| 路径与文件操作 | 已统一路径解析（`vfs/path-resolution`）：`openat`/`openat2`/`execve`/`execveat` 统一走带凭证目录搜索权限校验的 `resolve_entry_with_credentials`/`resolve_with_credentials`（支持 40 层符号链接、尾斜杠 `ENOTDIR`/`EISDIR` 校验）；优先解析 `/proc/<self\|pid>/{exe,cwd,root,fd/<N>,fdinfo/<N>}` 魔法链接并校验 `memfd` 写封存；rename 扩展见下步 |
 | FAT 接口 | 无目录遍历与时间字段，每次 read/write/stat 按路径重开，打开后 unlink 返回 EBUSY；需补齐统一接口 |
 | 共享页修改跟踪与写回 | 无脏状态，未修改页与只读映射也会尝试写回；只读 Ext4 根卷写回被拒绝并记日志。需 MM 提供修改跟踪，FS 保留失败数据并支持重试 |
 | 共享页一致性失败 | `coherent` 的页内访问失败只记日志并跳过更新；最后释放时写回失败仍释放页。需明确错误传播、数据持有者和恢复策略 |

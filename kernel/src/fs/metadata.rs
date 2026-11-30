@@ -81,6 +81,27 @@ impl Metadata {
         self.check_access(AccessIdentity::filesystem(credentials), required)
     }
 
+    /// 按调用者凭证校验打开文件所需的读/写权限位（遵循 `CAP_DAC_OVERRIDE` / `CAP_DAC_READ_SEARCH`）。
+    pub(crate) fn check_open_access(
+        &self,
+        credentials: &crate::task::Credentials,
+        acc_mode: usize,
+    ) -> Result<(), Errno> {
+        let required: u16 = match acc_mode & 3 {
+            0 => 4,
+            1 => 2,
+            2 => 6,
+            _ => return Err(Errno::Invalid),
+        };
+        if credentials.has_cap(crate::task::CAP_DAC_OVERRIDE) {
+            return Ok(());
+        }
+        if required == 4 && credentials.has_cap(crate::task::CAP_DAC_READ_SEARCH) {
+            return Ok(());
+        }
+        self.check_access(AccessIdentity::filesystem(credentials), required)
+    }
+
     /// 检查读、写、执行权限位；任一请求位未获授权时返回 EACCES。
     pub(super) fn check_access(
         &self,
@@ -223,6 +244,24 @@ pub(super) fn resolve_entry(
     resolve_entry_from("/", path, follow, allow_create, None)
 }
 
+/// 按调用者凭证解析路径（检查沿途目录搜索权限）；allow_create 允许末项不存在。
+pub(super) fn resolve_entry_with_credentials(
+    base: &str,
+    path: &str,
+    follow: bool,
+    allow_create: bool,
+    credentials: &crate::task::Credentials,
+) -> Result<(String, ResolvedEntry), Errno> {
+    let identity = if credentials.has_cap(crate::task::CAP_DAC_OVERRIDE)
+        || credentials.has_cap(crate::task::CAP_DAC_READ_SEARCH)
+    {
+        None
+    } else {
+        Some(AccessIdentity::filesystem(credentials))
+    };
+    resolve_entry_from(base, path, follow, allow_create, identity)
+}
+
 /// 从给定目录解析路径，并按调用者凭证检查沿途目录的搜索权限。
 pub(super) fn resolve_with_credentials(
     base: &str,
@@ -230,7 +269,16 @@ pub(super) fn resolve_with_credentials(
     follow: bool,
     credentials: &crate::task::Credentials,
 ) -> Result<(String, Metadata), Errno> {
-    resolve_with_identity(base, path, follow, AccessIdentity::filesystem(credentials))
+    if credentials.has_cap(crate::task::CAP_DAC_OVERRIDE)
+        || credentials.has_cap(crate::task::CAP_DAC_READ_SEARCH)
+    {
+        match resolve_entry_from(base, path, follow, false, None)? {
+            (path, ResolvedEntry::Existing(info)) => Ok((path, info)),
+            (_, ResolvedEntry::Missing { .. }) => Err(Errno::NoEntry),
+        }
+    } else {
+        resolve_with_identity(base, path, follow, AccessIdentity::filesystem(credentials))
+    }
 }
 
 /// 按指定身份解析路径；沿途目录必须授予搜索权限。
@@ -304,6 +352,9 @@ fn resolve_entry_from(
                                 parent: info.inode_handle(),
                             },
                         ));
+                    }
+                    Err(Errno::NoEntry) if allow_create && suffix.bytes().all(|b| b == b'/') => {
+                        return Err(Errno::IsDir);
                     }
                     Err(e) => return Err(e),
                 };

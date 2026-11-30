@@ -808,14 +808,22 @@ impl Context {
         input: &str,
         follow: bool,
         allow_create: bool,
+        credentials: Option<&crate::task::Credentials>,
     ) -> Result<(String, fs::ResolvedEntry), Errno> {
         if input.is_empty() {
             return Err(Errno::NoEntry);
         }
-        if input.starts_with('/') {
-            fs::metadata::resolve_entry(input, follow, allow_create)
+        let target = if input.starts_with('/') {
+            None
         } else {
-            fs::metadata::resolve_entry(&self.absolute_path(dir, input)?, follow, allow_create)
+            Some(self.absolute_path(dir, input)?)
+        };
+        let path = target.as_deref().unwrap_or(input);
+        match credentials {
+            Some(creds) => {
+                fs::metadata::resolve_entry_with_credentials("/", path, follow, allow_create, creds)
+            }
+            None => fs::metadata::resolve_entry(path, follow, allow_create),
         }
     }
 
@@ -3939,20 +3947,60 @@ pub fn open_executable_at(
         let file = open_executable_inode(ino, credentials)?;
         return Ok((file, resolved_path));
     }
-    // /proc/self/exe 指向当前进程的可执行文件（proc(5)）。
-    let redirected;
-    let effective = if path == "/proc/self/exe" {
-        if ctx.exe_path.is_empty() {
-            return Err(Errno::NoEntry);
+    // 统一处理 /proc/self/{exe,cwd,root,fd/<N>} 魔法链接（proc(5)）。
+    let mut joined = ctx.join_raw(dirfd, path)?;
+    if let Some(rest) = joined.strip_prefix("/proc/self/") {
+        if rest == "exe" {
+            if ctx.exe_path.is_empty() {
+                return Err(Errno::NoEntry);
+            }
+            joined = string(&ctx.exe_path)?;
+        } else if rest == "cwd" || rest.starts_with("cwd/") {
+            let cwd = ctx.cwd()?;
+            let tail = rest.strip_prefix("cwd").unwrap_or("");
+            joined = if tail.is_empty() {
+                cwd
+            } else {
+                let mut combined = string(&cwd)?;
+                if combined == "/" {
+                    combined.truncate(0);
+                }
+                combined.try_reserve(tail.len()).map_err(|_| Errno::NoMem)?;
+                combined.push_str(tail);
+                combined
+            };
+        } else if rest == "root" || rest.starts_with("root/") {
+            let tail = rest.strip_prefix("root").unwrap_or("");
+            joined = if tail.is_empty() {
+                string("/")?
+            } else {
+                string(tail)?
+            };
+        } else if let Some(fd_str) = rest.strip_prefix("fd/") {
+            if !fd_str.is_empty() && fd_str.bytes().all(|b| b.is_ascii_digit()) {
+                let target_fd: usize = fd_str.parse().map_err(|_| Errno::NoEntry)?;
+                let handle = ctx.get(target_fd).map_err(|_| Errno::NoEntry)?;
+                let (ino, saved_path) = {
+                    let f = handle.lock();
+                    match &f.kind {
+                        Kind::Inode {
+                            ino,
+                            path: saved,
+                            directory: None,
+                        } => (*ino, string(saved)?),
+                        _ => return Err(Errno::Access),
+                    }
+                };
+                let file = open_executable_inode(ino, credentials)?;
+                return Ok((file, saved_path));
+            }
         }
-        redirected = ctx.exe_path.clone();
-        &redirected
-    } else {
-        path
-    };
-    let joined = ctx.join_raw(dirfd, effective)?;
+    }
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
-    let (resolved, info) = fs::resolve(&joined, follow)?;
+    let (resolved, info) = match credentials {
+        Some(creds) => fs::metadata::resolve_with_credentials("/", &joined, follow, creds)?,
+        None => fs::resolve(&joined, follow)?,
+    };
     if info.mode & 0xf000 == 0xa000 {
         return Err(Errno::Loop);
     }

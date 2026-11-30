@@ -10,17 +10,20 @@ use crate::{
 };
 use alloc::{string::String, vec::Vec};
 
-/// 解析 `/proc/<self|current_tgid>/fdinfo/<fd>` 路径，返回 `<fd>` 数字串。
-fn parse_proc_fdinfo_path(path: &str, tgid: u32) -> Option<&str> {
+/// 解析 `/proc/<self|current_tgid>/<tail>`，返回 `<tail>`。
+fn parse_proc_self_tail(path: &str, tgid: u32) -> Option<&str> {
     let rest = path.strip_prefix("/proc/")?;
     let (pid_part, tail) = rest.split_once('/')?;
     let is_self = pid_part == "self"
         || (!pid_part.is_empty()
             && pid_part.bytes().all(|b| b.is_ascii_digit())
             && pid_part.parse::<u32>().ok() == Some(tgid));
-    if !is_self {
-        return None;
-    }
+    is_self.then_some(tail)
+}
+
+/// 解析 `/proc/<self|current_tgid>/fdinfo/<fd>` 路径，返回 `<fd>` 数字串。
+fn parse_proc_fdinfo_path(path: &str, tgid: u32) -> Option<&str> {
+    let tail = parse_proc_self_tail(path, tgid)?;
     let fd_str = tail.strip_prefix("fdinfo/")?;
     if fd_str.is_empty() || !fd_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -354,7 +357,107 @@ fn openat_common(
     if flags & 3 == 3 || flags & 0x10000 != 0 && create {
         return Err(Errno::Invalid);
     }
-    let (path, entry) = match ctx.open_path(dirfd, raw_input, !(nofollow || exclusive), create) {
+    // 优先处理 `/proc/<self|tgid>` 魔法链接与动态虚拟节点，避免提前落入常规路径查找返回 ENOENT。
+    if let Ok(lex_path) = ctx.join_raw(dirfd, raw_input) {
+        if let Some(tail) = parse_proc_self_tail(&lex_path, tgid) {
+            if tail == "fd" {
+                return ctx.open_proc_fd_dir(flags, flags & 0x80000 != 0);
+            }
+            if let Some(fd_str) = tail.strip_prefix("fd/") {
+                if !fd_str.is_empty() && fd_str.bytes().all(|b| b.is_ascii_digit()) {
+                    if nofollow && !path_only {
+                        return Err(Errno::Loop);
+                    }
+                    let src_fd: usize = fd_str.parse().map_err(|_| Errno::NoEntry)?;
+                    return ctx.reopen_fd(src_fd, flags, flags & 0x80000 != 0);
+                }
+                return Err(Errno::NoEntry);
+            }
+            if let Some(fd_str) = tail.strip_prefix("fdinfo/") {
+                if !fd_str.is_empty() && fd_str.bytes().all(|b| b.is_ascii_digit()) {
+                    let target_fd: usize = fd_str.parse().map_err(|_| Errno::NoEntry)?;
+                    let text = ctx.format_fdinfo(target_fd)?;
+                    return ctx.open_proc_text(
+                        fs::procfs::SELF_FD_DIR,
+                        text,
+                        flags,
+                        flags & 0x80000 != 0,
+                    );
+                }
+                return Err(Errno::NoEntry);
+            }
+            if tail == "exe" {
+                if nofollow && !path_only {
+                    return Err(Errno::Loop);
+                }
+                let target = {
+                    let s = ctx.exe_path()?;
+                    let mut owned = String::new();
+                    owned.try_reserve(s.len()).map_err(|_| Errno::NoMem)?;
+                    owned.push_str(s);
+                    owned
+                };
+                return openat_common(
+                    ctx,
+                    space,
+                    (-100isize) as usize,
+                    &target,
+                    open_flags,
+                    open_mode,
+                    tgid,
+                    credentials,
+                );
+            }
+            if tail == "root" || tail.starts_with("root/") {
+                let sub = tail.strip_prefix("root").unwrap_or("");
+                if sub.is_empty() && nofollow && !path_only {
+                    return Err(Errno::Loop);
+                }
+                let target = if sub.is_empty() { "/" } else { sub };
+                return openat_common(
+                    ctx,
+                    space,
+                    (-100isize) as usize,
+                    target,
+                    open_flags,
+                    open_mode,
+                    tgid,
+                    credentials,
+                );
+            }
+            if tail == "cwd" || tail.starts_with("cwd/") {
+                let sub = tail.strip_prefix("cwd").unwrap_or("");
+                if sub.is_empty() && nofollow && !path_only {
+                    return Err(Errno::Loop);
+                }
+                let mut target = ctx.cwd()?;
+                if !sub.is_empty() {
+                    if target == "/" {
+                        target.truncate(0);
+                    }
+                    target.try_reserve(sub.len()).map_err(|_| Errno::NoMem)?;
+                    target.push_str(sub);
+                }
+                return openat_common(
+                    ctx,
+                    space,
+                    (-100isize) as usize,
+                    &target,
+                    open_flags,
+                    open_mode,
+                    tgid,
+                    credentials,
+                );
+            }
+        }
+    }
+    let (path, entry) = match ctx.open_path(
+        dirfd,
+        raw_input,
+        !(nofollow || exclusive),
+        create,
+        Some(credentials),
+    ) {
         Ok((path, entry)) => (path, Some(entry)),
         Err(Errno::NoDevice) if !fs::mounted() => (ctx.path(dirfd, raw_input)?, None),
         Err(e) => return Err(e),
@@ -506,8 +609,26 @@ fn openat_common(
         return Err(Errno::NoDevice);
     }
     let (ino, mode) = match entry.ok_or(Errno::NoDevice)? {
-        fs::ResolvedEntry::Existing(info) => (info.inode_handle(), info.mode),
+        fs::ResolvedEntry::Existing(info) => {
+            if !path_only {
+                const O_NOATIME: usize = 0x40000;
+                const CAP_FOWNER: u32 = 3;
+                if flags & O_NOATIME != 0
+                    && credentials.fsuid != info.uid
+                    && !credentials.has_cap(CAP_FOWNER)
+                {
+                    return Err(Errno::Perm);
+                }
+                if info.mode & 0xf000 != 0x4000 || (flags & 3 == 0 && !create) {
+                    info.check_open_access(credentials, flags)?;
+                }
+            }
+            (info.inode_handle(), info.mode)
+        }
         fs::ResolvedEntry::Missing { parent } => {
+            if !credentials.has_cap(crate::task::CAP_DAC_OVERRIDE) {
+                fs::metadata(parent)?.check_open_access(credentials, 1)?;
+            }
             let name = path.rsplit('/').next().ok_or(Errno::NoEntry)?;
             let mode = 0x8000 | ctx.creation_mode(open_mode);
             let owner = (credentials.fsuid, credentials.fsgid);
