@@ -58,6 +58,7 @@ pub const CAP_SETPCAP: u32 = 8;
 pub const CAP_IPC_LOCK: u32 = 14;
 pub const CAP_IPC_OWNER: u32 = 15;
 pub const CAP_SYS_ADMIN: u32 = 21;
+pub const CAP_SYS_NICE: u32 = 23;
 pub const CAP_SYS_RESOURCE: u32 = 24;
 pub const CAP_SYS_TIME: u32 = 25;
 pub const CAP_WAKE_ALARM: u32 = 35;
@@ -331,8 +332,10 @@ pub struct ProcessRecord {
     pub posix_timers: Vec<posix_timer::PosixTimer>,
     /// 下一个待分配的 POSIX 定时器 ID（timer_t，非负递增）。
     pub next_timer_id: i32,
-    /// 16 项 POSIX 资源限额（DATA/STACK/MEMLOCK/AS 与 space 同步，NOFILE 与 fs 同步）。
+    /// 16 项 POSIX 资源限额（DATA/STACK/MEMLOCK/AS 与 space 同步，NOFILE/FSIZE/LOCKS 与 fs 同步）。
     pub rlimits: [[u64; 2]; RLIM_NLIMITS],
+    /// 上一次因超 `RLIMIT_CPU` 软限额发送 `SIGXCPU` 时的累计整秒（u64::MAX 表示尚未发送）。
+    pub rlimit_cpu_last_sig_sec: u64,
     /// PR_SET_DUMPABLE / PR_GET_DUMPABLE（0=不可转储，1=可转储；fork 继承，exec 重置为 1）。
     pub dumpable: u8,
     /// PR_SET_KEEPCAPS / PR_GET_KEEPCAPS（fork 继承，exec 清零）。
@@ -588,6 +591,18 @@ impl Registry {
         self.threads.retain(|t| t.tgid != tgid);
     }
 
+    /// 统计当前归属 `ruid` 的存活任务（进程与线程）总数，供 `RLIMIT_NPROC` 校验。
+    pub(super) fn count_tasks_for_ruid(&self, ruid: u32) -> usize {
+        let mut count = 0usize;
+        for r in &self.records {
+            if r.exit.is_none() && r.creds.ruid == ruid {
+                let threads = self.threads.iter().filter(|t| t.tgid == r.pid).count();
+                count = count.saturating_add(threads.max(1));
+            }
+        }
+        count
+    }
+
     /// 统计目标线程组（组级 + 组内全部线程）当前已排队的信号实例总数（供 `RLIMIT_SIGPENDING` 限额校验）。
     pub(crate) fn group_pending_count(&self, tgid: Pid) -> usize {
         let group_n = self
@@ -698,8 +713,8 @@ impl ProcessLease {
         (space, fs, &mut self.pipe_write_done)
     }
 
-    /// 归还租借资源并在同一把短 `REGISTRY` 锁内同步管道写进度、统计快照与按需投递 `SIGPIPE`。
-    pub(crate) fn finish(mut self, pid: Pid, send_sigpipe: bool, sync_stats: bool) {
+    /// 归还租借资源并在同一把短 `REGISTRY` 锁内同步管道写进度、统计快照与按需投递信号（`SIGPIPE` / `SIGXFSZ`）。
+    pub(crate) fn finish(mut self, pid: Pid, send_signal: Option<u8>, sync_stats: bool) {
         let space = self.space.take();
         let fs = self.fs.take();
         let pipe_write_done = self.pipe_write_done;
@@ -717,9 +732,9 @@ impl ProcessLease {
             if let Some(f) = fs {
                 rec.fs = Some(f);
             }
-            if send_sigpipe {
+            if let Some(sig) = send_signal {
                 rec.signal.generate(
-                    signal::SIGPIPE,
+                    sig,
                     SigInfoSlot {
                         pid: self.tgid as u32,
                         ..Default::default()
@@ -1145,6 +1160,19 @@ fn recompute_next_itimer(reg: &Registry) {
                 let wake = now_mono.saturating_add(core::time::Duration::from_nanos(rem_ns));
                 min_ns = min_ns.min(wake.as_nanos().min(u64::MAX as u128) as u64);
             }
+            let [cpu_soft, cpu_hard] = r.rlimits[0];
+            if cpu_soft != u64::MAX || cpu_hard != u64::MAX {
+                let cpu_ns = r.user_ns.saturating_add(r.system_ns);
+                let next_sec = if r.rlimit_cpu_last_sig_sec == u64::MAX {
+                    cpu_soft.min(cpu_hard)
+                } else {
+                    r.rlimit_cpu_last_sig_sec.saturating_add(1).min(cpu_hard)
+                };
+                let target_ns = next_sec.saturating_mul(1_000_000_000);
+                let rem_ns = target_ns.saturating_sub(cpu_ns);
+                let wake = now_mono.saturating_add(core::time::Duration::from_nanos(rem_ns));
+                min_ns = min_ns.min(wake.as_nanos().min(u64::MAX as u128) as u64);
+            }
         }
         if !r.posix_timers.is_empty() {
             let cpu_ns = r.user_ns.saturating_add(r.system_ns);
@@ -1191,19 +1219,42 @@ pub(super) fn account_cpu_itimers(
     let Some(idx) = reg.group_index(pid) else {
         return false;
     };
-    if reg.records[idx].exit.is_some()
-        || (reg.records[idx].itimer_virtual.is_none() && reg.records[idx].itimer_prof.is_none())
-    {
+    if reg.records[idx].exit.is_some() {
+        return false;
+    }
+    let has_cpu_itimer =
+        reg.records[idx].itimer_virtual.is_some() || reg.records[idx].itimer_prof.is_some();
+    let [cpu_soft, cpu_hard] = reg.records[idx].rlimits[0];
+    let has_rlimit_cpu = cpu_soft != u64::MAX || cpu_hard != u64::MAX;
+    if !has_cpu_itimer && !has_rlimit_cpu {
         return false;
     }
     let tgid = reg.records[idx].pid;
     let virt_fired = advance_cpu_itimer(&mut reg.records[idx].itimer_virtual, user_delta_ns);
     let total_delta = user_delta_ns.saturating_add(sys_delta_ns);
     let prof_fired = advance_cpu_itimer(&mut reg.records[idx].itimer_prof, total_delta);
+    let mut cpu_sig: Option<u8> = None;
+    if has_rlimit_cpu {
+        let cpu_secs = reg.records[idx]
+            .user_ns
+            .saturating_add(reg.records[idx].system_ns)
+            / 1_000_000_000;
+        if cpu_hard != u64::MAX && cpu_secs >= cpu_hard {
+            cpu_sig = Some(signal::SIGKILL);
+        } else if cpu_soft != u64::MAX && cpu_secs >= cpu_soft {
+            let last = reg.records[idx].rlimit_cpu_last_sig_sec;
+            if last == u64::MAX || cpu_secs > last {
+                reg.records[idx].rlimit_cpu_last_sig_sec = cpu_secs;
+                cpu_sig = Some(signal::SIGXCPU);
+            }
+        }
+    }
     let mut need_refresh = false;
     for (fired, sig) in [
         (virt_fired, signal::SIGVTALRM),
         (prof_fired, signal::SIGPROF),
+        (cpu_sig == Some(signal::SIGXCPU), signal::SIGXCPU),
+        (cpu_sig == Some(signal::SIGKILL), signal::SIGKILL),
     ] {
         if !fired {
             continue;
@@ -1336,6 +1387,7 @@ mod registry {
             posix_timers: Vec::new(),
             next_timer_id: 0,
             rlimits: default_rlimits(),
+            rlimit_cpu_last_sig_sec: u64::MAX,
             dumpable: 1,
             keepcaps: false,
             child_subreaper: false,

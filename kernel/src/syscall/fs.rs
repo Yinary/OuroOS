@@ -92,7 +92,7 @@ pub fn dispatch(
             tid,
             tgid,
         ),
-        sysnr::FLOCK => flock_call(ctx, a[0] as u32 as usize, a[1] as u32),
+        sysnr::FLOCK => flock_call(ctx, a[0] as u32 as usize, a[1] as u32, tgid),
         sysnr::STATFS | sysnr::FSTATFS => statfs(nr, ctx, space, a, credentials),
         sysnr::DUP3 => {
             if a[2] & !0x80000 != 0 || a[0] == a[1] {
@@ -874,6 +874,9 @@ fn fallocate_call(ctx: &Context, a: [usize; 6]) -> Result<usize, Errno> {
         }
         f.inode()?
     };
+    if mode & FALLOC_FL_KEEP_SIZE == 0 && end > ctx.fsize_limit() {
+        return Err(Errno::FileTooBig);
+    }
 
     if fs::memfd::is_memfd_ino(ino) {
         fs::memfd::fallocate(ino, mode, offset as usize, len as usize)?;
@@ -1042,6 +1045,9 @@ fn truncate(
     let length = a[1] as i64;
     if length < 0 {
         return Err(Errno::Invalid);
+    }
+    if (length as u64) > ctx.fsize_limit() {
+        return Err(Errno::FileTooBig);
     }
     if nr == sysnr::TRUNCATE {
         let path = user_string(space, a[0])?;
@@ -1453,7 +1459,7 @@ fn readlinkat(ctx: &Context, space: &UserAddressSpace, a: [usize; 6]) -> Result<
 }
 
 /// Linux flock(2)：按打开文件描述（OFD）施加共享锁、独占锁或解锁。
-fn flock_call(ctx: &Context, fd: usize, operation: u32) -> Result<usize, Errno> {
+fn flock_call(ctx: &Context, fd: usize, operation: u32, tgid: u32) -> Result<usize, Errno> {
     let handle = ctx.get(fd)?;
     let (key, ofd_id, flags) = {
         let f = handle.lock();
@@ -1462,7 +1468,7 @@ fn flock_call(ctx: &Context, fd: usize, operation: u32) -> Result<usize, Errno> 
     if flags & 0x200000 != 0 {
         return Err(Errno::BadF);
     }
-    fs::locks::flock(key, ofd_id, operation)?;
+    fs::locks::flock(key, ofd_id, tgid, ctx.locks_limit(), operation)?;
     Ok(0)
 }
 
@@ -1619,7 +1625,17 @@ fn fcntl(
                 _ => return Err(Errno::Invalid),
             };
             let blocking = matches!(command, F_SETLKW | F_OFD_SETLKW);
-            fs::locks::set_record_lock(key, owner, tid, exclusive, start, end, blocking)?;
+            fs::locks::set_record_lock(
+                key,
+                owner,
+                tgid,
+                ctx.locks_limit(),
+                tid,
+                exclusive,
+                start,
+                end,
+                blocking,
+            )?;
             Ok(0)
         }
         _ => Err(Errno::Invalid),
@@ -1804,6 +1820,7 @@ fn rw(
         return Err(Errno::NotSupported);
     }
     let force_append = !reading && v2 && (rwf_flags & RWF_APPEND != 0);
+    let fsize_limit = ctx.fsize_limit();
     let res = if vector {
         let buffers = import_iov(space, a[1], a[2])?;
         transfer(
@@ -1813,6 +1830,7 @@ fn rw(
             reading,
             offset,
             force_append,
+            fsize_limit,
             pipe_write_done,
             sigpipe,
         )
@@ -1825,6 +1843,7 @@ fn rw(
             reading,
             offset,
             force_append,
+            fsize_limit,
             pipe_write_done,
             sigpipe,
         )
@@ -1887,6 +1906,7 @@ fn transfer(
     reading: bool,
     position: Option<usize>,
     force_append: bool,
+    fsize_limit: u64,
     pipe_write_done: &mut usize,
     sigpipe: &mut bool,
 ) -> Result<usize, Errno> {
@@ -1907,6 +1927,7 @@ fn transfer(
             reading,
             position,
             force_append,
+            fsize_limit,
             pipe_write_done,
             sigpipe,
             &mut stack_buf[..total],
@@ -1922,6 +1943,7 @@ fn transfer(
         reading,
         position,
         force_append,
+        fsize_limit,
         pipe_write_done,
         sigpipe,
         &mut scratch.0[..cap],
@@ -1937,6 +1959,7 @@ fn transfer_with_buf(
     reading: bool,
     mut position: Option<usize>,
     force_append: bool,
+    fsize_limit: u64,
     pipe_write_done: &mut usize,
     sigpipe: &mut bool,
     chunk: &mut [u8],
@@ -1988,14 +2011,19 @@ fn transfer_with_buf(
                 })?;
                 if force_append {
                     if position.is_some() {
-                        file.write_append_at(&chunk[..copied], done == 0)
+                        file.write_append_at(&chunk[..copied], done == 0, fsize_limit)
                     } else {
-                        file.write_append_chunk(&chunk[..copied], done == 0, atomic_pipe)
+                        file.write_append_chunk(
+                            &chunk[..copied],
+                            done == 0,
+                            atomic_pipe,
+                            fsize_limit,
+                        )
                     }
                 } else if let Some(pos) = position {
-                    file.write_at(pos, &chunk[..copied], done == 0)
+                    file.write_at(pos, &chunk[..copied], done == 0, fsize_limit)
                 } else {
-                    file.write_chunk_mode(&chunk[..copied], done == 0, atomic_pipe)
+                    file.write_chunk_mode(&chunk[..copied], done == 0, atomic_pipe, fsize_limit)
                 }
             }
         })();
@@ -2104,6 +2132,7 @@ pub(crate) fn io_submit(
                         reading,
                         Some(offset),
                         false,
+                        ctx.fsize_limit(),
                         &mut dummy_done,
                         &mut dummy_sigpipe,
                     )
@@ -2129,6 +2158,7 @@ pub(crate) fn io_submit(
                         reading,
                         Some(offset),
                         false,
+                        ctx.fsize_limit(),
                         &mut dummy_done,
                         &mut dummy_sigpipe,
                     )
@@ -2430,7 +2460,7 @@ fn sendfile(ctx: &Context, space: &UserAddressSpace, a: [usize; 6]) -> Result<us
         };
         let written = {
             let mut out_f = out_handle.lock();
-            out_f.write_chunk(&scratch.0[..n], done == 0)
+            out_f.write_chunk(&scratch.0[..n], done == 0, ctx.fsize_limit())
         };
         match written {
             Ok(w) => {
@@ -2608,7 +2638,12 @@ fn copy_file_range(ctx: &Context, space: &UserAddressSpace, a: [usize; 6]) -> Re
         };
         let written = {
             let out_f = out_handle.lock();
-            out_f.write_at(pos_out + done, &scratch.0[..n], done == 0)
+            out_f.write_at(
+                pos_out + done,
+                &scratch.0[..n],
+                done == 0,
+                ctx.fsize_limit(),
+            )
         };
         match written {
             Ok(0) => break,
@@ -2780,9 +2815,9 @@ fn splice(ctx: &Context, space: &UserAddressSpace, a: [usize; 6]) -> Result<usiz
                 } else {
                     let mut out_f = out_handle.lock();
                     if let Some(off) = cur_out_off {
-                        out_f.write_at(off, &scratch.0[..n], done == 0)
+                        out_f.write_at(off, &scratch.0[..n], done == 0, ctx.fsize_limit())
                     } else {
-                        out_f.write_chunk(&scratch.0[..n], done == 0)
+                        out_f.write_chunk(&scratch.0[..n], done == 0, ctx.fsize_limit())
                     }
                 };
                 match written {

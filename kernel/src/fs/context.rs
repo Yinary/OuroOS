@@ -425,6 +425,10 @@ pub struct Context {
     cwd: Arc<DirectoryPath>,
     fds: Vec<Option<Descriptor>>,
     nofile_limit: [usize; 2],
+    /// 本进程 RLIMIT_FSIZE 软限额（u64::MAX 表示无限）。
+    fsize_limit: u64,
+    /// 本进程 RLIMIT_LOCKS 软限额（u64::MAX 表示无限）。
+    locks_limit: u64,
     umask: u16,
     /// 本进程最近一次 execve 的绝对路径（/proc/self/exe 的目标，proc(5)）。
     /// 内核内嵌启动的程序没有盘上路径，保持为空串。
@@ -458,6 +462,8 @@ impl Context {
             cwd: directory_path(string("/")?, None)?,
             fds,
             nofile_limit: [FD_DEFAULT_SOFT, FD_DEFAULT_HARD],
+            fsize_limit: u64::MAX,
+            locks_limit: u64::MAX,
             umask: 0o022,
             exe_path: String::new(),
             aio: super::aio::AioTable::new(),
@@ -472,6 +478,8 @@ impl Context {
             cwd: self.cwd.clone(),
             fds,
             nofile_limit: self.nofile_limit,
+            fsize_limit: self.fsize_limit,
+            locks_limit: self.locks_limit,
             umask: self.umask,
             exe_path: self.exe_path.clone(),
             aio: super::aio::AioTable::new(),
@@ -528,6 +536,22 @@ impl Context {
     }
     fn fd_limit(&self) -> usize {
         self.nofile_limit[0].min(FD_HARD_MAX)
+    }
+    /// 查询本进程 RLIMIT_FSIZE 软限额。
+    pub(crate) fn fsize_limit(&self) -> u64 {
+        self.fsize_limit
+    }
+    /// 同步更新本进程 RLIMIT_FSIZE 软限额。
+    pub(crate) fn set_fsize_limit(&mut self, soft: u64) {
+        self.fsize_limit = soft;
+    }
+    /// 查询本进程 RLIMIT_LOCKS 软限额。
+    pub(crate) fn locks_limit(&self) -> u64 {
+        self.locks_limit
+    }
+    /// 同步更新本进程 RLIMIT_LOCKS 软限额。
+    pub(crate) fn set_locks_limit(&mut self, soft: u64) {
+        self.locks_limit = soft;
     }
     /// 记录最近一次 execve 的绝对路径（供 /proc/self/exe 解析）。
     /// 接收调用方已分配好的 String：本方法处于 exec 提交段，无失败路径。
@@ -3436,9 +3460,14 @@ impl OpenFile {
     }
 
     /// 写入一块内核缓冲区；首块检查类型，追加模式逐块取得文件末尾。
-    /// 空间不足返回等待或 EAGAIN，无读者的管道返回 EPIPE。
-    pub(crate) fn write_chunk(&mut self, data: &[u8], first: bool) -> Result<usize, Errno> {
-        self.write_chunk_mode(data, first, data.len() <= 4096)
+    /// 空间不足返回等待或 EAGAIN，无读者的管道返回 EPIPE，超出 RLIMIT_FSIZE 返回 EFBIG。
+    pub(crate) fn write_chunk(
+        &mut self,
+        data: &[u8],
+        first: bool,
+        fsize_limit: u64,
+    ) -> Result<usize, Errno> {
+        self.write_chunk_mode(data, first, data.len() <= 4096, fsize_limit)
     }
 
     /// 按指定管道原子模式写入一块内核缓冲区；`atomic_pipe` 为真时要求单次容下整块（≤ PIPE_BUF）。
@@ -3447,6 +3476,7 @@ impl OpenFile {
         data: &[u8],
         first: bool,
         atomic_pipe: bool,
+        fsize_limit: u64,
     ) -> Result<usize, Errno> {
         self.check_type(first)?;
         match &self.kind {
@@ -3493,7 +3523,7 @@ impl OpenFile {
                 crate::net::sendto(*id, data, 0, None, nonblock)
             }
             Kind::DevBlk { .. } => {
-                let count = self.write_at(self.offset, data, false)?;
+                let count = self.write_at(self.offset, data, false, u64::MAX)?;
                 self.offset = self.offset.checked_add(count).ok_or(Errno::Invalid)?;
                 Ok(count)
             }
@@ -3503,7 +3533,8 @@ impl OpenFile {
                 } else {
                     self.offset
                 };
-                let count = fs::write(*ino, offset, data)?;
+                let allowed = clamp_fsize(offset, data.len(), fsize_limit)?;
+                let count = fs::write(*ino, offset, &data[..allowed])?;
                 self.offset = offset.checked_add(count).ok_or(Errno::Invalid)?;
                 if count > 0 && fs::inotify::has_watches() {
                     fs::inotify::notify_path_event(*ino, path, false, fs::inotify::IN_MODIFY);
@@ -3627,8 +3658,14 @@ impl OpenFile {
         Ok(delivered)
     }
 
-    /// 写给定位置且不改变共享偏移；O_APPEND 沿用 Linux 的追加行为。
-    pub(crate) fn write_at(&self, offset: usize, data: &[u8], first: bool) -> Result<usize, Errno> {
+    /// 写给定位置且不改变共享偏移；O_APPEND 沿用 Linux 的追加行为，并受 RLIMIT_FSIZE 约束。
+    pub(crate) fn write_at(
+        &self,
+        offset: usize,
+        data: &[u8],
+        first: bool,
+        fsize_limit: u64,
+    ) -> Result<usize, Errno> {
         self.check_type(first)?;
         if let Kind::DevBlk {
             disk, start, len, ..
@@ -3658,7 +3695,8 @@ impl OpenFile {
         } else {
             offset
         };
-        let count = fs::write(ino, offset, data)?;
+        let allowed = clamp_fsize(offset, data.len(), fsize_limit)?;
+        let count = fs::write(ino, offset, &data[..allowed])?;
         if count > 0 && fs::inotify::has_watches() {
             fs::inotify::notify_path_event(ino, path, false, fs::inotify::IN_MODIFY);
         }
@@ -3674,7 +3712,12 @@ impl OpenFile {
     }
 
     /// 强制以追加模式写入文件末尾，不修改共享偏移（供 pwritev2 带显式偏移的 RWF_APPEND 使用）。
-    pub(crate) fn write_append_at(&self, data: &[u8], first: bool) -> Result<usize, Errno> {
+    pub(crate) fn write_append_at(
+        &self,
+        data: &[u8],
+        first: bool,
+        fsize_limit: u64,
+    ) -> Result<usize, Errno> {
         self.check_type(first)?;
         if matches!(
             self.kind,
@@ -3687,7 +3730,8 @@ impl OpenFile {
             _ => return Err(Errno::SeekPipe),
         };
         let end = fs::stat(ino)?.1 as usize;
-        fs::write(ino, end, data)
+        let allowed = clamp_fsize(end, data.len(), fsize_limit)?;
+        fs::write(ino, end, &data[..allowed])
     }
 
     /// 强制以追加模式写入文件末尾并推进共享偏移（供 pwritev2 offset=-1 的 RWF_APPEND 使用）。
@@ -3696,16 +3740,30 @@ impl OpenFile {
         data: &[u8],
         first: bool,
         atomic_pipe: bool,
+        fsize_limit: u64,
     ) -> Result<usize, Errno> {
         self.check_type(first)?;
         if let Kind::Inode { ino, .. } = self.kind {
             let end = fs::stat(ino)?.1 as usize;
-            let count = fs::write(ino, end, data)?;
+            let allowed = clamp_fsize(end, data.len(), fsize_limit)?;
+            let count = fs::write(ino, end, &data[..allowed])?;
             self.offset = end.checked_add(count).ok_or(Errno::Invalid)?;
             return Ok(count);
         }
-        self.write_chunk_mode(data, first, atomic_pipe)
+        self.write_chunk_mode(data, first, atomic_pipe, fsize_limit)
     }
+}
+
+/// 按 RLIMIT_FSIZE 裁切普通文件写入长度；起始偏移已达或超过限额时返回 EFBIG。
+fn clamp_fsize(offset: usize, len: usize, limit: u64) -> Result<usize, Errno> {
+    if len == 0 || limit == u64::MAX {
+        return Ok(len);
+    }
+    let off = offset as u64;
+    if off >= limit {
+        return Err(Errno::FileTooBig);
+    }
+    Ok((limit - off).min(len as u64) as usize)
 }
 
 fn nonblock_or_wait(flags: usize) -> Errno {

@@ -319,6 +319,8 @@ pub enum Errno {
     Range,
     /// EDEADLK: 检测到 POSIX 记录锁死锁环。
     Deadlock,
+    /// ENOLCK: 无可用文件锁（超出 RLIMIT_LOCKS）。
+    NoLock,
     NameTooLong,
     Loop,
     CrossDevice,
@@ -423,6 +425,7 @@ impl Errno {
             Self::TooManyFiles => 24,
             Self::Range => 34,
             Self::Deadlock => 35,
+            Self::NoLock => 37,
             Self::NameTooLong => 36,
             Self::Loop => 40,
             Self::CrossDevice => 18,
@@ -612,8 +615,8 @@ pub fn needs_unlocked_io(nr: usize) -> bool {
 
 /// 锁外 I/O 分发结果。
 pub enum UnlockedFlow {
-    /// 已在 `REGISTRY` 锁外完成，`send_sigpipe` 为真时由调用方归还租借后顺手投递 `SIGPIPE`。
-    Done { flow: Flow, send_sigpipe: bool },
+    /// 已在 `REGISTRY` 锁外完成，`send_signal` 非空时由调用方归还租借后顺手投递对应信号（`SIGPIPE` / `SIGXFSZ`）。
+    Done { flow: Flow, send_signal: Option<u8> },
     /// 需要访问信号状态（如 `read(signalfd)`），归还租借后回退至短锁 `dispatch`。
     FallbackLocked,
 }
@@ -632,7 +635,7 @@ pub fn dispatch_unlocked(
     let nr = cx[TrapFrameArgs::SYSCALL];
     let args = cx.args();
     let (a0, a1, a2) = (args[0], args[1], args[2]);
-    let mut send_sigpipe = false;
+    let mut send_signal: Option<u8> = None;
     let flow = match nr {
         sysnr::IO_SETUP | sysnr::IO_DESTROY | sysnr::IO_SUBMIT | sysnr::IO_CANCEL => {
             let ret = match nr {
@@ -772,11 +775,11 @@ pub fn dispatch_unlocked(
                 };
                 return UnlockedFlow::Done {
                     flow: Flow::Wait(reason),
-                    send_sigpipe: false,
+                    send_signal: None,
                 };
             }
             *pipe_write_done = 0;
-            // 向无读者的管道写入：标记 SIGPIPE，由归还租借的短锁一并入队。
+            // 向无读者的管道写入：标记 SIGPIPE；超出 RLIMIT_FSIZE：标记 SIGXFSZ，由归还租借的短锁一并入队。
             if (sigpipe || ret == Err(Errno::Pipe))
                 && matches!(
                     nr,
@@ -789,13 +792,30 @@ pub fn dispatch_unlocked(
                         | sysnr::TEE
                 )
             {
-                send_sigpipe = true;
+                send_signal = Some(crate::task::signal::SIGPIPE);
+            } else if ret == Err(Errno::FileTooBig)
+                && matches!(
+                    nr,
+                    sysnr::WRITE
+                        | sysnr::WRITEV
+                        | sysnr::PWRITE64
+                        | sysnr::PWRITEV
+                        | sysnr::PWRITEV2
+                        | sysnr::TRUNCATE
+                        | sysnr::FTRUNCATE
+                        | sysnr::FALLOCATE
+                        | sysnr::SENDFILE
+                        | sysnr::COPY_FILE_RANGE
+                        | sysnr::SPLICE
+                )
+            {
+                send_signal = Some(crate::task::signal::SIGXFSZ);
             }
             cx[TrapFrameArgs::RET] = to_abi(ret);
             Flow::Continue
         }
     };
-    UnlockedFlow::Done { flow, send_sigpipe }
+    UnlockedFlow::Done { flow, send_signal }
 }
 
 /// 系统调用短锁分发，返回 Flow。返回值写回 a0，PC 推进与执行流决策由调用方处理。

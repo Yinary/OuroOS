@@ -25,6 +25,7 @@ pub(crate) struct LockConflict {
 struct FlockEntry {
     key: u64,
     ofd_id: u64,
+    owner_tgid: u32,
     exclusive: bool,
 }
 
@@ -60,6 +61,16 @@ impl LockTable {
             records: Vec::new(),
             waiters: Vec::new(),
         }
+    }
+
+    fn count_process_locks(&self, tgid: u32) -> usize {
+        let f = self.flocks.iter().filter(|e| e.owner_tgid == tgid).count();
+        let r = self
+            .records
+            .iter()
+            .filter(|l| l.owner == LockOwner::Process(tgid))
+            .count();
+        f.saturating_add(r)
     }
 
     /// 检查 `requester_tgid` 阻塞等待 `(key, [start, end], exclusive)` 时是否会在
@@ -141,8 +152,14 @@ fn overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
     a_start <= b_end && b_start <= a_end
 }
 
-/// flock(2)：按打开文件描述（ofd_id）施加共享锁、独占锁或解锁。
-pub(crate) fn flock(key: u64, ofd_id: u64, op: u32) -> Result<(), Errno> {
+/// flock(2)：按打开文件描述（ofd_id）施加共享锁、独占锁或解锁；新建锁受 `RLIMIT_LOCKS` 约束。
+pub(crate) fn flock(
+    key: u64,
+    ofd_id: u64,
+    owner_tgid: u32,
+    locks_limit: u64,
+    op: u32,
+) -> Result<(), Errno> {
     const LOCK_SH: u32 = 1;
     const LOCK_EX: u32 = 2;
     const LOCK_NB: u32 = 4;
@@ -191,10 +208,14 @@ pub(crate) fn flock(key: u64, ofd_id: u64, op: u32) -> Result<(), Errno> {
         }
         existing.exclusive = exclusive;
     } else {
+        if locks_limit != u64::MAX && (tbl.count_process_locks(owner_tgid) as u64) >= locks_limit {
+            return Err(Errno::NoLock);
+        }
         tbl.flocks.try_reserve(1).map_err(|_| Errno::NoMem)?;
         tbl.flocks.push(FlockEntry {
             key,
             ofd_id,
+            owner_tgid,
             exclusive,
         });
     }
@@ -328,9 +349,12 @@ fn coalesce(records: &mut Vec<RecordLock>, key: u64, owner: LockOwner, exclusive
 /// 施加或解除字节区间记录锁（F_SETLK / F_SETLKW / F_OFD_SETLK / F_OFD_SETLKW）。
 /// `exclusive = None` 表示 `F_UNLCK`；POSIX 阻塞锁（`F_SETLKW`）在落睡前执行等待图死锁环检测，
 /// 成环立即返回 `Errno::Deadlock`（`EDEADLK`）。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn set_record_lock(
     key: u64,
     owner: LockOwner,
+    owner_tgid: u32,
+    locks_limit: u64,
     waiter_tid: u32,
     exclusive: Option<bool>,
     start: u64,
@@ -375,6 +399,9 @@ pub(crate) fn set_record_lock(
         return Err(Errno::Again);
     }
 
+    if locks_limit != u64::MAX && (tbl.count_process_locks(owner_tgid) as u64) >= locks_limit {
+        return Err(Errno::NoLock);
+    }
     // 预留插入槽位（最多 1 个拆分尾段 + 1 个新锁），保证修改阶段不因 OOM 半途失败。
     tbl.records.try_reserve(2).map_err(|_| Errno::NoMem)?;
     let had_old = subtract_range(&mut tbl.records, key, owner, start, end)?;
