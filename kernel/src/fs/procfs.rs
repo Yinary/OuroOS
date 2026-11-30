@@ -325,25 +325,26 @@ pub(super) fn cpuinfo() -> Result<String, Errno> {
     Ok(out)
 }
 
-/// 生成根卷和辅助卷的挂载记录快照。
+/// 生成根卷和辅助卷的挂载记录快照（统一由 VFS 挂载表提供）。
 pub(super) fn mounts() -> Result<String, Errno> {
     let mut out = String::new();
     out.try_reserve(128).map_err(|_| Errno::NoMem)?;
-    let root_disk = super::ext4::root_disk_name();
-    let mode = if super::ext4::is_readonly() {
-        "ro"
-    } else {
-        "rw"
-    };
-    let _ = writeln!(out, "/dev/{} / ext4 {} 0 0", root_disk, mode);
-    for (source, target) in super::fat::mount_list() {
-        let _ = writeln!(out, "{} {} vfat rw 0 0", source, target);
+    let entries = super::vfs::mount_snapshots()?;
+    if entries.is_empty() {
+        let root_disk = super::ext4::root_disk_name();
+        let mode = if super::ext4::is_readonly() {
+            "ro"
+        } else {
+            "rw"
+        };
+        let _ = writeln!(out, "/dev/{} / ext4 {} 0 0", root_disk, mode);
+        return Ok(out);
     }
-    for (source, target, readonly) in super::ext2_mount::mount_list()? {
+    for (source, target, fs_name, readonly) in entries {
         let mode = if readonly { "ro" } else { "rw" };
-        out.try_reserve(source.len() + target.len() + 16)
+        out.try_reserve(source.len() + target.len() + 24)
             .map_err(|_| Errno::NoMem)?;
-        writeln!(out, "{} {} ext2 {} 0 0", source, target, mode).map_err(|_| Errno::Io)?;
+        writeln!(out, "{} {} {} {} 0 0", source, target, fs_name, mode).map_err(|_| Errno::Io)?;
     }
     Ok(out)
 }

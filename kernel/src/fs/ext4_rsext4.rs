@@ -339,6 +339,14 @@ fn try_mount(id: usize, start: usize, len: usize) -> Result<(), Errno> {
     };
 
     ROOT_WRITABLE.store(mounted_writable, core::sync::atomic::Ordering::Release);
+    let source = alloc::format!("/dev/vd{}", (b'a' + id as u8) as char);
+    let _ = super::vfs::register_mount(
+        super::vfs::MountKind::Ext4,
+        &source,
+        "/",
+        id,
+        !mounted_writable,
+    );
     *ROOT.lock() = Some(volume);
     log::info!("EXT4 root mounted (rsext4, writable={mounted_writable})");
     Ok(())
@@ -384,8 +392,8 @@ pub(super) fn lookup(path: &str) -> Result<u32, Errno> {
         }
         let (ino, _) = rsext4::loopfile::get_file_inode(&mut v.fs, &mut v.device, path)?
             .ok_or_else(Ext4Error::not_found)?;
-        // 高位由上层用于区分 FAT inode。
-        if ino.raw() & 0x8000_0000 != 0 {
+        // 根卷 inode 号不得越入其他 VFS 后端句柄区间。
+        if !super::vfs::is_ext4(ino.raw()) {
             return Err(Ext4Error::unsupported());
         }
         let raw = ino.raw();
