@@ -398,6 +398,7 @@ pub(super) fn run() {
         log::info!("mm self-test: fixed replacement rollback passed");
     }
     user_copy_tests();
+    super::kernel_pt::verify_canaries();
     log::info!("mm self-test: independent address spaces passed");
     log::info!("mm self-test: map/protect/unmap/zeroing/reclaim passed");
     log::info!("mm self-test: user copy read/write passed");
