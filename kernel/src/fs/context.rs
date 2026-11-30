@@ -1979,7 +1979,10 @@ impl Context {
             }
             Kind::Socket(id) => crate::task::WaitReason::PipeId(id.wake_id()),
             Kind::TimerFd { id, tfd } => match tfd.lock().next_deadline() {
-                Some(d) => crate::task::WaitReason::PollUntil(d),
+                Some(d) => crate::task::WaitReason::Poll {
+                    watch: crate::task::PollWatch::single(*id),
+                    deadline: Some(d),
+                },
                 None => crate::task::WaitReason::PipeId(*id),
             },
             _ => crate::task::WaitReason::Pipe,
@@ -2488,13 +2491,21 @@ impl Context {
         }
     }
 
-    /// 采集 epoll 实例当前就绪事件及最早武装 timerfd 到期时刻。
+    /// 采集 epoll 实例当前就绪事件、最早武装 timerfd 到期时刻及唤醒订阅集。
     pub(crate) fn epoll_collect(
         &self,
         epfd: usize,
         maxevents: usize,
         pending_signals: u64,
-    ) -> Result<(Vec<u8>, usize, Option<core::time::Duration>), Errno> {
+    ) -> Result<
+        (
+            Vec<u8>,
+            usize,
+            Option<core::time::Duration>,
+            crate::task::PollWatch,
+        ),
+        Errno,
+    > {
         let ep_handle = self.get(epfd)?;
         let ep = {
             let f = ep_handle.lock();
@@ -3734,6 +3745,22 @@ impl OpenFile {
         fs::write(ino, end, &data[..allowed])
     }
 
+    /// 采集该打开对象对应的定向唤醒 ID 到多路复用订阅集（epoll 递归展开，深度超限自动退化通配）。
+    pub(crate) fn collect_watch(&self, watch: &mut crate::task::PollWatch, depth: usize) {
+        match &self.kind {
+            Kind::Pipe { id, .. }
+            | Kind::EventFd { id, .. }
+            | Kind::TimerFd { id, .. }
+            | Kind::Inotify { id, .. } => watch.push(*id),
+            Kind::Socket(id) => watch.push(id.wake_id()),
+            Kind::MQueue(mq) => watch.push(mq.lock().poll_id()),
+            Kind::PidFd(state) => watch.push(state.wake_id()),
+            Kind::SignalFd { .. } => watch.push(crate::task::signal::SIGNALFD_WAKE_ID),
+            Kind::Epoll(ep) => ep.lock().collect_watch(watch, depth),
+            _ => {}
+        }
+    }
+
     /// 强制以追加模式写入文件末尾并推进共享偏移（供 pwritev2 offset=-1 的 RWF_APPEND 使用）。
     pub(crate) fn write_append_chunk(
         &mut self,
@@ -4029,19 +4056,20 @@ pub(super) fn fd_poll_events(
     }
 }
 
-/// poll(2) 子集：按 fd 表状态返回 `(就绪数, 最早 timerfd 截止时刻)`。
+/// poll(2) 子集：按 fd 表状态返回 `(就绪数, 最早 timerfd 截止时刻, 唤醒订阅集)`。
 pub(crate) fn poll(
     ctx: &Context,
     space: &UserAddressSpace,
     addr: usize,
     count: usize,
     pending_signals: u64,
-) -> Result<(usize, Option<core::time::Duration>), Errno> {
+) -> Result<(usize, Option<core::time::Duration>, crate::task::PollWatch), Errno> {
     if count > 1024 {
         return Err(Errno::Invalid);
     }
     let mut ready = 0;
     let mut earliest_timer: Option<core::time::Duration> = None;
+    let mut watch = crate::task::PollWatch::empty();
     for i in 0..count {
         let at = addr.checked_add(i * 8).ok_or(Errno::Fault)?;
         let mut bytes = [0; 8];
@@ -4052,6 +4080,7 @@ pub(crate) fn poll(
             0
         } else if let Ok(file) = ctx.get(fd as usize) {
             let mut guard = file.lock();
+            guard.collect_watch(&mut watch, 0);
             if let Some(d) = guard.timer_deadline(0) {
                 earliest_timer = Some(match earliest_timer {
                     Some(cur) => cur.min(d),
@@ -4068,7 +4097,7 @@ pub(crate) fn poll(
             ready += 1;
         }
     }
-    Ok((ready, earliest_timer))
+    Ok((ready, earliest_timer, watch))
 }
 
 /// pselect6(2) 的位图快照：仅在调用真正结束时才写回用户空间，
@@ -4080,6 +4109,7 @@ pub(crate) struct SelectSets {
     except: [u8; 128],
     pub(crate) ready: usize,
     pub(crate) earliest_timer: Option<core::time::Duration>,
+    pub(crate) watch: crate::task::PollWatch,
 }
 
 /// 检查 pselect6(2) 位图集合的就绪情况；遇无效 FD 立即返回 EBADF。
@@ -4122,6 +4152,7 @@ pub(crate) fn select_check(
         except: [0u8; 128],
         ready: 0,
         earliest_timer: None,
+        watch: crate::task::PollWatch::empty(),
     };
     const ALL_SELECT_MASK: u16 = 0x2147;
     for fd in 0..nfds {
@@ -4135,6 +4166,7 @@ pub(crate) fn select_check(
         }
         let handle = ctx.get(fd)?;
         let mut guard = handle.lock();
+        guard.collect_watch(&mut out.watch, 0);
         if let Some(d) = guard.timer_deadline(0) {
             out.earliest_timer = Some(match out.earliest_timer {
                 Some(cur) => cur.min(d),

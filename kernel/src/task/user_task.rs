@@ -1298,9 +1298,9 @@ fn process_call(
                                 (Some(a), Some(b)) => Some(a.min(b)),
                                 (a, b) => a.or(b),
                             };
-                            Ok(SelectStep::Wait(match wake_at {
-                                Some(d) => WaitReason::PollUntil(d),
-                                None => WaitReason::Pipe,
+                            Ok(SelectStep::Wait(WaitReason::Poll {
+                                watch: sets.watch,
+                                deadline: wake_at,
                             }))
                         }
                     }
@@ -1439,65 +1439,102 @@ fn process_call(
             res
         }
         sysnr::PPOLL => {
-            let reg = REGISTRY.lock();
-            let checked = (|| {
-                let rec = reg.group(parent).ok_or(Errno::NoProcess)?;
-                let space = rec.space.as_ref().ok_or(Errno::Invalid)?.as_space();
-                if args[3] != 0 {
-                    return Err(Errno::NotSupported);
+            enum PollStep {
+                Done(Result<usize, Errno>),
+                Wait(WaitReason),
+            }
+            let step = {
+                let mut locked = REGISTRY.lock();
+                let reg = &mut *locked;
+                let res: Result<PollStep, Errno> = (|| {
+                    let index = reg.group_index(parent).ok_or(Errno::NoProcess)?;
+                    let space = reg.records[index]
+                        .space
+                        .as_ref()
+                        .ok_or(Errno::Invalid)?
+                        .as_space();
+                    if args[3] != 0 && sigsuspend_saved.is_none() {
+                        if args[4] != SIGSETSIZE {
+                            return Err(Errno::Invalid);
+                        }
+                        let mut raw_mask = [0u8; SIGSETSIZE];
+                        user_access::copy_from_user(space, args[3], &mut raw_mask)
+                            .map_err(|_| Errno::Fault)?;
+                        let mut new_mask = SignalSet::from_ne_bytes(raw_mask);
+                        new_mask.del(SIGKILL);
+                        new_mask.del(SIGSTOP);
+                        if let Some(thread) = reg.threads.iter_mut().find(|t| t.tid == parent) {
+                            *sigsuspend_saved = Some(thread.signal.blocked());
+                            thread.signal.setmask(new_mask);
+                        }
+                    }
+                    if args[2] != 0 && sleep_deadline.is_none() {
+                        let mut ts = [0; 16];
+                        crate::mm::user_access::copy_from_user(space, args[2], &mut ts)
+                            .map_err(|_| Errno::Fault)?;
+                        let mut bytes = [0; 8];
+                        bytes.copy_from_slice(&ts[..8]);
+                        let sec = i64::from_ne_bytes(bytes);
+                        bytes.copy_from_slice(&ts[8..]);
+                        let ns = i64::from_ne_bytes(bytes);
+                        if sec < 0 || !(0..1_000_000_000).contains(&ns) {
+                            return Err(Errno::Invalid);
+                        }
+                        *sleep_deadline = Some(
+                            crate::time::monotonic()
+                                .checked_add(core::time::Duration::new(sec as u64, ns as u32))
+                                .ok_or(Errno::Invalid)?,
+                        );
+                    }
+                    let rec = &reg.records[index];
+                    let pending_signals =
+                        rec.signal.pending() | reg.thread(parent).map_or(0, |t| t.signal.pending());
+                    let space = rec.space.as_ref().ok_or(Errno::Invalid)?.as_space();
+                    let (ready, tfd_dl, watch) = crate::fs::context::poll(
+                        rec.fs.as_ref().ok_or(Errno::Invalid)?,
+                        space,
+                        args[0],
+                        args[1],
+                        pending_signals,
+                    )?;
+                    if ready > 0 {
+                        return Ok(PollStep::Done(Ok(ready)));
+                    }
+                    match *sleep_deadline {
+                        Some(d) if crate::time::monotonic() >= d => Ok(PollStep::Done(Ok(0))),
+                        dl => {
+                            let wake_at = match (dl, tfd_dl) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (a, b) => a.or(b),
+                            };
+                            Ok(PollStep::Wait(WaitReason::Poll {
+                                watch,
+                                deadline: wake_at,
+                            }))
+                        }
+                    }
+                })();
+                match res {
+                    Ok(PollStep::Wait(reason)) => PollStep::Wait(reason),
+                    other => {
+                        if let Some(saved) = sigsuspend_saved.take() {
+                            if let Some(thread) = reg.threads.iter_mut().find(|t| t.tid == parent) {
+                                thread.signal.setmask(saved);
+                            }
+                        }
+                        PollStep::Done(match other {
+                            Ok(PollStep::Done(r)) => r,
+                            Err(e) => Err(e),
+                            Ok(PollStep::Wait(_)) => unreachable!(),
+                        })
+                    }
                 }
-                if args[2] != 0 && sleep_deadline.is_none() {
-                    let mut ts = [0; 16];
-                    crate::mm::user_access::copy_from_user(space, args[2], &mut ts)
-                        .map_err(|_| Errno::Fault)?;
-                    let mut bytes = [0; 8];
-                    bytes.copy_from_slice(&ts[..8]);
-                    let sec = i64::from_ne_bytes(bytes);
-                    bytes.copy_from_slice(&ts[8..]);
-                    let ns = i64::from_ne_bytes(bytes);
-                    if sec < 0 || !(0..1_000_000_000).contains(&ns) {
-                        return Err(Errno::Invalid);
-                    }
-                    *sleep_deadline = Some(
-                        crate::time::monotonic()
-                            .checked_add(core::time::Duration::new(sec as u64, ns as u32))
-                            .ok_or(Errno::Invalid)?,
-                    );
-                }
-                let pending_signals =
-                    rec.signal.pending() | reg.thread(parent).map_or(0, |t| t.signal.pending());
-                crate::fs::context::poll(
-                    rec.fs.as_ref().ok_or(Errno::Invalid)?,
-                    space,
-                    args[0],
-                    args[1],
-                    pending_signals,
-                )
-            })();
-            match checked {
-                Ok((0, tfd_dl)) => match *sleep_deadline {
-                    Some(d) if crate::time::monotonic() >= d => {
-                        *sleep_deadline = None;
-                        Ok(0)
-                    }
-                    dl => {
-                        let wake_at = match (dl, tfd_dl) {
-                            (Some(a), Some(b)) => Some(a.min(b)),
-                            (a, b) => a.or(b),
-                        };
-                        return ProcessResult::Wait(match wake_at {
-                            Some(d) => WaitReason::PollUntil(d),
-                            None => WaitReason::Pipe,
-                        });
-                    }
-                },
-                Ok((ready, _)) => {
+            };
+            match step {
+                PollStep::Wait(reason) => return ProcessResult::Wait(reason),
+                PollStep::Done(res) => {
                     *sleep_deadline = None;
-                    Ok(ready)
-                }
-                Err(e) => {
-                    *sleep_deadline = None;
-                    Err(e)
+                    res
                 }
             }
         }
@@ -1595,9 +1632,9 @@ fn process_call(
                             .pop_events_to_user(space, ctx_id, max_nr, events_ptr)?;
                         return Ok(AioStep::Done(Ok(got)));
                     }
-                    Ok(AioStep::Wait(match *sleep_deadline {
-                        Some(d) => WaitReason::PollUntil(d),
-                        None => WaitReason::Pipe,
+                    Ok(AioStep::Wait(WaitReason::Poll {
+                        watch: super::PollWatch::wildcard(),
+                        deadline: *sleep_deadline,
                     }))
                 })();
                 match res {
@@ -1698,7 +1735,7 @@ fn process_call(
                         rec.signal.pending() | reg.thread(parent).map_or(0, |t| t.signal.pending());
                     let space = rec.space.as_ref().ok_or(Errno::Invalid)?.as_space();
                     let fs = rec.fs.as_ref().ok_or(Errno::Invalid)?;
-                    let (encoded, ready, tfd_dl) =
+                    let (encoded, ready, tfd_dl, watch) =
                         fs.epoll_collect(epfd as usize, maxevents, pending_signals)?;
                     if ready > 0 {
                         user_access::copy_to_user(space, events_ptr, &encoded)
@@ -1712,9 +1749,9 @@ fn process_call(
                                 (Some(a), Some(b)) => Some(a.min(b)),
                                 (a, b) => a.or(b),
                             };
-                            Ok(EpollStep::Wait(match wake_at {
-                                Some(d) => WaitReason::PollUntil(d),
-                                None => WaitReason::Pipe,
+                            Ok(EpollStep::Wait(WaitReason::Poll {
+                                watch,
+                                deadline: wake_at,
                             }))
                         }
                     }
@@ -2986,8 +3023,12 @@ fn set_pg_id(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     {
         return Err(Errno::Perm);
     }
+    let old_pgid = reg.records[target_index].pgid;
     reg.records[target_index].pgid = pgid;
     proc_sync_holding(&reg.records, target);
+    if old_pgid != pgid {
+        super::check_orphaned_pgrp(&mut reg, old_pgid, target_sid);
+    }
     Ok(0)
 }
 

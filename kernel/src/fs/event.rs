@@ -596,18 +596,35 @@ impl EpollInstance {
         Ok(())
     }
 
-    /// 扫描当前就绪事件（至多 `maxevents` 条）以及被监视 timerfd 的最早到期时刻。
-    /// 返回 `(编码后的 16 字节事件数组, 事件数, 最早 timerfd 截止时刻)`。
+    /// 递归采集本 epoll 实例下所有被监视对象的唤醒订阅键。
+    pub fn collect_watch(&self, watch: &mut crate::task::PollWatch, depth: usize) {
+        if depth > EPOLL_MAX_NESTS + 1 {
+            watch.set_wildcard();
+            return;
+        }
+        for entry in &self.entries {
+            if entry.disabled {
+                continue;
+            }
+            if let Some(handle) = entry.file.upgrade() {
+                handle.lock().collect_watch(watch, depth + 1);
+            }
+        }
+    }
+
+    /// 扫描当前就绪事件（至多 `maxevents` 条）、被监视 timerfd 的最早到期时刻及唤醒订阅集。
+    /// 返回 `(编码后的 16 字节事件数组, 事件数, 最早 timerfd 截止时刻, 订阅集)`。
     pub fn collect_ready(
         &mut self,
         maxevents: usize,
         depth: usize,
         pending_signals: u64,
-    ) -> Result<(Vec<u8>, usize, Option<Duration>), Errno> {
+    ) -> Result<(Vec<u8>, usize, Option<Duration>, crate::task::PollWatch), Errno> {
         self.prune();
         let mut out = Vec::new();
         let mut count = 0usize;
         let mut earliest_timer: Option<Duration> = None;
+        let mut watch = crate::task::PollWatch::empty();
 
         for entry in &mut self.entries {
             if entry.disabled {
@@ -618,6 +635,7 @@ impl EpollInstance {
             };
             let (revents, cur_gen, tfd_dl) = {
                 let mut f = handle.lock();
+                f.collect_watch(&mut watch, depth + 1);
                 let req = ((entry.events & 0x3fff) | EPOLL_ALWAYS) as u16;
                 let rev = if depth <= EPOLL_MAX_NESTS {
                     fd_poll_events(&mut f, req, depth + 1, pending_signals) as u32
@@ -669,7 +687,7 @@ impl EpollInstance {
                 }
             }
         }
-        Ok((out, count, earliest_timer))
+        Ok((out, count, earliest_timer, watch))
     }
 
     /// 非破坏性检测该 epoll 实例是否已有就绪事件（供 poll/select/嵌套 epoll 查询）。

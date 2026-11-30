@@ -41,9 +41,84 @@ pub(super) enum FutexEnd {
     TimedOut,
 }
 
-/// 任务挂起的原因；唤醒采用宽松匹配（醒来重查条件）而非精确订阅。
-/// 任何 pipe 状态变化唤醒全部 Pipe 等待者（单核惊群可忽略），
-/// 子进程退出唤醒全部 Children 等待者。
+/// 精确多路复用唤醒订阅集（零堆分配，内联保存至多 8 个对象 wake_id；溢出时自动退化为通配订阅）。
+#[derive(Clone, Copy, Debug)]
+pub struct PollWatch {
+    ids: [u64; 8],
+    len: u8,
+    wildcard: bool,
+}
+
+impl PollWatch {
+    /// 创建空的订阅集（不包含任何监听对象）。
+    pub const fn empty() -> Self {
+        Self {
+            ids: [0; 8],
+            len: 0,
+            wildcard: false,
+        }
+    }
+
+    /// 创建通配订阅集（任意 I/O 唤醒均命中，作为溢出/未编号对象的安全回退）。
+    pub const fn wildcard() -> Self {
+        Self {
+            ids: [0; 8],
+            len: 0,
+            wildcard: true,
+        }
+    }
+
+    /// 创建单对象订阅集；`id == 0` 时退化为通配订阅。
+    pub const fn single(id: u64) -> Self {
+        if id == 0 {
+            Self::wildcard()
+        } else {
+            let mut ids = [0; 8];
+            ids[0] = id;
+            Self {
+                ids,
+                len: 1,
+                wildcard: false,
+            }
+        }
+    }
+
+    /// 标记为通配订阅。
+    pub fn set_wildcard(&mut self) {
+        self.wildcard = true;
+    }
+
+    /// 注册一个唤醒对象 ID；去重并自动在超过内联容量时退化为通配。
+    pub fn push(&mut self, id: u64) {
+        if self.wildcard {
+            return;
+        }
+        if id == 0 {
+            self.wildcard = true;
+            return;
+        }
+        let n = self.len as usize;
+        if self.ids[..n].contains(&id) {
+            return;
+        }
+        if n < self.ids.len() {
+            self.ids[n] = id;
+            self.len = (n + 1) as u8;
+        } else {
+            self.wildcard = true;
+        }
+    }
+
+    /// 判断本订阅集是否命中本次定向唤醒 ID 批次。
+    pub fn matches(&self, active: &[u64]) -> bool {
+        self.wildcard
+            || self.ids[..self.len as usize]
+                .iter()
+                .any(|id| active.contains(id))
+    }
+}
+
+/// 任务挂起的原因；支持多路复用与子退出定向订阅，溢出时自动回退为安全广播。
 #[derive(Clone, Copy, Debug)]
 pub enum WaitReason {
     /// 单调截止时间（nanosleep / 相对与单调 clock_nanosleep）。
@@ -56,16 +131,19 @@ pub enum WaitReason {
         set: super::signal::SignalSet,
         deadline: core::time::Duration,
     },
-    /// 等待子进程退出（waitpid 无可收割孩子）。
+    /// 等待子进程退出或作业控制状态变化（waitpid / waitid），按父线程组定向唤醒。
     Children,
-    /// 等待任意 pipe/套接字可读或可写。
+    /// 等待任意 pipe/套接字可读或可写（通配回退）。
     Pipe,
-    /// 等待指定管道实例可读或可写，避免多管道场景下的惊群唤醒。
+    /// 等待指定管道/对象实例可读或可写，避免多管道场景下的惊群唤醒。
     PipeId(u64),
     /// 等待任意可投递信号（rt_sigsuspend），仅经 WAKE_SIGNALS 通道唤醒。
     Signal,
-    /// ppoll 同时等待管道变化或截止时间。
-    PollUntil(core::time::Duration),
+    /// 多路复用或带超时的定向对象等待（ppoll / pselect6 / epoll_pwait / timerfd / 带超时套接字）。
+    Poll {
+        watch: PollWatch,
+        deadline: Option<core::time::Duration>,
+    },
     Futex {
         key: FutexKey,
         deadline: Option<core::time::Duration>,
@@ -90,9 +168,10 @@ impl WaitReason {
         match self {
             WaitReason::Deadline(d)
             | WaitReason::RealtimeDeadline(d)
-            | WaitReason::PollUntil(d)
             | WaitReason::SigTimedWait { deadline: d, .. } => Some(*d),
-            WaitReason::Futex { deadline, .. } | WaitReason::Ipc { deadline, .. } => *deadline,
+            WaitReason::Poll { deadline, .. }
+            | WaitReason::Futex { deadline, .. }
+            | WaitReason::Ipc { deadline, .. } => *deadline,
             _ => None,
         }
     }

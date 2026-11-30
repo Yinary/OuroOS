@@ -41,6 +41,10 @@ pub fn current_tgid() -> Option<u32> {
 /// 事件方（fs 层、退出路径）请求唤醒的合并标志；无锁置位，
 /// 在下一次调度边界统一消费。避免 fs 层在 REGISTRY 锁内反向取 SCHED。
 static WAKE_CHILDREN: AtomicBool = AtomicBool::new(false);
+/// 定向父进程子退出/作业控制唤醒槽位；槽满时退回全局 WAKE_CHILDREN 广播，保证不丢唤醒。
+const CHILD_WAKE_SLOTS: usize = 32;
+static WAKE_CHILD_PARENTS: [AtomicUsize; CHILD_WAKE_SLOTS] =
+    [const { AtomicUsize::new(0) }; CHILD_WAKE_SLOTS];
 static WAKE_PIPES: AtomicBool = AtomicBool::new(false);
 static WAKE_SIGNALS: AtomicBool = AtomicBool::new(false);
 static WAKE_STOPPED: AtomicBool = AtomicBool::new(false);
@@ -77,9 +81,31 @@ pub fn request_ipc_wake(key: u64) {
     WAKE_IPC_ALL.store(true, Ordering::Release);
 }
 
-/// 请求唤醒等待子进程的任务（子进程退出时调用）。
+/// 请求广播唤醒全部等待子进程的任务（回退路径调用）。
 pub fn request_children_wake() {
     WAKE_CHILDREN.store(true, Ordering::Release);
+}
+
+/// 定向请求唤醒等待子进程的指定父线程组；槽满或 `parent_tgid == 0` 时退回全局广播。
+pub fn request_child_wake_for(parent_tgid: usize) {
+    if parent_tgid == 0 {
+        request_children_wake();
+        return;
+    }
+    for slot in &WAKE_CHILD_PARENTS {
+        let cur = slot.load(Ordering::Acquire);
+        if cur == parent_tgid {
+            return;
+        }
+        if cur == 0
+            && slot
+                .compare_exchange(0, parent_tgid, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return;
+        }
+    }
+    request_children_wake();
 }
 
 /// 请求广播唤醒全部管道/套接字等待者（套接字或回退路径调用）。
@@ -112,6 +138,9 @@ pub fn request_pipe_id_wake(id: u64) {
 /// 是否有待消费的异步唤醒请求。
 fn has_pending_wake() -> bool {
     WAKE_CHILDREN.load(Ordering::Acquire)
+        || WAKE_CHILD_PARENTS
+            .iter()
+            .any(|slot| slot.load(Ordering::Acquire) != 0)
         || WAKE_PIPES.load(Ordering::Acquire)
         || WAKE_SIGNALS.load(Ordering::Acquire)
         || WAKE_STOPPED.load(Ordering::Acquire)
@@ -347,7 +376,26 @@ impl Scheduler {
     /// 消费事件唤醒标志，把匹配的等待者搬回就绪表。
     fn drain_wake_requests(&mut self) {
         if WAKE_CHILDREN.swap(false, Ordering::AcqRel) {
+            for slot in &WAKE_CHILD_PARENTS {
+                slot.store(0, Ordering::Release);
+            }
             self.move_waiting(|_, r| matches!(r, WaitReason::Children));
+        } else {
+            let mut parents = [0usize; CHILD_WAKE_SLOTS];
+            let mut count = 0usize;
+            for slot in &WAKE_CHILD_PARENTS {
+                let p = slot.swap(0, Ordering::AcqRel);
+                if p != 0 {
+                    parents[count] = p;
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                let active = &parents[..count];
+                self.move_waiting(|task, r| {
+                    matches!(r, WaitReason::Children) && active.contains(&task.tgid)
+                });
+            }
         }
         if WAKE_PIPES.swap(false, Ordering::AcqRel) {
             for slot in &WAKE_PIPE_IDS {
@@ -356,7 +404,7 @@ impl Scheduler {
             self.move_waiting(|_, r| {
                 matches!(
                     r,
-                    WaitReason::Pipe | WaitReason::PipeId(_) | WaitReason::PollUntil(_)
+                    WaitReason::Pipe | WaitReason::PipeId(_) | WaitReason::Poll { .. }
                 )
             });
         } else {
@@ -373,7 +421,8 @@ impl Scheduler {
                 let active = &ids[..count];
                 self.move_waiting(|_, r| match r {
                     WaitReason::PipeId(id) => active.contains(id),
-                    WaitReason::Pipe | WaitReason::PollUntil(_) => true,
+                    WaitReason::Poll { watch, .. } => watch.matches(active),
+                    WaitReason::Pipe => true,
                     _ => false,
                 });
             }
@@ -448,7 +497,7 @@ impl Scheduler {
                     WaitReason::RealtimeDeadline(_)
                         | WaitReason::Pipe
                         | WaitReason::PipeId(_)
-                        | WaitReason::PollUntil(_)
+                        | WaitReason::Poll { .. }
                 )
             });
             let now_mono = crate::time::monotonic();
@@ -504,9 +553,11 @@ impl Scheduler {
             let wake = match &mut self.waiting[i].1 {
                 WaitReason::Deadline(d)
                 | WaitReason::RealtimeDeadline(d)
-                | WaitReason::PollUntil(d)
                 | WaitReason::SigTimedWait { deadline: d, .. } => now >= *d,
-                WaitReason::Ipc {
+                WaitReason::Poll {
+                    deadline: Some(d), ..
+                }
+                | WaitReason::Ipc {
                     deadline: Some(d), ..
                 } => now >= *d,
                 WaitReason::Futex {
@@ -963,7 +1014,6 @@ pub(super) fn exit_group_current(exit: ExitInfo) -> ! {
     }
     crate::ipc::sem::on_process_exit(tgid);
     registry::record_exit(tgid, exit);
-    request_children_wake();
     wake_vfork(pid);
     {
         let mut reg = REGISTRY.lock();
@@ -1065,7 +1115,6 @@ pub(super) fn exit_current(exit: ExitInfo) -> ! {
         // 窗口映射在内核根与全部用户根中共享，切页表不影响栈访问。锁序 REGISTRY → FRAME。
         crate::ipc::sem::on_process_exit(tgid);
         registry::record_exit(tgid, info);
-        request_children_wake();
     }
     wake_vfork(pid);
     let (from, to) = {
