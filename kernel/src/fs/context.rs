@@ -3761,12 +3761,43 @@ pub(crate) fn mapping(ctx: &Context, fd: usize, write: bool) -> Result<MappingSo
     }
 }
 
-/// exec 成功提交后关闭 CLOEXEC 描述符并清空本进程 AIO 上下文。
-pub fn close_exec(ctx: &mut Context) {
-    ctx.aio.clear();
+/// exec 提交段暂存的待释放资源：由调用方在释放 `REGISTRY` 锁之后再 Drop，
+/// 避免持 `REGISTRY` 锁期间析构 `OpenFile`（触及 `FILE_LOCKS`/`ROOT`/`DISKS`）或 AIO 表。
+pub struct ExecGarbage {
+    aio: super::aio::AioTable,
+    fds: Vec<Option<Descriptor>>,
+}
+
+impl Context {
+    /// 返回当前 FD 槽位长度（供 `exec` 在可失败段为 `ExecGarbage` 预留容量）。
+    pub fn fd_slots(&self) -> usize {
+        self.fds.len()
+    }
+}
+
+/// 可失败段：为 `exec` 提交段需要锁外析构的 CLOEXEC 描述符预留暂存空间。
+pub fn prepare_close_exec(slots: usize) -> Result<ExecGarbage, Errno> {
+    let mut fds = Vec::new();
+    fds.try_reserve_exact(slots).map_err(|_| Errno::NoMem)?;
+    Ok(ExecGarbage {
+        aio: super::aio::AioTable::new(),
+        fds,
+    })
+}
+
+/// exec 提交段（持 `REGISTRY` 锁、无分配、无锁内 Drop）：把 CLOEXEC 描述符与 AIO 表移入
+/// `garbage`，待调用方解锁后再统一 Drop。
+pub fn commit_close_exec(ctx: &mut Context, garbage: &mut ExecGarbage) {
+    core::mem::swap(&mut ctx.aio, &mut garbage.aio);
     for fd in &mut ctx.fds {
         if fd.as_ref().is_some_and(|d| d.cloexec) {
-            *fd = None;
+            if let Some(entry) = fd.take() {
+                if garbage.fds.len() < garbage.fds.capacity() {
+                    garbage.fds.push(Some(entry));
+                } else {
+                    drop(entry);
+                }
+            }
         }
     }
 }

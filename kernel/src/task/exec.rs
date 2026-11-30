@@ -212,14 +212,13 @@ pub fn exec_at(
         elf::ElfError::Io => Errno::Io,
         _ => Errno::ExecFormat,
     };
-    let (image, interp_image, argv, envp, path, exe_value) = {
-        let reg = REGISTRY.lock();
-        let rec = reg.group(pid).ok_or(Errno::Invalid)?;
-        let space = rec.space.as_ref().ok_or(Errno::Invalid)?.as_space();
+    // 阶段 1：租借当前进程 (space, fs) 在 REGISTRY 锁外完成路径拷贝、#! 解析与可执行文件/解释器打开。
+    let (image, interp_image, argv, envp, path, exe_value, fd_slots) = {
+        let (mut lease, _creds) = super::ProcessLease::take(pid)?;
+        let (space, fs, _) = lease.parts_mut();
         let path = crate::syscall::fs::user_string(space, path_ptr)?;
         let mut argv = strings(space, argv_ptr)?;
         let envp = strings(space, envp_ptr)?;
-        let fs = rec.fs.as_ref().ok_or(Errno::Invalid)?;
         let (mut image, resolved_exe) = context::open_executable_at(fs, dirfd, &path, flags)?;
         let empty_fd_exec = path.is_empty() && (flags & AT_EMPTY_PATH != 0);
         let fd_cloexec = empty_fd_exec && (dirfd as isize != -100) && fs.is_cloexec(dirfd);
@@ -283,7 +282,16 @@ pub fn exec_at(
         } else {
             path
         };
-        (image, interp_image, argv, envp, execfn, resolved_exe)
+        let fd_slots = fs.fd_slots();
+        (
+            image,
+            interp_image,
+            argv,
+            envp,
+            execfn,
+            resolved_exe,
+            fd_slots,
+        )
     };
     let mut space = UserAddressSpace::new().map_err(|_| Errno::NoMem)?;
     let ids = {
@@ -331,52 +339,58 @@ pub fn exec_at(
         cmdline.push(0);
     }
     space.sync_rss();
-    let mut locked = REGISTRY.lock();
-    let reg = &mut *locked;
-    let index = reg.group_index(pid).ok_or(Errno::Invalid)?;
-    let rec = &mut reg.records[index];
-    if let Some(old) = rec.space.as_ref() {
-        space.check_exec_limits().map_err(|_| Errno::NoMem)?;
-        let old_space = old.as_space();
-        rec.max_rss_kib = rec.max_rss_kib.max(old_space.max_rss_kib());
-        rec.minflt = rec.minflt.saturating_add(old_space.minflt());
-        rec.majflt = rec.majflt.saturating_add(old_space.majflt());
-        old_space.deactivate();
-    }
-    // —— 提交段：发布备齐对象，无分配、无失败路径 ——
-    rec.space = Some(LocalSpace(space));
-    rec.signal.reset_for_exec();
-    let had_posix_timers = !rec.posix_timers.is_empty();
-    rec.posix_timers.clear();
-    rec.dumpable = 1;
-    rec.keepcaps = false;
-    rec.membarrier_registered = 0;
-    let old_proc_kr = core::mem::replace(&mut rec.keyring.process_keyring, 0);
-    let old_auth_kr = core::mem::replace(&mut rec.keyring.auth_key, 0);
-    let mut old_thread_kr = 0i32;
-    let new_comm = crate::task::comm_from_path(&path);
-    let tgid = rec.pid;
-    if let Some(thread) = reg.threads.iter_mut().find(|t| t.tid == pid) {
-        thread.signal.reset_for_exec();
-        thread.clear_child_tid = 0;
-        thread.robust_list = 0;
-        thread.comm = new_comm;
-        old_thread_kr = core::mem::replace(&mut thread.thread_keyring, 0);
-    }
-    rec.did_exec = true;
-    crate::task::proc_table_set_cmdline(tgid, cmdline);
-    crate::task::proc_table_set_comm(tgid, new_comm);
-    if let Some(ctx) = rec.fs.as_mut() {
-        context::close_exec(ctx);
-        // /proc/self/exe 记录（proc(5)）；值为空串时退化为 ENOENT
-        ctx.set_exe_path_owned(exe_value);
-    }
-    crate::task::proc_sync_stats_holding(reg, tgid);
-    if had_posix_timers {
-        super::recompute_next_itimer(reg);
-    }
-    *frame = next;
-    drop(locked);
+    let mut exec_garbage = context::prepare_close_exec(fd_slots)?;
+    let (old_space, old_proc_kr, old_thread_kr, old_auth_kr) = {
+        let mut locked = REGISTRY.lock();
+        let reg = &mut *locked;
+        let index = reg.group_index(pid).ok_or(Errno::Invalid)?;
+        let rec = &mut reg.records[index];
+        if let Some(old) = rec.space.as_ref() {
+            space.check_exec_limits().map_err(|_| Errno::NoMem)?;
+            let old_space = old.as_space();
+            rec.max_rss_kib = rec.max_rss_kib.max(old_space.max_rss_kib());
+            rec.minflt = rec.minflt.saturating_add(old_space.minflt());
+            rec.majflt = rec.majflt.saturating_add(old_space.majflt());
+            old_space.deactivate();
+        }
+        // —— 提交段：发布备齐对象，无分配、无失败路径、无锁内 Drop ——
+        let old_space = rec.space.replace(LocalSpace(space));
+        rec.signal.reset_for_exec();
+        let had_posix_timers = !rec.posix_timers.is_empty();
+        rec.posix_timers.clear();
+        rec.dumpable = 1;
+        rec.keepcaps = false;
+        rec.membarrier_registered = 0;
+        let old_proc_kr = core::mem::replace(&mut rec.keyring.process_keyring, 0);
+        let old_auth_kr = core::mem::replace(&mut rec.keyring.auth_key, 0);
+        let mut old_thread_kr = 0i32;
+        let new_comm = crate::task::comm_from_path(&path);
+        let tgid = rec.pid;
+        if let Some(thread) = reg.threads.iter_mut().find(|t| t.tid == pid) {
+            thread.signal.reset_for_exec();
+            thread.clear_child_tid = 0;
+            thread.robust_list = 0;
+            thread.comm = new_comm;
+            old_thread_kr = core::mem::replace(&mut thread.thread_keyring, 0);
+        }
+        rec.did_exec = true;
+        crate::task::proc_table_set_cmdline(tgid, cmdline);
+        crate::task::proc_table_set_comm(tgid, new_comm);
+        if let Some(ctx) = rec.fs.as_mut() {
+            context::commit_close_exec(ctx, &mut exec_garbage);
+            // /proc/self/exe 记录（proc(5)）；值为空串时退化为 ENOENT
+            ctx.set_exe_path_owned(exe_value);
+        }
+        crate::task::proc_sync_stats_holding(reg, tgid);
+        if had_posix_timers {
+            super::recompute_next_itimer(reg);
+        }
+        *frame = next;
+        (old_space, old_proc_kr, old_thread_kr, old_auth_kr)
+    };
+    // 锁外析构旧地址空间、已关闭的 CLOEXEC 描述符/AIO 上下文与旧密钥环，避免持 REGISTRY 触发释放锁。
+    drop(old_space);
+    drop(exec_garbage);
     super::keyring::release_exec_rings(old_proc_kr, old_thread_kr, old_auth_kr);
     super::sched::wake_vfork(pid);
     Ok(())

@@ -293,6 +293,15 @@ mod lockdep {
         pub(super) fn stats(&self) -> (usize, usize) {
             (self.class_count, self.edge_count)
         }
+
+        /// 查询已观测锁序图中是否存在从 `from` 到 `to` 的有向路径（传递可达）。
+        pub(super) fn has_path(&self, from: &str, to: &str) -> bool {
+            let find = |name: &str| (0..self.class_count).find(|&i| self.names[i] == name);
+            match (find(from), find(to)) {
+                (Some(u), Some(v)) => self.reach[u] & (1u64 << v) != 0,
+                _ => false,
+            }
+        }
     }
 
     /// 固定容量栈上字符串缓冲，panic 诊断路径绝不触发堆分配。
@@ -423,6 +432,11 @@ mod lockdep {
     /// 返回 `(已观测锁类数, 已记录合法有向边数)`。
     pub(super) fn stats() -> (usize, usize) {
         LOCKDEP.lock().stats()
+    }
+
+    /// 查询锁序图中是否存在 `from ->* to` 依赖路径。
+    pub(super) fn has_path(from: &str, to: &str) -> bool {
+        LOCKDEP.lock().has_path(from, to)
     }
 
     /// 启动自检：在独立隔离的 `LockdepGraph` 上验证无环放行、二元/三元环检测、
@@ -567,6 +581,12 @@ pub fn self_test() {
 #[cfg(feature = "lock_debug")]
 pub fn lockdep_stats() -> (usize, usize) {
     lockdep::stats()
+}
+
+/// 查询 lockdep 锁序图中是否曾出现从 `from` 到 `to` 的嵌套获取路径（含传递可达）。
+#[cfg(feature = "lock_debug")]
+pub fn lockdep_has_path(from: &str, to: &str) -> bool {
+    lockdep::has_path(from, to)
 }
 
 /// 断言当前执行流不持任何调试锁；在调度切换入口调用。

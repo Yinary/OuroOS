@@ -247,44 +247,78 @@ pub fn user_task_entry() -> ! {
                 TrapType::SysCall => {
                     // 只处理来自用户的系统调用，其余防御性忽略
                     if frame.from_user() {
-                        // dispatch 在 REGISTRY 锁内取空间与 fs 上下文；
-                        // 进程级调用（process_call 会再取 REGISTRY）
-                        // 必须在锁外执行，非重入锁不可重入。
+                        // 文件/磁盘/网络/内存映射类调用经 ProcessLease 在 REGISTRY 锁外执行；
+                        // 仅纯内存信号/元信息与 read(signalfd) 在短 REGISTRY 锁内分发。
                         let syscall_nr = frame[TrapFrameArgs::SYSCALL];
-                        let flow = {
-                            let mut locked = REGISTRY.lock();
-                            let reg = &mut *locked;
-                            let index = reg.group_index(pid).expect("user task unregistered");
-                            let rec = &mut reg.records[index];
-                            let space = rec
-                                .space
-                                .as_mut()
-                                .expect("running user task lost its space");
-                            let flow = match reg.threads.iter_mut().find(|t| t.tid == pid) {
-                                Some(thread) => crate::syscall::dispatch(
-                                    &mut frame,
-                                    pid,
-                                    &mut space.0,
-                                    rec.fs.as_mut().expect("user fs context"),
-                                    &mut rec.signal,
-                                    &rec.creds,
-                                    thread,
-                                ),
-                                None => Flow::Continue,
-                            };
-                            if matches!(
-                                syscall_nr,
-                                sysnr::BRK
-                                    | sysnr::MMAP
-                                    | sysnr::MUNMAP
-                                    | sysnr::MREMAP
-                                    | sysnr::MADVISE
-                                    | sysnr::SHMAT
-                                    | sysnr::SHMDT
-                            ) {
-                                super::proc_sync_stats_holding(reg, pid);
+                        let sync_stats = matches!(
+                            syscall_nr,
+                            sysnr::BRK
+                                | sysnr::MMAP
+                                | sysnr::MUNMAP
+                                | sysnr::MREMAP
+                                | sysnr::MADVISE
+                                | sysnr::SHMAT
+                                | sysnr::SHMDT
+                        );
+                        let unlocked = if crate::syscall::needs_unlocked_io(syscall_nr) {
+                            match super::ProcessLease::take(pid) {
+                                Ok((mut lease, creds)) => {
+                                    let tgid = lease.tgid();
+                                    let (space, fs, pipe_write_done) = lease.parts_mut();
+                                    match crate::syscall::dispatch_unlocked(
+                                        &mut frame,
+                                        tgid,
+                                        space,
+                                        fs,
+                                        &creds,
+                                        pipe_write_done,
+                                    ) {
+                                        crate::syscall::UnlockedFlow::Done { flow, send_sigpipe } => {
+                                            lease.finish(pid, send_sigpipe, sync_stats);
+                                            Some(flow)
+                                        }
+                                        crate::syscall::UnlockedFlow::FallbackLocked => {
+                                            drop(lease);
+                                            None
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    frame[TrapFrameArgs::RET] = crate::syscall::to_abi(Err(e));
+                                    Some(Flow::Continue)
+                                }
                             }
-                            flow
+                        } else {
+                            None
+                        };
+                        let flow = match unlocked {
+                            Some(flow) => flow,
+                            None => {
+                                let mut locked = REGISTRY.lock();
+                                let reg = &mut *locked;
+                                let index = reg.group_index(pid).expect("user task unregistered");
+                                let rec = &mut reg.records[index];
+                                let space = rec
+                                    .space
+                                    .as_mut()
+                                    .expect("running user task lost its space");
+                                let flow = match reg.threads.iter_mut().find(|t| t.tid == pid) {
+                                    Some(thread) => crate::syscall::dispatch(
+                                        &mut frame,
+                                        pid,
+                                        &mut space.0,
+                                        rec.fs.as_mut().expect("user fs context"),
+                                        &mut rec.signal,
+                                        &rec.creds,
+                                        thread,
+                                    ),
+                                    None => Flow::Continue,
+                                };
+                                if sync_stats {
+                                    super::proc_sync_stats_holding(reg, pid);
+                                }
+                                flow
+                            }
                         };
                             // 恰好推进一次 syscall PC；Wait 不推（醒来重执行重查），
                             // SigReturn 现场已恢复，SEPC 无需推进。
@@ -380,30 +414,47 @@ pub fn user_task_entry() -> ! {
                             _ => polyhal::pagetable::MappingFlags::X,
                         } | polyhal::pagetable::MappingFlags::U;
                         let result = {
-                            let reg = REGISTRY.lock();
-                            let res = reg
-                                .group(pid)
-                                .and_then(|r| r.space.as_ref())
-                                .ok_or(crate::mm::address_space::MapError::NotMapped)
-                                .and_then(|s| {
-                                    let space = s.as_space();
-                                    if let Some((_, flags)) = space.translate(addr) {
-                                        if flags.contains(access) {
-                                            return Err(
-                                                crate::mm::address_space::MapError::PermissionDenied,
-                                            );
+                            match super::ProcessLease::take_space(pid) {
+                                None => Err(crate::mm::address_space::MapError::NotMapped),
+                                Some(lease) => {
+                                    let res = {
+                                        let space = lease.space();
+                                        if let Some((_, flags)) = space.translate(addr) {
+                                            if flags.contains(access) {
+                                                Err(
+                                                    crate::mm::address_space::MapError::PermissionDenied,
+                                                )
+                                            } else {
+                                                space.ensure_access(addr, access).and_then(|()| {
+                                                    match space.translate(addr) {
+                                                        Some((_, flags))
+                                                            if flags.contains(access) =>
+                                                        {
+                                                            Ok(())
+                                                        }
+                                                        _ => Err(
+                                                            crate::mm::address_space::MapError::PermissionDenied,
+                                                        ),
+                                                    }
+                                                })
+                                            }
+                                        } else {
+                                            space.ensure_access(addr, access).and_then(|()| {
+                                                match space.translate(addr) {
+                                                    Some((_, flags)) if flags.contains(access) => {
+                                                        Ok(())
+                                                    }
+                                                    _ => Err(
+                                                        crate::mm::address_space::MapError::PermissionDenied,
+                                                    ),
+                                                }
+                                            })
                                         }
-                                    }
-                                    space.ensure_access(addr, access)?;
-                                    match space.translate(addr) {
-                                        Some((_, flags)) if flags.contains(access) => Ok(()),
-                                        _ => Err(crate::mm::address_space::MapError::PermissionDenied),
-                                    }
-                                });
-                            if res.is_ok() {
-                                super::proc_sync_stats_holding(&reg, pid);
+                                    };
+                                    lease.finish_space(pid, res.is_ok());
+                                    res
+                                }
                             }
-                            res
                         };
                         if result.is_ok() { Action::Continue } else {
                             use crate::mm::address_space::MapError;

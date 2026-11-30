@@ -469,6 +469,146 @@ impl Registry {
     }
 }
 
+/// 从 `REGISTRY` 短锁租借当前进程的地址空间与文件系统上下文，在 `REGISTRY` 锁外执行
+/// 文件/网络/内存/磁盘 I/O 及缺页调页，离开作用域（含提前返回）自动短锁归还。
+/// 前提：单核关中断协作调度下，持租借期间不发生上下文切换，无其他执行流访问本进程记录。
+pub(crate) struct ProcessLease {
+    tgid: Pid,
+    space: Option<LocalSpace>,
+    fs: Option<crate::fs::context::Context>,
+    pipe_write_done: usize,
+}
+
+impl ProcessLease {
+    /// 短锁租借指定任务所属线程组的 `(space, fs)`、管道写进度与凭证副本。
+    /// 任一资源缺失或凭证预留失败时保持注册表不变并返回错误。
+    pub(crate) fn take(pid: Pid) -> Result<(Self, Credentials), crate::syscall::Errno> {
+        use crate::syscall::Errno;
+        let mut reg = REGISTRY.lock();
+        let pipe_write_done = reg.thread(pid).map_or(0, |t| t.pipe_write_done);
+        let rec = reg.group_mut(pid).ok_or(Errno::NoProcess)?;
+        if rec.space.is_none() || rec.fs.is_none() {
+            return Err(Errno::Invalid);
+        }
+        let creds = rec.creds.try_clone().map_err(|_| Errno::NoMem)?;
+        let tgid = rec.pid;
+        let space = rec.space.take();
+        let fs = rec.fs.take();
+        Ok((
+            Self {
+                tgid,
+                space,
+                fs,
+                pipe_write_done,
+            },
+            creds,
+        ))
+    }
+
+    /// 仅短锁租借地址空间（供用户缺页锁外调页使用，零凭证克隆与 `fs` 移动）。
+    pub(crate) fn take_space(pid: Pid) -> Option<Self> {
+        let mut reg = REGISTRY.lock();
+        let rec = reg.group_mut(pid)?;
+        let tgid = rec.pid;
+        let space = rec.space.take()?;
+        Some(Self {
+            tgid,
+            space: Some(space),
+            fs: None,
+            pipe_write_done: 0,
+        })
+    }
+
+    pub(crate) fn tgid(&self) -> Pid {
+        self.tgid
+    }
+
+    pub(crate) fn space(&self) -> &crate::mm::address_space::UserAddressSpace {
+        self.space
+            .as_ref()
+            .expect("ProcessLease missing space")
+            .as_space()
+    }
+
+    pub(crate) fn parts_mut(
+        &mut self,
+    ) -> (
+        &mut crate::mm::address_space::UserAddressSpace,
+        &mut crate::fs::context::Context,
+        &mut usize,
+    ) {
+        let space = &mut self.space.as_mut().expect("ProcessLease missing space").0;
+        let fs = self.fs.as_mut().expect("ProcessLease missing fs");
+        (space, fs, &mut self.pipe_write_done)
+    }
+
+    /// 归还租借资源并在同一把短 `REGISTRY` 锁内同步管道写进度、统计快照与按需投递 `SIGPIPE`。
+    pub(crate) fn finish(mut self, pid: Pid, send_sigpipe: bool, sync_stats: bool) {
+        let space = self.space.take();
+        let fs = self.fs.take();
+        let pipe_write_done = self.pipe_write_done;
+        let mut reg = REGISTRY.lock();
+        let blocked = if let Some(t) = reg.threads.iter_mut().find(|t| t.tid == pid) {
+            t.pipe_write_done = pipe_write_done;
+            t.signal.blocked()
+        } else {
+            0
+        };
+        if let Some(rec) = reg.records.iter_mut().find(|r| r.pid == self.tgid) {
+            if let Some(s) = space {
+                rec.space = Some(s);
+            }
+            if let Some(f) = fs {
+                rec.fs = Some(f);
+            }
+            if send_sigpipe {
+                rec.signal.generate(
+                    signal::SIGPIPE,
+                    SigInfoSlot {
+                        pid: self.tgid as u32,
+                        ..Default::default()
+                    },
+                    blocked,
+                );
+            }
+        }
+        if sync_stats {
+            proc_sync_stats_holding(&reg, pid);
+        }
+    }
+
+    /// 归还缺页租借的地址空间并按需同步 `/proc` 内存统计快照。
+    pub(crate) fn finish_space(mut self, pid: Pid, sync_stats: bool) {
+        let space = self.space.take();
+        let mut reg = REGISTRY.lock();
+        if let Some(rec) = reg.records.iter_mut().find(|r| r.pid == self.tgid) {
+            if let Some(s) = space {
+                rec.space = Some(s);
+            }
+        }
+        if sync_stats {
+            proc_sync_stats_holding(&reg, pid);
+        }
+    }
+}
+
+impl Drop for ProcessLease {
+    fn drop(&mut self) {
+        if self.space.is_none() && self.fs.is_none() {
+            return;
+        }
+        let mut reg = REGISTRY.lock();
+        if let Some(rec) = reg.records.iter_mut().find(|r| r.pid == self.tgid) {
+            if let Some(s) = self.space.take() {
+                rec.space = Some(s);
+            }
+            if let Some(f) = self.fs.take() {
+                rec.fs = Some(f);
+            }
+        }
+    }
+}
+
 /// `EXIT_REPORTS` 环形缓冲容量上限。
 const MAX_EXIT_REPORTS: usize = 512;
 
@@ -1344,6 +1484,14 @@ pub fn run(baseline: (usize, usize)) {
             "sync: lockdep observed {} classes, {} directed edges, 0 cycles",
             classes,
             edges
+        );
+        assert!(
+            !crate::sync::lockdep_has_path("REGISTRY", "ROOT"),
+            "REGISTRY lock must not nest into Ext4 ROOT disk I/O"
+        );
+        assert!(
+            !crate::sync::lockdep_has_path("REGISTRY", "DISKS"),
+            "REGISTRY lock must not nest into block device DISKS I/O"
         );
     }
     registry::report_all();
