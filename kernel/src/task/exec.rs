@@ -40,6 +40,7 @@ fn strings(space: &UserAddressSpace, ptr: usize) -> Result<Vec<String>, Errno> {
 /// `interp` 为解释器的 (入口, 基址)，存在时初次 PC 与 AT_BASE 取解释器；
 /// `execfn` 是被执行的路径名（AT_EXECFN，区别于 argv[0]）；
 /// `ids` 是真实与有效的用户号、组号，填入 AT_UID 等四项。
+#[allow(clippy::too_many_arguments)]
 pub fn stack(
     space: &UserAddressSpace,
     argv: &[String],
@@ -48,6 +49,7 @@ pub fn stack(
     interp: Option<(usize, usize)>,
     execfn: &str,
     ids: [u32; 4],
+    at_secure: bool,
 ) -> Result<usize, Errno> {
     let mut sp = USER_STACK_TOP;
     let mut pointers = Vec::new();
@@ -108,7 +110,7 @@ pub fn stack(
         17,
         100, // AT_CLKTCK
         23,
-        0, // AT_SECURE
+        usize::from(at_secure), // AT_SECURE
         25,
         random_ptr, // AT_RANDOM
         31,
@@ -214,12 +216,13 @@ pub fn exec_at(
     };
     // 阶段 1：租借当前进程 (space, fs) 在 REGISTRY 锁外完成路径拷贝、#! 解析与可执行文件/解释器打开。
     let (image, interp_image, argv, envp, path, exe_value, fd_slots) = {
-        let (mut lease, _creds) = super::ProcessLease::take(pid)?;
+        let (mut lease, creds) = super::ProcessLease::take(pid)?;
         let (space, fs, _) = lease.parts_mut();
         let path = crate::syscall::fs::user_string(space, path_ptr)?;
         let mut argv = strings(space, argv_ptr)?;
         let envp = strings(space, envp_ptr)?;
-        let (mut image, resolved_exe) = context::open_executable_at(fs, dirfd, &path, flags)?;
+        let (mut image, resolved_exe) =
+            context::open_executable_at(fs, dirfd, &path, flags, Some(&creds))?;
         let empty_fd_exec = path.is_empty() && (flags & AT_EMPTY_PATH != 0);
         let fd_cloexec = empty_fd_exec && (dirfd as isize != -100) && fs.is_cloexec(dirfd);
         let mut depth = 0;
@@ -270,12 +273,12 @@ pub fn exec_at(
             next_argv.extend(argv.into_iter().skip(1));
             argv = next_argv;
             script_path = interp_path;
-            image = context::open_executable(fs, &script_path)?;
+            image = context::open_executable(fs, &script_path, Some(&creds))?;
         }
         // PT_INTERP 请求的解释器：缺失按 Linux 返回 ENOENT，旧进程保留
         let interp_image = elf::interp_path_source(&image)
             .map_err(load_error)?
-            .map(|p| context::open_executable(fs, &p))
+            .map(|p| context::open_executable(fs, &p, None))
             .transpose()?;
         let execfn = if path.is_empty() {
             resolved_exe.clone()
@@ -294,12 +297,58 @@ pub fn exec_at(
         )
     };
     let mut space = UserAddressSpace::new().map_err(|_| Errno::NoMem)?;
-    let ids = {
+    let (new_creds, ids, at_secure, new_dumpable, clear_pdeath) = {
+        const SECURE_NOROOT: u32 = 1 << 0;
         let reg = REGISTRY.lock();
         let current = reg.group(pid).ok_or(Errno::Invalid)?;
+        let no_new_privs = reg.thread(pid).is_some_and(|t| t.no_new_privs);
         space.inherit_memory_limits(current.space.as_ref().ok_or(Errno::Invalid)?.as_space());
-        let c = &current.creds;
-        [c.ruid, c.euid, c.rgid, c.egid]
+        let mut next_creds = current.creds.try_clone().map_err(|_| Errno::NoMem)?;
+        if !no_new_privs {
+            let mode = image.mode();
+            if mode & 0o4000 != 0 {
+                next_creds.euid = image.uid();
+            }
+            // S_ISGID 仅在同时置位 S_IXGRP 时生效（无执行位时表示强制锁标记）。
+            if mode & 0o2000 != 0 && mode & 0o0010 != 0 {
+                next_creds.egid = image.gid();
+            }
+        }
+        next_creds.suid = next_creds.euid;
+        next_creds.fsuid = next_creds.euid;
+        next_creds.sgid = next_creds.egid;
+        next_creds.fsgid = next_creds.egid;
+        let is_root = next_creds.euid == 0 || next_creds.ruid == 0;
+        if is_root && (current.securebits & SECURE_NOROOT == 0) {
+            next_creds.cap_permitted = current.cap_bset & super::CAP_FULL_SET;
+            next_creds.cap_effective = if next_creds.euid == 0 {
+                next_creds.cap_permitted
+            } else {
+                0
+            };
+        } else {
+            next_creds.cap_permitted = 0;
+            next_creds.cap_effective = 0;
+        }
+        let id_changed =
+            next_creds.euid != current.creds.euid || next_creds.egid != current.creds.egid;
+        let at_secure = next_creds.euid != next_creds.ruid
+            || next_creds.egid != next_creds.rgid
+            || (next_creds.cap_permitted & !current.creds.cap_permitted != 0);
+        let new_dumpable = if at_secure || id_changed { 0u8 } else { 1u8 };
+        let ids = [
+            next_creds.ruid,
+            next_creds.euid,
+            next_creds.rgid,
+            next_creds.egid,
+        ];
+        (
+            next_creds,
+            ids,
+            at_secure,
+            new_dumpable,
+            at_secure || id_changed,
+        )
     };
     let main = elf::load_elf_source(&mut space, &image).map_err(load_error)?;
     // 堆起点只跟主映像（Linux mm->brk 语义），必须先于解释器装载计算
@@ -323,6 +372,7 @@ pub fn exec_at(
         interp.as_ref().map(|i| (i.entry, i.base)),
         &path,
         ids,
+        at_secure,
     )?;
     let mut next = TrapFrame::new();
     next[TrapFrameArgs::SEPC] = entry;
@@ -340,7 +390,7 @@ pub fn exec_at(
     }
     space.sync_rss();
     let mut exec_garbage = context::prepare_close_exec(fd_slots)?;
-    let (old_space, old_proc_kr, old_thread_kr, old_auth_kr) = {
+    let (old_space, old_creds, old_proc_kr, old_thread_kr, old_auth_kr) = {
         let mut locked = REGISTRY.lock();
         let reg = &mut *locked;
         let index = reg.group_index(pid).ok_or(Errno::Invalid)?;
@@ -355,10 +405,11 @@ pub fn exec_at(
         }
         // —— 提交段：发布备齐对象，无分配、无失败路径、无锁内 Drop ——
         let old_space = rec.space.replace(LocalSpace(space));
+        let old_creds = core::mem::replace(&mut rec.creds, new_creds);
         rec.signal.reset_for_exec();
         let had_posix_timers = !rec.posix_timers.is_empty();
         rec.posix_timers.clear();
-        rec.dumpable = 1;
+        rec.dumpable = new_dumpable;
         rec.keepcaps = false;
         rec.membarrier_registered = 0;
         let old_proc_kr = core::mem::replace(&mut rec.keyring.process_keyring, 0);
@@ -366,14 +417,30 @@ pub fn exec_at(
         let mut old_thread_kr = 0i32;
         let new_comm = crate::task::comm_from_path(&path);
         let tgid = rec.pid;
+        let pgid = rec.pgid;
+        let sid = rec.sid;
+        let proc_ids = [
+            rec.creds.ruid,
+            rec.creds.euid,
+            rec.creds.suid,
+            rec.creds.fsuid,
+            rec.creds.rgid,
+            rec.creds.egid,
+            rec.creds.sgid,
+            rec.creds.fsgid,
+        ];
         if let Some(thread) = reg.threads.iter_mut().find(|t| t.tid == pid) {
             thread.signal.reset_for_exec();
             thread.clear_child_tid = 0;
             thread.robust_list = 0;
             thread.comm = new_comm;
+            if clear_pdeath {
+                thread.pdeath_signal = 0;
+            }
             old_thread_kr = core::mem::replace(&mut thread.thread_keyring, 0);
         }
         rec.did_exec = true;
+        crate::task::proc_table_sync(tgid, pgid, sid, proc_ids);
         crate::task::proc_table_set_cmdline(tgid, cmdline);
         crate::task::proc_table_set_comm(tgid, new_comm);
         if let Some(ctx) = rec.fs.as_mut() {
@@ -386,10 +453,17 @@ pub fn exec_at(
             super::recompute_next_itimer(reg);
         }
         *frame = next;
-        (old_space, old_proc_kr, old_thread_kr, old_auth_kr)
+        (
+            old_space,
+            old_creds,
+            old_proc_kr,
+            old_thread_kr,
+            old_auth_kr,
+        )
     };
-    // 锁外析构旧地址空间、已关闭的 CLOEXEC 描述符/AIO 上下文与旧密钥环，避免持 REGISTRY 触发释放锁。
+    // 锁外析构旧地址空间、旧凭证、已关闭的 CLOEXEC 描述符/AIO 上下文与旧密钥环，避免持 REGISTRY 触发释放锁。
     drop(old_space);
+    drop(old_creds);
     drop(exec_garbage);
     super::keyring::release_exec_rings(old_proc_kr, old_thread_kr, old_auth_kr);
     super::sched::wake_vfork(pid);

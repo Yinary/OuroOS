@@ -51,6 +51,8 @@ impl ExitInfo {
 }
 
 /// Linux 能力位编号（include/uapi/linux/capability.h）。
+pub const CAP_DAC_OVERRIDE: u32 = 1;
+pub const CAP_DAC_READ_SEARCH: u32 = 2;
 pub const CAP_KILL: u32 = 5;
 pub const CAP_SETPCAP: u32 = 8;
 pub const CAP_SYS_ADMIN: u32 = 21;

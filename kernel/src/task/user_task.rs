@@ -61,13 +61,14 @@ pub fn spawn_user(name: &'static str, elf: &[u8]) -> Result<Pid, SpawnError> {
         .map_err(|_| SpawnError::OutOfMemory)?;
     arg0.push_str(name);
     let ids = [0; 4];
-    let sp = super::exec::stack(&space, &[arg0], &[], &entry, None, name, ids).map_err(|e| {
-        if e == Errno::Io {
-            SpawnError::NoEntropy
-        } else {
-            SpawnError::OutOfMemory
-        }
-    })?;
+    let sp =
+        super::exec::stack(&space, &[arg0], &[], &entry, None, name, ids, false).map_err(|e| {
+            if e == Errno::Io {
+                SpawnError::NoEntropy
+            } else {
+                SpawnError::OutOfMemory
+            }
+        })?;
     frame[TrapFrameArgs::SP] = sp;
     let task = Task::new_user(pid, pid, name, frame).map_err(|_| SpawnError::OutOfMemory)?;
 
