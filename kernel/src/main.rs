@@ -74,6 +74,8 @@ fn rust_main(hartid: usize) {
     while TIMER_TICKS.load(Ordering::Relaxed) < config::BOOT_TICKS {
         spin_loop();
     }
+    #[cfg(debug_assertions)]
+    hal::self_test_idle();
 
     // 墙钟与 RTC 的秒边界对齐一次。
     time::align_realtime();

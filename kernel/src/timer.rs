@@ -48,6 +48,8 @@ pub fn events() -> u64 {
 /// 返回这次中断是否跨过了一拍。
 pub fn on_interrupt() -> bool {
     EVENTS.fetch_add(1, Ordering::Relaxed);
+    // 单次硬件定时器已触发并停止，清空缓存以保证下面 arm() 必定重新装入硬件。
+    ARMED_NS.store(0, Ordering::Relaxed);
     let now = now_ns();
     let mut next = NEXT_TICK_NS.load(Ordering::Relaxed);
     let mut ticked = false;

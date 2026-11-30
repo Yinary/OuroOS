@@ -113,7 +113,7 @@
 | 页表 | 只用 `PAGE_SIZE`、`MappingFlags`、`PageTable::current/root`、`TLB`；页表服务自建（缺陷 1/2） |
 | 上下文切换 | `kernel/hal.rs` 在 PolyHAL `KContext` + `context_switch` 外保存内核 FP 现场；页表切换自管，不用 `context_switch_pt` |
 | LA TLB refill | 自写向量（QEMU 10.0.2 LDPTE 丢 NR/NX）；SAVE3 暂存 t1 |
-| 架构辅助 | `fence_icache` 由框架封装；`read_current_tp` 与单核 idle 等待由 `kernel/hal.rs` 封装（la 自旋等钟） |
+| 架构辅助 | `fence_icache` 由框架封装；`read_current_tp` 与单核 idle 等待由 `kernel/hal.rs` 封装（双架构统一经 `polyhal::instruction::hlt()`：rv `wfi` / la `idle 0`） |
 
 ### 2.2 已知缺陷
 
@@ -141,7 +141,7 @@ polyhal 与 polyhal-trap 0.4.0 整 crate vendor 至 `third_party/polyhal`
 polyhal-boot 仍走 crates.io。polyhal-trap 的补丁：#5 TrapType 直达、
 #7 Unhandled 转交、la `from_user` 补齐、la 非对齐事件交 OS 安全模拟、
 完整 FP 现场与显式用户返回状态、用户断点保留故障 PC。polyhal 的补丁：
-#13 rv 时钟频率读设备树、#8 percpu 直映 `ptr::add` UB 修复。清单与升级回归见各目录 README；不得直接编辑
+#13 rv 时钟频率读设备树、#8 percpu 直映 `ptr::add` UB 修复、la `hlt()`（`idle 0`）与单次定时器过期续设修复。清单与升级回归见各目录 README；不得直接编辑
 `~/.cargo/registry`。上游 PR（MIT）待提。
 
 ## 3. task 契约
@@ -249,13 +249,13 @@ try_lock 失败即报告“持锁跨调度”。
 |---|---|
 | #5/#7 分类器 | vendor 已修；模拟器内部/未知中断见 §2 #9/#10 |
 | #8 polyhal percpu | 已修：vendor 修复直映指针算术，`selftest` 已移除 `-Zub-checks=no` |
-| la idle | 自旋等钟；Deadline 依赖硬件时钟读数，不阻塞正确性。取舍，理由待补，见 §4.4 |
+| la idle | 已修：vendor 补齐 `hlt()`（`idle 0`）并修复单次定时器过期续设，`wait_for_interrupt` 双架构统一阻塞等中断 |
 | 进程间输出交错 | 时间片在两次 `write` 之间到期时让出，另一进程的输出会插入同一行。basic 的 `test_pipe` 自带 `printf` 一行发三次 `write`，判分要求整行完整，本机出现率约 6%，每次少 3 分。暂不处理 |
 
 | 欠账 | 现状 / 计划 |
 |---|---|
 | pipe/子进程唤醒的精确订阅 | 单管道阻塞读写已改为按管道实例号定向唤醒（`WaitReason::PipeId`，16 槽无锁原子队列，槽满退回全局广播）；`ppoll`/`pselect6`、套接字与子进程退出仍用宽松匹配 + Mesa 重执行，新增状态变化须补 `request_pipe_wake`/`request_pipe_id_wake` |
-| polyhal 本体 vendor | la idle 封装（#8 已修） |
+| polyhal 本体 vendor | #8 与 la idle 封装均已修复 |
 
 **非目标：SMP/多核不做。** 单核下保留 !Send/LocalSpace、percpu、
 全量 TLB flush 等不变量。若重开多核，须重审 TLB shootdown、调度器
@@ -425,7 +425,6 @@ FS 通过 `fs::mapping` 注册 MM 映射钩子：注册后，长度改变先由 
 | 设备节点存于内核注册表 | 评测盘不包含动态 devtmpfs 节点，注册表与 `mknodat` 结合即可按主次设备号无硬编码解析挂载 | 重启后内存注册表丢失，依赖启动器按需重建 |
 | 根卷按总线枚举顺序扫描 | 不写死块设备名或路径，同一内核二进制可同时适配无盘冒烟、自建盘与官方双盘布局 | 挂载多块可识别 Ext4 盘时由枚举次序决定根卷 |
 | 等待表满退化为就绪让出、互等不检死锁 | 调度器保持零动态分配与固定 O(1) 唤醒开销，符合 Mesa 风格条件重查语义 | 极端满表时轮询占时间片；用户态互锁依赖外部超时终止 |
-| LoongArch64 空闲循环自旋等钟 | PolyHAL 0.4.0 未封装可验证的 LA64 `idle` 唤醒原语，自旋保证定时唤醒确定性（属 HAL 欠账） | 空闲期间占满单核宿主 CPU |
 | 进程间 `write` 交错暂不额外串行化 | `write(1)` 按标准本身不保证跨多次调用的整行原子性，不为单测例添加跨调用全局行锁 | 极少数分多次 `write` 的输出偶发交错 |
 
 ### 4.5 信号契约
