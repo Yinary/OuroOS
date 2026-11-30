@@ -4,12 +4,14 @@
 
 use super::{
     directory, le16, le32, put16, put32, Device, Error, Group, Inode, Result, Volume, BLOCK_SIZE,
-    GROUP_DESC_SIZE, INODE_SIZE, REGULAR, TYPE_MASK,
+    DIRECTORY, GROUP_DESC_SIZE, INODE_SIZE, REGULAR, ROOT_INODE, TYPE_MASK,
 };
 use alloc::vec::Vec;
 
 const DIRECT: usize = 12;
 const LINK_MAX: u16 = 32_000;
+const FT_REG_FILE: u8 = 1;
+const FT_DIR: u8 = 2;
 
 struct Edit {
     block: u32,
@@ -183,6 +185,30 @@ impl<'a, D: Device> Transaction<'a, D> {
         self.bitmap(&group, false, pos % stride, false)
     }
 
+    fn read_block_tx(&mut self, block: u32, dst: &mut [u8; BLOCK_SIZE]) -> Result<()> {
+        if let Some(edit) = self.edits.iter().find(|entry| entry.block == block) {
+            dst.copy_from_slice(&edit.new);
+            return Ok(());
+        }
+        self.volume.read_block(block, dst)
+    }
+
+    fn adjust_used_dirs(&mut self, ino: u32, inc: bool) -> Result<()> {
+        let index = (ino - 1) / self.volume.geometry.inodes_per_group;
+        let group = self.volume.group(index)?;
+        let (block, pos) = split_offset(group.offset)?;
+        let desc = self.edit(block)?;
+        let field = pos + 16;
+        let cur = le16(desc, field);
+        let next = if inc {
+            cur.checked_add(1).ok_or(Error::Invalid)?
+        } else {
+            cur.checked_sub(1).ok_or(Error::Invalid)?
+        };
+        put16(desc, field, next);
+        Ok(())
+    }
+
     fn commit(self) -> Result<()> {
         for (index, edit) in self.edits.iter().enumerate() {
             if let Err(err) = self
@@ -284,13 +310,20 @@ fn touch(raw: &mut [u8], now: u32) {
     put32(raw, 16, now);
 }
 
-fn write_entry(data: &mut [u8], offset: usize, length: usize, ino: u32, name: &[u8]) {
+fn write_entry(
+    data: &mut [u8],
+    offset: usize,
+    length: usize,
+    ino: u32,
+    file_type: u8,
+    name: &[u8],
+) {
     let entry = &mut data[offset..offset + length];
     entry.fill(0);
     put32(entry, 0, ino);
     put16(entry, 4, length as u16);
     entry[6] = name.len() as u8;
-    entry[7] = 1;
+    entry[7] = file_type;
     entry[8..8 + name.len()].copy_from_slice(name);
 }
 
@@ -461,10 +494,395 @@ impl<D: Device> Volume<D> {
         put16(raw, 26, 1);
         put32(raw, 8, now);
         touch(raw, now);
-        insert(&mut tx, slot, ino, name)?;
+        insert(&mut tx, slot, ino, FT_REG_FILE, name)?;
         touch(tx.inode(dir.offset)?, now);
         tx.commit()?;
         Ok(ino)
+    }
+
+    /// 在线性目录中创建子目录（自动初始化 `.` / `..` 并递增组目录计数）。
+    pub(crate) fn mkdir(
+        &mut self,
+        parent: u32,
+        name: &[u8],
+        mode: u16,
+        owner: (u32, u32),
+        now: u32,
+    ) -> Result<u32> {
+        let mut tx = Transaction::begin(self)?;
+        let dir = tx.volume.read_inode(parent)?;
+        if !dir.is_dir() {
+            return Err(Error::NotDir);
+        }
+        if dir.links() >= LINK_MAX {
+            return Err(Error::TooManyLinks);
+        }
+        let slot = insert_slot_or_grow(&mut tx, parent, &dir, name)?;
+        let group = (parent - 1) / tx.volume.geometry.inodes_per_group;
+        let ino = tx.allocate(group, true)?;
+        let data_block = tx.allocate(group, false)?;
+        tx.adjust_used_dirs(ino, true)?;
+
+        let blk = tx.edit(data_block)?;
+        blk.fill(0);
+        write_entry(blk, 0, 12, ino, FT_DIR, b".");
+        write_entry(blk, 12, BLOCK_SIZE - 12, parent, FT_DIR, b"..");
+
+        let offset = tx.volume.inode_offset(ino)?;
+        let raw = tx.inode(offset)?;
+        raw.fill(0);
+        put16(raw, 0, DIRECTORY | (mode & 0o7777));
+        put16(raw, 2, owner.0 as u16);
+        put16(raw, 120, (owner.0 >> 16) as u16);
+        put32(raw, 4, BLOCK_SIZE as u32);
+        put16(raw, 24, owner.1 as u16);
+        put16(raw, 122, (owner.1 >> 16) as u16);
+        put16(raw, 26, 2);
+        put32(raw, 28, (BLOCK_SIZE / 512) as u32);
+        put32(raw, 40, data_block);
+        put32(raw, 8, now);
+        touch(raw, now);
+
+        insert(&mut tx, slot, ino, FT_DIR, name)?;
+        let parent_raw = tx.inode(dir.offset)?;
+        put16(parent_raw, 26, dir.links() + 1);
+        touch(parent_raw, now);
+        tx.commit()?;
+        Ok(ino)
+    }
+
+    /// 删除空目录，回收其数据块与 inode 并递减父目录链接数与组目录计数。
+    pub(crate) fn rmdir(&mut self, parent: u32, name: &[u8], now: u32) -> Result<u32> {
+        let mut tx = Transaction::begin(self)?;
+        name_len(name)?;
+        let dir = tx.volume.read_inode(parent)?;
+        let (hit, _) = tx.volume.scan_directory(&dir, name, 0)?;
+        let hit = hit.ok_or(Error::NotFound)?;
+        if hit.ino == ROOT_INODE {
+            return Err(Error::Invalid);
+        }
+        let target = tx.volume.read_inode(hit.ino)?;
+        if !target.is_dir() {
+            return Err(Error::NotDir);
+        }
+        if target.flags() != 0 {
+            return Err(Error::Unsupported);
+        }
+        if !tx.volume.dir_is_empty(&target)? {
+            return Err(Error::NotEmpty);
+        }
+        free_direct_inode(&mut tx, hit.ino, &target, now)?;
+        tx.adjust_used_dirs(hit.ino, false)?;
+        remove_hit(&mut tx, &hit)?;
+        let parent_raw = tx.inode(dir.offset)?;
+        put16(parent_raw, 26, dir.links().saturating_sub(1));
+        touch(parent_raw, now);
+        tx.commit()?;
+        Ok(hit.ino)
+    }
+
+    /// 调整普通文件长度（支持直接块范围内的缩短释放与稀疏扩展清尾）。
+    pub(crate) fn truncate(&mut self, ino: u32, length: u64, now: u32) -> Result<()> {
+        let mut tx = Transaction::begin(self)?;
+        let inode = tx.volume.regular(ino)?;
+        if length > (DIRECT * BLOCK_SIZE) as u64
+            || (DIRECT..15).any(|index| inode.pointer(index) != 0)
+        {
+            return Err(Error::Unsupported);
+        }
+        let old = inode.size();
+        if length == old {
+            touch(tx.inode(inode.offset)?, now);
+            return tx.commit();
+        }
+        let mut pointers = [0u32; DIRECT];
+        for (i, slot) in pointers.iter_mut().enumerate() {
+            let block = inode.pointer(i);
+            if block != 0 {
+                tx.volume.check_allocated_block(block)?;
+            }
+            *slot = block;
+        }
+        let mut freed_sectors = 0u32;
+        if length > old {
+            let old_usize = old as usize;
+            if old_usize % BLOCK_SIZE != 0 {
+                let block = pointers[old_usize / BLOCK_SIZE];
+                if block != 0 {
+                    tx.edit(block)?[old_usize % BLOCK_SIZE..BLOCK_SIZE].fill(0);
+                }
+            }
+        } else {
+            let new_usize = length as usize;
+            let keep_blocks = new_usize.div_ceil(BLOCK_SIZE);
+            if new_usize % BLOCK_SIZE != 0 {
+                let block = pointers[new_usize / BLOCK_SIZE];
+                if block != 0 {
+                    tx.edit(block)?[new_usize % BLOCK_SIZE..BLOCK_SIZE].fill(0);
+                }
+            }
+            for block in pointers.iter_mut().skip(keep_blocks) {
+                if *block != 0 {
+                    tx.free_block(*block)?;
+                    *block = 0;
+                    freed_sectors += (BLOCK_SIZE / 512) as u32;
+                }
+            }
+        }
+        let raw = tx.inode(inode.offset)?;
+        for (i, &block) in pointers.iter().enumerate() {
+            put32(raw, 40 + 4 * i, block);
+        }
+        let sectors = le32(raw, 28)
+            .checked_sub(freed_sectors)
+            .ok_or(Error::Invalid)?;
+        put32(raw, 28, sectors);
+        put32(raw, 4, length as u32);
+        put32(raw, 108, (length >> 32) as u32);
+        touch(raw, now);
+        tx.commit()
+    }
+
+    /// 同卷移动或重命名文件/目录（支持 `no_replace`；若回收了被覆盖的孤立 inode 则返回其编号）。
+    pub(crate) fn rename(
+        &mut self,
+        old_parent: u32,
+        old_name: &[u8],
+        new_parent: u32,
+        new_name: &[u8],
+        no_replace: bool,
+        now: u32,
+    ) -> Result<Option<u32>> {
+        let mut tx = Transaction::begin(self)?;
+        name_len(old_name)?;
+        name_len(new_name)?;
+        if old_parent == new_parent && old_name == new_name {
+            let dir = tx.volume.read_inode(old_parent)?;
+            let (hit, _) = tx.volume.scan_directory(&dir, old_name, 0)?;
+            hit.ok_or(Error::NotFound)?;
+            return Ok(None);
+        }
+        let old_dir = tx.volume.read_inode(old_parent)?;
+        let new_dir = tx.volume.read_inode(new_parent)?;
+        let (src_hit, _) = tx.volume.scan_directory(&old_dir, old_name, 0)?;
+        let src_hit = src_hit.ok_or(Error::NotFound)?;
+        let src_inode = tx.volume.read_inode(src_hit.ino)?;
+        let src_is_dir = src_inode.is_dir();
+        let src_ft = if src_is_dir {
+            FT_DIR
+        } else {
+            match src_inode.mode() & TYPE_MASK {
+                REGULAR => FT_REG_FILE,
+                0xa000 => 7,
+                _ => return Err(Error::Unsupported),
+            }
+        };
+
+        // 禁止将目录移动到自身子树之下。
+        if src_is_dir && old_parent != new_parent {
+            let mut cur = new_parent;
+            let mut steps = 0usize;
+            while cur != ROOT_INODE {
+                if cur == src_hit.ino {
+                    return Err(Error::Invalid);
+                }
+                cur = tx.volume.lookup(cur, b"..")?;
+                steps += 1;
+                if steps > 4096 {
+                    return Err(Error::Invalid);
+                }
+            }
+            if new_dir.links() >= LINK_MAX {
+                return Err(Error::TooManyLinks);
+            }
+        }
+
+        let (dst_hit, _) = tx.volume.scan_directory(&new_dir, new_name, 0)?;
+        let mut reclaimed = None;
+        if let Some(ref dh) = dst_hit {
+            if no_replace {
+                return Err(Error::Exists);
+            }
+            if dh.ino == src_hit.ino {
+                return Ok(None);
+            }
+            let dst_inode = tx.volume.read_inode(dh.ino)?;
+            let dst_is_dir = dst_inode.is_dir();
+            if src_is_dir && !dst_is_dir {
+                return Err(Error::NotDir);
+            }
+            if !src_is_dir && dst_is_dir {
+                return Err(Error::IsDir);
+            }
+            if dst_is_dir {
+                if dh.ino == ROOT_INODE {
+                    return Err(Error::Invalid);
+                }
+                if !tx.volume.dir_is_empty(&dst_inode)? {
+                    return Err(Error::NotEmpty);
+                }
+                free_direct_inode(&mut tx, dh.ino, &dst_inode, now)?;
+                tx.adjust_used_dirs(dh.ino, false)?;
+                reclaimed = Some(dh.ino);
+            } else if dst_inode.links() == 1 {
+                free_direct_inode(&mut tx, dh.ino, &dst_inode, now)?;
+                reclaimed = Some(dh.ino);
+            } else {
+                let raw = tx.inode(dst_inode.offset)?;
+                put16(raw, 26, dst_inode.links() - 1);
+                put32(raw, 12, now);
+            }
+            // 原地覆写目标目录项的 inode 与 file_type。
+            let dst_blk = tx.edit(dh.block)?;
+            put32(dst_blk, dh.offset, src_hit.ino);
+            dst_blk[dh.offset + 7] = src_ft;
+        }
+
+        // 从源父目录移除旧项（若同目录且已覆写目标项，先移除源项不会影响目标项偏移）。
+        remove_hit(&mut tx, &src_hit)?;
+
+        if dst_hit.is_none() {
+            // 在目标父目录插入新项（通过 tx-aware 扫描，兼容同目录重命名释放的空间）。
+            let slot = insert_slot_or_grow_tx(&mut tx, new_parent, &new_dir, new_name)?;
+            insert(&mut tx, slot, src_hit.ino, src_ft, new_name)?;
+        }
+
+        // 若移动了目录且跨父目录，更新其 `..` 与两父目录链接数。
+        if src_is_dir {
+            if old_parent != new_parent {
+                let first_blk = src_inode.pointer(0);
+                if first_blk == 0 {
+                    return Err(Error::Invalid);
+                }
+                let blk = tx.edit(first_blk)?;
+                let mut dotdot_off = None;
+                {
+                    let blk_arr: &[u8; BLOCK_SIZE] =
+                        (&*blk).try_into().map_err(|_| Error::Invalid)?;
+                    let mut off = 0;
+                    while off < BLOCK_SIZE {
+                        let entry = directory::entry_at(blk_arr, off)?;
+                        if entry.ino != 0 && entry.name == b".." {
+                            dotdot_off = Some(off);
+                            break;
+                        }
+                        off = entry.next;
+                    }
+                }
+                let dotdot_off = dotdot_off.ok_or(Error::Invalid)?;
+                put32(blk, dotdot_off, new_parent);
+                let old_raw = tx.inode(old_dir.offset)?;
+                put16(old_raw, 26, old_dir.links().saturating_sub(1));
+                touch(old_raw, now);
+
+                let new_raw = tx.inode(new_dir.offset)?;
+                let base_links = le16(new_raw, 26);
+                let delta = if dst_hit.is_some() { 0 } else { 1 };
+                put16(new_raw, 26, base_links + delta);
+                touch(new_raw, now);
+            } else if dst_hit.is_some() {
+                // 同父目录下用目录覆盖了另一个空目录：父目录链接数减 1。
+                let old_raw = tx.inode(old_dir.offset)?;
+                let base_links = le16(old_raw, 26);
+                put16(old_raw, 26, base_links.saturating_sub(1));
+                touch(old_raw, now);
+            } else {
+                touch(tx.inode(old_dir.offset)?, now);
+            }
+        } else {
+            touch(tx.inode(old_dir.offset)?, now);
+            if old_parent != new_parent {
+                touch(tx.inode(new_dir.offset)?, now);
+            }
+        }
+        put32(tx.inode(src_inode.offset)?, 12, now);
+        tx.commit()?;
+        Ok(reclaimed)
+    }
+
+    /// 修改 inode 的 07777 权限位并更新 ctime。
+    pub(crate) fn chmod(&mut self, ino: u32, mode: u16, now: u32) -> Result<()> {
+        let mut tx = Transaction::begin(self)?;
+        let inode = tx.volume.read_inode(ino)?;
+        let raw = tx.inode(inode.offset)?;
+        let new_mode = (inode.mode() & TYPE_MASK) | (mode & 0o7777);
+        put16(raw, 0, new_mode);
+        put32(raw, 12, now);
+        tx.commit()
+    }
+
+    /// 修改 inode 的属主与属组（None 保留），并按 POSIX 清除普通文件的 set-ID 位。
+    pub(crate) fn chown(
+        &mut self,
+        ino: u32,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        now: u32,
+    ) -> Result<()> {
+        let mut tx = Transaction::begin(self)?;
+        let inode = tx.volume.read_inode(ino)?;
+        let raw = tx.inode(inode.offset)?;
+        if let Some(u) = uid {
+            put16(raw, 2, u as u16);
+            put16(raw, 120, (u >> 16) as u16);
+        }
+        if let Some(g) = gid {
+            put16(raw, 24, g as u16);
+            put16(raw, 122, (g >> 16) as u16);
+        }
+        if (uid.is_some() || gid.is_some()) && inode.mode() & TYPE_MASK == REGULAR {
+            let mut m = inode.mode();
+            m &= !0o4000;
+            if m & 0o0010 != 0 {
+                m &= !0o2000;
+            }
+            put16(raw, 0, m);
+        }
+        put32(raw, 12, now);
+        tx.commit()
+    }
+
+    /// 更新 inode 的 atime/mtime 并刷新 ctime。
+    pub(crate) fn utimens(
+        &mut self,
+        ino: u32,
+        atime: Option<u32>,
+        mtime: Option<u32>,
+        now: u32,
+    ) -> Result<()> {
+        let mut tx = Transaction::begin(self)?;
+        let inode = tx.volume.read_inode(ino)?;
+        let raw = tx.inode(inode.offset)?;
+        if let Some(a) = atime {
+            put32(raw, 8, a);
+        }
+        if let Some(m) = mtime {
+            put32(raw, 16, m);
+        }
+        put32(raw, 12, now);
+        tx.commit()
+    }
+
+    fn dir_is_empty(&mut self, dir: &Inode) -> Result<bool> {
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(BLOCK_SIZE)
+            .map_err(|_| Error::NoMemory)?;
+        buffer.resize(BLOCK_SIZE, 0);
+        let buffer = buffer.first_chunk_mut::<BLOCK_SIZE>().ok_or(Error::Io)?;
+        for logical in 0..dir.size() / BLOCK_SIZE as u64 {
+            let block = self.mapped_block(dir, logical)?.ok_or(Error::Invalid)?;
+            self.read_block(block, buffer)?;
+            let mut offset = 0;
+            while offset < BLOCK_SIZE {
+                let entry = directory::entry_at(buffer, offset)?;
+                if entry.ino != 0 && entry.name != b"." && entry.name != b".." {
+                    return Ok(false);
+                }
+                offset = entry.next;
+            }
+        }
+        Ok(true)
     }
 
     /// 通过直接块指针写入普通文件，成功返回完整写入量。
@@ -549,7 +967,7 @@ impl<D: Device> Volume<D> {
         let raw = tx.inode(inode.offset)?;
         put16(raw, 26, inode.links() + 1);
         put32(raw, 12, now);
-        insert(&mut tx, slot, ino, name)?;
+        insert(&mut tx, slot, ino, FT_REG_FILE, name)?;
         touch(tx.inode(dir.offset)?, now);
         tx.commit()
     }
@@ -563,46 +981,157 @@ impl<D: Device> Volume<D> {
         let hit = hit.ok_or(Error::NotFound)?;
         let inode = tx.volume.regular(hit.ino)?;
         if inode.links() == 1 {
-            if (DIRECT..15).any(|index| inode.pointer(index) != 0) || le32(&inode.raw, 104) != 0 {
-                return Err(Error::Unsupported);
-            }
-            let mut sectors = 0;
-            for index in 0..DIRECT {
-                let block = inode.pointer(index);
-                if block != 0 {
-                    tx.free_block(block)?;
-                    sectors += (BLOCK_SIZE / 512) as u32;
-                }
-            }
-            if sectors != le32(&inode.raw, 28) {
-                return Err(Error::Invalid);
-            }
-            tx.free_inode(hit.ino)?;
-            let raw = tx.inode(inode.offset)?;
-            raw.fill(0);
-            put32(raw, 20, now.max(1));
+            free_direct_inode(&mut tx, hit.ino, &inode, now)?;
         } else {
             let raw = tx.inode(inode.offset)?;
             put16(raw, 26, inode.links() - 1);
             put32(raw, 12, now);
         }
-        let data = tx.edit(hit.block)?;
-        if let Some(previous) = hit.previous {
-            put16(data, previous + 4, (hit.next - previous) as u16);
-        } else {
-            data[hit.offset..hit.next].fill(0);
-            put16(data, hit.offset + 4, (hit.next - hit.offset) as u16);
-        }
+        remove_hit(&mut tx, &hit)?;
         touch(tx.inode(dir.offset)?, now);
         tx.commit()
     }
 }
 
-fn insert<D: Device>(tx: &mut Transaction<'_, D>, slot: Slot, ino: u32, name: &[u8]) -> Result<()> {
+fn free_direct_inode<D: Device>(
+    tx: &mut Transaction<'_, D>,
+    ino: u32,
+    inode: &Inode,
+    now: u32,
+) -> Result<()> {
+    if (DIRECT..15).any(|index| inode.pointer(index) != 0) || le32(&inode.raw, 104) != 0 {
+        return Err(Error::Unsupported);
+    }
+    let mut sectors = 0;
+    for index in 0..DIRECT {
+        let block = inode.pointer(index);
+        if block != 0 {
+            tx.free_block(block)?;
+            sectors += (BLOCK_SIZE / 512) as u32;
+        }
+    }
+    if sectors != le32(&inode.raw, 28) {
+        return Err(Error::Invalid);
+    }
+    tx.free_inode(ino)?;
+    let raw = tx.inode(inode.offset)?;
+    raw.fill(0);
+    put32(raw, 20, now.max(1));
+    Ok(())
+}
+
+fn remove_hit<D: Device>(tx: &mut Transaction<'_, D>, hit: &Hit) -> Result<()> {
+    let data = tx.edit(hit.block)?;
+    if let Some(previous) = hit.previous {
+        put16(data, previous + 4, (hit.next - previous) as u16);
+    } else {
+        data[hit.offset..hit.next].fill(0);
+        put16(data, hit.offset + 4, (hit.next - hit.offset) as u16);
+    }
+    Ok(())
+}
+
+fn grow_dir_block<D: Device>(
+    tx: &mut Transaction<'_, D>,
+    parent_ino: u32,
+    dir: &Inode,
+) -> Result<Slot> {
+    let cur_blocks = (dir.size() / BLOCK_SIZE as u64) as usize;
+    if cur_blocks >= DIRECT {
+        return Err(Error::NoSpace);
+    }
+    let preferred = (parent_ino - 1) / tx.volume.geometry.inodes_per_group;
+    let new_block = tx.allocate(preferred, false)?;
+    tx.edit(new_block)?.fill(0);
+    let raw = tx.inode(dir.offset)?;
+    put32(raw, 40 + cur_blocks * 4, new_block);
+    put32(raw, 4, ((cur_blocks + 1) * BLOCK_SIZE) as u32);
+    let sectors = le32(raw, 28)
+        .checked_add((BLOCK_SIZE / 512) as u32)
+        .ok_or(Error::Invalid)?;
+    put32(raw, 28, sectors);
+    Ok(Slot {
+        block: new_block,
+        offset: 0,
+        length: BLOCK_SIZE,
+        split: None,
+    })
+}
+
+fn insert_slot_or_grow<D: Device>(
+    tx: &mut Transaction<'_, D>,
+    parent_ino: u32,
+    dir: &Inode,
+    name: &[u8],
+) -> Result<Slot> {
+    let needed = name_len(name)?;
+    let (hit, slot) = tx.volume.scan_directory(dir, name, needed)?;
+    if hit.is_some() {
+        return Err(Error::Exists);
+    }
+    match slot {
+        Some(s) => Ok(s),
+        None => grow_dir_block(tx, parent_ino, dir),
+    }
+}
+
+fn insert_slot_or_grow_tx<D: Device>(
+    tx: &mut Transaction<'_, D>,
+    parent_ino: u32,
+    dir: &Inode,
+    name: &[u8],
+) -> Result<Slot> {
+    let needed = name_len(name)?;
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(BLOCK_SIZE)
+        .map_err(|_| Error::NoMemory)?;
+    buffer.resize(BLOCK_SIZE, 0);
+    let buffer = buffer.first_chunk_mut::<BLOCK_SIZE>().ok_or(Error::Io)?;
+    let mut slot = None;
+    for logical in 0..dir.size() / BLOCK_SIZE as u64 {
+        let block = tx
+            .volume
+            .mapped_block(dir, logical)?
+            .ok_or(Error::Invalid)?;
+        tx.read_block_tx(block, buffer)?;
+        let mut offset = 0;
+        while offset < BLOCK_SIZE {
+            let entry = directory::entry_at(buffer, offset)?;
+            let len = entry.next - offset;
+            let used = if entry.ino == 0 {
+                0
+            } else {
+                dir_size(entry.name.len())
+            };
+            if slot.is_none() && len - used >= needed {
+                slot = Some(Slot {
+                    block,
+                    offset: offset + used,
+                    length: len - used,
+                    split: (used != 0).then_some(offset),
+                });
+            }
+            offset = entry.next;
+        }
+    }
+    match slot {
+        Some(s) => Ok(s),
+        None => grow_dir_block(tx, parent_ino, dir),
+    }
+}
+
+fn insert<D: Device>(
+    tx: &mut Transaction<'_, D>,
+    slot: Slot,
+    ino: u32,
+    file_type: u8,
+    name: &[u8],
+) -> Result<()> {
     let data = tx.edit(slot.block)?;
     if let Some(previous) = slot.split {
         put16(data, previous + 4, (slot.offset - previous) as u16);
     }
-    write_entry(data, slot.offset, slot.length, ino, name);
+    write_entry(data, slot.offset, slot.length, ino, file_type, name);
     Ok(())
 }

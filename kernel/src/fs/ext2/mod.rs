@@ -30,6 +30,7 @@ pub(super) enum Error {
     Exists,
     NotDir,
     IsDir,
+    NotEmpty,
     NoSpace,
     TooManyLinks,
     Range,

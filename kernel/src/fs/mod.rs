@@ -63,9 +63,11 @@ pub(crate) fn update_times(
     times_was_null: bool,
     credentials: &crate::task::Credentials,
 ) -> Result<(), Errno> {
-    if !vfs::is_ext4(ino) {
-        return Err(Errno::NotSupported);
-    }
+    let is_ext2 = match vfs::classify(ino) {
+        vfs::BackendKind::Ext4 => false,
+        vfs::BackendKind::Ext2 => true,
+        _ => return Err(Errno::NotSupported),
+    };
     let inode_flags = xattr::get_inode_flags(ino);
     if inode_flags & xattr::FS_IMMUTABLE_FL != 0 {
         return Err(Errno::Perm);
@@ -85,7 +87,11 @@ pub(crate) fn update_times(
     } else if !is_owner && !has_fowner {
         return Err(Errno::Perm);
     }
-    ext4::update_times(ino, times)?;
+    if is_ext2 {
+        ext2_mount::update_times(ino, times)?;
+    } else {
+        ext4::update_times(ino, times)?;
+    }
     if inotify::has_watches() {
         let is_dir = meta.mode & 0xf000 == 0x4000;
         inotify::notify_inode(ino, inotify::IN_ATTRIB, is_dir);
@@ -105,15 +111,12 @@ pub(crate) fn set_owner(
     gid: Option<u32>,
     credentials: &crate::task::Credentials,
 ) -> Result<(), Errno> {
-    let is_memfd = match vfs::classify(ino) {
-        vfs::BackendKind::Ext4 => false,
-        vfs::BackendKind::Memfd => true,
+    let kind = vfs::classify(ino);
+    let info = match kind {
+        vfs::BackendKind::Ext4 => ext4::metadata(ino)?,
+        vfs::BackendKind::Ext2 => ext2_mount::metadata(ino)?,
+        vfs::BackendKind::Memfd => memfd::metadata(ino)?,
         _ => return Err(Errno::NotSupported),
-    };
-    let info = if is_memfd {
-        memfd::metadata(ino)?
-    } else {
-        ext4::metadata(ino)?
     };
     if xattr::get_inode_flags(ino) & (xattr::FS_IMMUTABLE_FL | xattr::FS_APPEND_FL) != 0 {
         return Err(Errno::Perm);
@@ -127,10 +130,11 @@ pub(crate) fn set_owner(
             return Err(Errno::Perm);
         }
     }
-    if is_memfd {
-        memfd::set_owner(ino, uid, gid)?;
-    } else {
-        ext4::set_owner(ino, uid, gid)?;
+    match kind {
+        vfs::BackendKind::Memfd => memfd::set_owner(ino, uid, gid)?,
+        vfs::BackendKind::Ext2 => ext2_mount::set_owner(ino, uid, gid)?,
+        vfs::BackendKind::Ext4 => ext4::set_owner(ino, uid, gid)?,
+        _ => return Err(Errno::NotSupported),
     }
     if inotify::has_watches() {
         inotify::notify_inode(ino, inotify::IN_ATTRIB, info.mode & 0xf000 == 0x4000);
@@ -856,7 +860,11 @@ pub fn create(parent: u32, name: &str, mode: u16, owner: (u32, u32)) -> Result<u
             ext4::create_with_owner(dev_ino, name, mode, owner)?,
         )
     } else if vfs::is_ext2(parent) {
-        return Err(Errno::NotSupported);
+        if matches!(mode & 0xf000, 0 | 0x8000 | 0x4000) {
+            (parent, ext2_mount::create(parent, name, mode, owner)?)
+        } else {
+            return Err(Errno::NotSupported);
+        }
     } else if vfs::is_fat(parent) {
         (parent, fat::create(parent, name, mode)?)
     } else if vfs::is_ext4(parent) {
@@ -1060,6 +1068,12 @@ pub(crate) fn rename(
         fat::rename(old, name, new, target, flags & RENAME_NOREPLACE != 0)?;
         return Ok(None);
     }
+    if vfs::is_ext2(old) && vfs::is_ext2(new) {
+        if flags & (RENAME_EXCHANGE | RENAME_WHITEOUT) != 0 {
+            return Err(Errno::NotSupported);
+        }
+        return ext2_mount::rename(old, name, new, target, flags & RENAME_NOREPLACE != 0);
+    }
     if !vfs::is_ext4(old) || !vfs::is_ext4(new) {
         return Err(Errno::NotSupported);
     }
@@ -1181,11 +1195,6 @@ pub fn truncate(ino: u32, length: u64) -> Result<(), Errno> {
     }
     if ext2_mount::is_handle(ino) {
         check_write_open(ino)?;
-        return if current == length {
-            Ok(())
-        } else {
-            Err(Errno::NotSupported)
-        };
     }
     if current != length {
         if cache::has_live(ino) && !mapping::registered() {
@@ -1196,8 +1205,9 @@ pub fn truncate(ino: u32, length: u64) -> Result<(), Errno> {
     let result = match vfs::classify(ino) {
         vfs::BackendKind::Memfd => memfd::truncate(ino, length),
         vfs::BackendKind::Fat => fat::truncate(ino, length),
+        vfs::BackendKind::Ext2 => ext2_mount::truncate(ino, length),
         vfs::BackendKind::Ext4 => ext4::truncate(ino, length),
-        vfs::BackendKind::Ext2 | vfs::BackendKind::ProcFs => Err(Errno::NotSupported),
+        vfs::BackendKind::ProcFs => Err(Errno::NotSupported),
     };
     if result.is_ok() && current != length {
         cache::resize_inode(ino, current as usize, length as usize);
@@ -1438,9 +1448,9 @@ pub fn chmod_apply(
     credentials: &crate::task::Credentials,
 ) -> Result<usize, Errno> {
     match vfs::classify(ino) {
-        vfs::BackendKind::Fat | vfs::BackendKind::Ext2 => return Err(Errno::NotSupported),
+        vfs::BackendKind::Fat => return Err(Errno::NotSupported),
         vfs::BackendKind::ProcFs => return Err(Errno::Perm),
-        vfs::BackendKind::Ext4 | vfs::BackendKind::Memfd => {}
+        vfs::BackendKind::Ext4 | vfs::BackendKind::Ext2 | vfs::BackendKind::Memfd => {}
     }
     let info = metadata::metadata(ino)?;
     if info.mode & 0xf000 == 0xa000 {
@@ -1471,15 +1481,15 @@ pub fn chmod_apply(
 }
 
 /// chmod(2) 底层：按 inode 身份更新权限位（fd 与路径解析殊途同归到
-/// inode）；FAT/Ext2 卷不支持。
+/// inode）；FAT 卷不支持。
 pub fn chmod_by_ino(ino: u32, path: &str, mode: u16) -> Result<(), Errno> {
     match vfs::classify(ino) {
         vfs::BackendKind::Memfd => return memfd::chmod(ino, mode),
-        vfs::BackendKind::Ext4 => {}
+        vfs::BackendKind::Ext2 => ext2_mount::chmod(ino, mode)?,
+        vfs::BackendKind::Ext4 => ext4::chmod_by_ino(ino, mode)?,
         vfs::BackendKind::ProcFs => return Err(Errno::Perm),
-        vfs::BackendKind::Fat | vfs::BackendKind::Ext2 => return Err(Errno::NotSupported),
+        vfs::BackendKind::Fat => return Err(Errno::NotSupported),
     }
-    ext4::chmod_by_ino(ino, mode)?;
     if inotify::has_watches() {
         let is_dir = stat(ino).is_ok_and(|(m, ..)| m & 0xf000 == 0x4000);
         inotify::notify_path_event(ino, path, is_dir, inotify::IN_ATTRIB);
@@ -1487,10 +1497,19 @@ pub fn chmod_by_ino(ino: u32, path: &str, mode: u16) -> Result<(), Errno> {
     Ok(())
 }
 
-/// 删除空目录（rmdir 语义）；Ext2 暂未接入目录删除，返回 ENOTSUP。
+/// 删除空目录（rmdir 语义），支持 Ext4、Ext2 与 FAT 卷。
 pub fn rmdir(parent: u32, ino: u32, name: &str) -> Result<(), Errno> {
     if vfs::is_fat(parent) && vfs::is_fat(ino) {
         fat::rmdir(ino)?;
+        context::detach_directory(ino);
+        if inotify::has_watches() {
+            inotify::notify_dir_child(parent, name, true, inotify::IN_DELETE);
+            inotify::notify_delete_self(ino);
+        }
+        return Ok(());
+    }
+    if vfs::is_ext2(parent) && vfs::is_ext2(ino) {
+        ext2_mount::rmdir(parent, ino, name)?;
         context::detach_directory(ino);
         if inotify::has_watches() {
             inotify::notify_dir_child(parent, name, true, inotify::IN_DELETE);
