@@ -72,13 +72,15 @@ pub fn spawn_user(name: &'static str, elf: &[u8]) -> Result<Pid, SpawnError> {
     frame[TrapFrameArgs::SP] = sp;
     let task = Task::new_user(pid, pid, name, frame).map_err(|_| SpawnError::OutOfMemory)?;
 
+    let local_space = crate::mm::address_space::LocalSpace::try_new(space)
+        .map_err(|_| SpawnError::OutOfMemory)?;
     let fs = crate::fs::context::Context::new().map_err(|_| SpawnError::OutOfMemory)?;
     let task = Box::try_new(task).map_err(|_| SpawnError::OutOfMemory)?;
     super::registry::reserve()?;
     sched::reserve_task().map_err(|_| SpawnError::OutOfMemory)?;
     super::proc_table_reserve().map_err(|_| SpawnError::OutOfMemory)?;
     // —— 提交段：此后不再失败 ——
-    super::registry::register(pid, name, Some(crate::mm::address_space::LocalSpace(space)));
+    super::registry::register(pid, name, Some(local_space));
     let (init_pgid, init_sid) = {
         let reg = REGISTRY.lock();
         let init = super::INIT_PID.load(core::sync::atomic::Ordering::Relaxed);
@@ -225,7 +227,7 @@ pub fn user_task_entry() -> ! {
                                     .as_space();
                                 match crate::sigframe::build_deliver(
                                     &mut frame,
-                                    space,
+                                    &space,
                                     sig,
                                     &slot,
                                     &d,
@@ -313,16 +315,19 @@ pub fn user_task_entry() -> ! {
                             match super::ProcessLease::take(pid) {
                                 Ok((mut lease, creds)) => {
                                     let tgid = lease.tgid();
-                                    let (space, fs, pipe_write_done) = lease.parts_mut();
-                                    match crate::syscall::dispatch_unlocked(
-                                        &mut frame,
-                                        pid,
-                                        tgid,
-                                        space,
-                                        fs,
-                                        &creds,
-                                        pipe_write_done,
-                                    ) {
+                                    let dispatch_res = {
+                                        let (mut space, fs, pipe_write_done) = lease.parts_mut();
+                                        crate::syscall::dispatch_unlocked(
+                                            &mut frame,
+                                            pid,
+                                            tgid,
+                                            &mut space,
+                                            fs,
+                                            &creds,
+                                            pipe_write_done,
+                                        )
+                                    };
+                                    match dispatch_res {
                                         crate::syscall::UnlockedFlow::Done { flow, send_signal } => {
                                             lease.finish(pid, send_signal, sync_stats);
                                             Some(flow)
@@ -348,15 +353,16 @@ pub fn user_task_entry() -> ! {
                                 let reg = &mut *locked;
                                 let index = reg.group_index(pid).expect("user task unregistered");
                                 let rec = &mut reg.records[index];
-                                let space = rec
+                                let mut space = rec
                                     .space
-                                    .as_mut()
-                                    .expect("running user task lost its space");
+                                    .as_ref()
+                                    .expect("running user task lost its space")
+                                    .as_space();
                                 let flow = match reg.threads.iter_mut().find(|t| t.tid == pid) {
                                     Some(thread) => crate::syscall::dispatch(
                                         &mut frame,
                                         pid,
-                                        &mut space.0,
+                                        &mut space,
                                         rec.fs.as_mut().expect("user fs context"),
                                         &mut rec.signal,
                                         &rec.creds,
@@ -364,6 +370,7 @@ pub fn user_task_entry() -> ! {
                                     ),
                                     None => Flow::Continue,
                                 };
+                                drop(space);
                                 if sync_stats {
                                     super::proc_sync_stats_holding(reg, pid);
                                 }
@@ -433,7 +440,8 @@ pub fn user_task_entry() -> ! {
                                 .group(pid)
                                 .and_then(|r| r.space.as_ref())
                                 .expect("running user task lost its space");
-                            trap::emulate_unaligned(&mut frame, space.as_space(), addr)
+                            let guard = space.as_space();
+                            trap::emulate_unaligned(&mut frame, &guard, addr)
                         };
                         match result {
                             Ok(()) => Action::Continue,
@@ -861,7 +869,7 @@ fn park_check_signals(
                         if let Some(rec) = reg.group(pid) {
                             if let Some(space) = rec.space.as_ref() {
                                 if crate::mm::user_access::copy_to_user(
-                                    space.as_space(),
+                                    &space.as_space(),
                                     rem_ptr,
                                     &rem,
                                 )
@@ -998,7 +1006,7 @@ fn process_call(
                             .ok_or(Errno::NoProcess)
                             .and_then(|s| {
                                 let mut bytes = [0u8; 4];
-                                user_access::copy_from_user(s.as_space(), uaddr, &mut bytes)
+                                user_access::copy_from_user(&s.as_space(), uaddr, &mut bytes)
                                     .map_err(|_| Errno::Fault)?;
                                 Ok(u32::from_ne_bytes(bytes))
                             })
@@ -1209,7 +1217,7 @@ fn process_call(
                 .and_then(|r| r.space.as_ref())
                 .ok_or(Errno::NoProcess)
                 .and_then(|s| {
-                    crate::mm::user_access::copy_to_user(s.as_space(), args[0], &data)
+                    crate::mm::user_access::copy_to_user(&s.as_space(), args[0], &data)
                         .map_err(|_| Errno::Fault)
                 })
                 .map(|()| 0)
@@ -1232,7 +1240,7 @@ fn process_call(
                         .as_space();
                     if args[5] != 0 && sigsuspend_saved.is_none() {
                         let mut sigarg = [0u8; 16];
-                        crate::mm::user_access::copy_from_user(space, args[5], &mut sigarg)
+                        crate::mm::user_access::copy_from_user(&space, args[5], &mut sigarg)
                             .map_err(|_| Errno::Fault)?;
                         let ss = usize::from_ne_bytes(sigarg[0..8].try_into().unwrap_or([0; 8]));
                         let ss_len =
@@ -1242,7 +1250,7 @@ fn process_call(
                                 return Err(Errno::Invalid);
                             }
                             let mut raw_mask = [0u8; SIGSETSIZE];
-                            crate::mm::user_access::copy_from_user(space, ss, &mut raw_mask)
+                            crate::mm::user_access::copy_from_user(&space, ss, &mut raw_mask)
                                 .map_err(|_| Errno::Fault)?;
                             let mut new_mask = SignalSet::from_ne_bytes(raw_mask);
                             new_mask.del(SIGKILL);
@@ -1255,7 +1263,7 @@ fn process_call(
                     }
                     if args[4] != 0 && sleep_deadline.is_none() {
                         let mut ts = [0u8; 16];
-                        crate::mm::user_access::copy_from_user(space, args[4], &mut ts)
+                        crate::mm::user_access::copy_from_user(&space, args[4], &mut ts)
                             .map_err(|_| Errno::Fault)?;
                         let sec = i64::from_ne_bytes(ts[0..8].try_into().unwrap_or([0; 8]));
                         let ns = i64::from_ne_bytes(ts[8..16].try_into().unwrap_or([0; 8]));
@@ -1275,7 +1283,7 @@ fn process_call(
                     let fs = rec.fs.as_ref().ok_or(Errno::Invalid)?;
                     let sets = crate::fs::context::select_check(
                         fs,
-                        space,
+                        &space,
                         args[0],
                         args[1],
                         args[2],
@@ -1284,14 +1292,14 @@ fn process_call(
                     )?;
                     if sets.ready > 0 {
                         crate::fs::context::select_write_back(
-                            space, args[1], args[2], args[3], &sets,
+                            &space, args[1], args[2], args[3], &sets,
                         )?;
                         return Ok(SelectStep::Done(Ok(sets.ready)));
                     }
                     match *sleep_deadline {
                         Some(d) if crate::time::monotonic() >= d => {
                             crate::fs::context::select_write_back(
-                                space, args[1], args[2], args[3], &sets,
+                                &space, args[1], args[2], args[3], &sets,
                             )?;
                             Ok(SelectStep::Done(Ok(0)))
                         }
@@ -1345,7 +1353,7 @@ fn process_call(
                     let space = r.space.as_ref().ok_or(Errno::Invalid)?.as_space();
                     let now = crate::time::monotonic();
                     let raw = encode_itimer_slot(r, which, now);
-                    crate::mm::user_access::copy_to_user(space, args[1], &raw)
+                    crate::mm::user_access::copy_to_user(&space, args[1], &raw)
                         .map(|()| 0)
                         .map_err(|_| Errno::Fault)
                 })
@@ -1372,7 +1380,7 @@ fn process_call(
                                 .ok_or(Errno::Invalid)?
                                 .as_space();
                             let mut new_raw = [0u8; 32];
-                            crate::mm::user_access::copy_from_user(space, args[1], &mut new_raw)
+                            crate::mm::user_access::copy_from_user(&space, args[1], &mut new_raw)
                                 .map_err(|_| Errno::Fault)?;
                             let int_sec =
                                 i64::from_ne_bytes(new_raw[0..8].try_into().unwrap_or([0; 8]));
@@ -1392,9 +1400,10 @@ fn process_call(
                             let now = crate::time::monotonic();
                             if args[2] != 0 {
                                 let old_raw = encode_itimer_slot(&reg.records[idx], which, now);
-                                crate::mm::user_access::copy_to_user(space, args[2], &old_raw)
+                                crate::mm::user_access::copy_to_user(&space, args[2], &old_raw)
                                     .map_err(|_| Errno::Fault)?;
                             }
+                            drop(space);
                             let val =
                                 core::time::Duration::new(val_sec as u64, (val_usec as u32) * 1000);
                             let interval =
@@ -1460,7 +1469,7 @@ fn process_call(
                             return Err(Errno::Invalid);
                         }
                         let mut raw_mask = [0u8; SIGSETSIZE];
-                        user_access::copy_from_user(space, args[3], &mut raw_mask)
+                        user_access::copy_from_user(&space, args[3], &mut raw_mask)
                             .map_err(|_| Errno::Fault)?;
                         let mut new_mask = SignalSet::from_ne_bytes(raw_mask);
                         new_mask.del(SIGKILL);
@@ -1472,7 +1481,7 @@ fn process_call(
                     }
                     if args[2] != 0 && sleep_deadline.is_none() {
                         let mut ts = [0; 16];
-                        crate::mm::user_access::copy_from_user(space, args[2], &mut ts)
+                        crate::mm::user_access::copy_from_user(&space, args[2], &mut ts)
                             .map_err(|_| Errno::Fault)?;
                         let mut bytes = [0; 8];
                         bytes.copy_from_slice(&ts[..8]);
@@ -1494,7 +1503,7 @@ fn process_call(
                     let space = rec.space.as_ref().ok_or(Errno::Invalid)?.as_space();
                     let (ready, tfd_dl, watch) = crate::fs::context::poll(
                         rec.fs.as_ref().ok_or(Errno::Invalid)?,
-                        space,
+                        &space,
                         args[0],
                         args[1],
                         pending_signals,
@@ -1584,7 +1593,7 @@ fn process_call(
 
                     if nr == sysnr::IO_PGETEVENTS && args[5] != 0 && sigsuspend_saved.is_none() {
                         let mut usig = [0u8; 16];
-                        user_access::copy_from_user(space, args[5], &mut usig)
+                        user_access::copy_from_user(&space, args[5], &mut usig)
                             .map_err(|_| Errno::Fault)?;
                         let sigmask_ptr =
                             usize::from_ne_bytes(usig[0..8].try_into().unwrap_or([0; 8]));
@@ -1595,7 +1604,7 @@ fn process_call(
                                 return Err(Errno::Invalid);
                             }
                             let mut raw_mask = [0u8; SIGSETSIZE];
-                            user_access::copy_from_user(space, sigmask_ptr, &mut raw_mask)
+                            user_access::copy_from_user(&space, sigmask_ptr, &mut raw_mask)
                                 .map_err(|_| Errno::Fault)?;
                             let mut new_mask = SignalSet::from_ne_bytes(raw_mask);
                             new_mask.del(SIGKILL);
@@ -1609,7 +1618,7 @@ fn process_call(
 
                     if timeout_ptr != 0 && sleep_deadline.is_none() {
                         let mut ts = [0u8; 16];
-                        user_access::copy_from_user(space, timeout_ptr, &mut ts)
+                        user_access::copy_from_user(&space, timeout_ptr, &mut ts)
                             .map_err(|_| Errno::Fault)?;
                         let sec = i64::from_ne_bytes(ts[0..8].try_into().unwrap_or([0; 8]));
                         let nsec = i64::from_ne_bytes(ts[8..16].try_into().unwrap_or([0; 8]));
@@ -1623,6 +1632,7 @@ fn process_call(
                         );
                     }
 
+                    drop(space);
                     let rec = &mut reg.records[index];
                     let space = rec.space.as_ref().ok_or(Errno::Invalid)?.as_space();
                     let fs = rec.fs.as_mut().ok_or(Errno::Invalid)?;
@@ -1631,7 +1641,7 @@ fn process_call(
                     if avail >= min_nr || expired {
                         let got = fs
                             .aio_mut()
-                            .pop_events_to_user(space, ctx_id, max_nr, events_ptr)?;
+                            .pop_events_to_user(&space, ctx_id, max_nr, events_ptr)?;
                         return Ok(AioStep::Done(Ok(got)));
                     }
                     Ok(AioStep::Wait(WaitReason::Poll {
@@ -1691,7 +1701,7 @@ fn process_call(
                             return Err(Errno::Invalid);
                         }
                         let mut raw_mask = [0u8; SIGSETSIZE];
-                        user_access::copy_from_user(space, sigmask_ptr, &mut raw_mask)
+                        user_access::copy_from_user(&space, sigmask_ptr, &mut raw_mask)
                             .map_err(|_| Errno::Fault)?;
                         let mut new_mask = SignalSet::from_ne_bytes(raw_mask);
                         new_mask.del(SIGKILL);
@@ -1717,7 +1727,7 @@ fn process_call(
                             }
                         } else if args[3] != 0 {
                             let mut ts = [0u8; 16];
-                            user_access::copy_from_user(space, args[3], &mut ts)
+                            user_access::copy_from_user(&space, args[3], &mut ts)
                                 .map_err(|_| Errno::Fault)?;
                             let sec = i64::from_ne_bytes(ts[0..8].try_into().unwrap_or([0; 8]));
                             let nsec = i64::from_ne_bytes(ts[8..16].try_into().unwrap_or([0; 8]));
@@ -1740,7 +1750,7 @@ fn process_call(
                     let (encoded, ready, tfd_dl, watch) =
                         fs.epoll_collect(epfd as usize, maxevents, pending_signals)?;
                     if ready > 0 {
-                        user_access::copy_to_user(space, events_ptr, &encoded)
+                        user_access::copy_to_user(&space, events_ptr, &encoded)
                             .map_err(|_| Errno::Fault)?;
                         return Ok(EpollStep::Done(Ok(ready)));
                     }
@@ -1797,7 +1807,7 @@ fn process_call(
                     .group(parent)
                     .and_then(|r| r.space.as_ref())
                     .is_some_and(|s| {
-                        crate::mm::user_access::copy_from_user(s.as_space(), args[0], &mut request)
+                        crate::mm::user_access::copy_from_user(&s.as_space(), args[0], &mut request)
                             .is_ok()
                     });
                 if !valid {
@@ -1855,7 +1865,7 @@ fn process_call(
                 }
                 if args[0] != 0
                     && !rec.space.as_ref().is_some_and(|s| {
-                        crate::mm::user_access::copy_to_user(s.as_space(), args[0], &data).is_ok()
+                        crate::mm::user_access::copy_to_user(&s.as_space(), args[0], &data).is_ok()
                     })
                 {
                     Err(Errno::Fault)
@@ -1951,7 +1961,7 @@ fn process_call(
                     .group(parent)
                     .and_then(|r| Some((r.pid, r.space.as_ref()?)))
                 {
-                    Some((tgid, space)) => futex_call(space.as_space(), tgid, args),
+                    Some((tgid, space)) => futex_call(&space.as_space(), tgid, args),
                     None => Err(Errno::NoProcess),
                 }
             };
@@ -1992,13 +2002,13 @@ fn process_call(
                         } else if let Some(space) = caller_group.space.as_ref() {
                             let space = space.as_space();
                             user_access::copy_to_user(
-                                space,
+                                &space,
                                 args[1],
                                 &target_thread.robust_list.to_ne_bytes(),
                             )
                             .and_then(|()| {
                                 user_access::copy_to_user(
-                                    space,
+                                    &space,
                                     args[2],
                                     &super::futex::ROBUST_LIST_HEAD_SIZE.to_ne_bytes(),
                                 )
@@ -2126,14 +2136,14 @@ fn process_call(
                                     let sp = s.as_space();
                                     let status_ok = args[1] == 0
                                         || crate::mm::user_access::copy_to_user(
-                                            sp,
+                                            &sp,
                                             args[1],
                                             &status.to_ne_bytes(),
                                         )
                                         .is_ok();
                                     let rusage_ok = args[3] == 0
                                         || crate::mm::user_access::copy_to_user(
-                                            sp, args[3], &ru_bytes,
+                                            &sp, args[3], &ru_bytes,
                                         )
                                         .is_ok();
                                     status_ok && rusage_ok
@@ -2238,7 +2248,7 @@ fn process_call(
                             (Some(space), Some(fs)) => crate::syscall::net::dispatch_blocking(
                                 nr,
                                 args,
-                                space.as_space(),
+                                &space.as_space(),
                                 fs,
                                 &mut rec.signal,
                                 blocked,
@@ -2277,14 +2287,14 @@ fn process_call(
         }
         sysnr::MSGCTL | sysnr::SEMCTL => {
             let reg = REGISTRY.lock();
-            match reg
+            let res = match reg
                 .group(parent)
                 .and_then(|r| Some((r.pid, &r.creds, r.space.as_ref()?.as_space())))
             {
                 Some((tgid, creds, space)) => {
                     if nr == sysnr::MSGCTL {
                         crate::ipc::msg::ctl(
-                            space,
+                            &space,
                             args[0] as u32 as i32,
                             args[1] as u32 as i32,
                             args[2],
@@ -2292,7 +2302,7 @@ fn process_call(
                         )
                     } else {
                         crate::ipc::sem::ctl(
-                            space,
+                            &space,
                             args[0] as u32 as i32,
                             args[1] as u32 as i32,
                             args[2] as u32 as i32,
@@ -2303,19 +2313,20 @@ fn process_call(
                     }
                 }
                 None => Err(Errno::NoProcess),
-            }
+            };
+            res
         }
         sysnr::MSGSND | sysnr::MSGRCV | sysnr::SEMOP | sysnr::SEMTIMEDOP => {
             let cur_wait = *ipc_wait;
             let flow = {
                 let reg = REGISTRY.lock();
-                match reg
+                let f = match reg
                     .group(parent)
                     .and_then(|r| Some((r.pid, &r.creds, r.space.as_ref()?.as_space())))
                 {
                     Some((tgid, creds, space)) => match nr {
                         sysnr::MSGSND => crate::ipc::msg::snd(
-                            space,
+                            &space,
                             args[0] as u32 as i32,
                             args[1],
                             args[2],
@@ -2325,7 +2336,7 @@ fn process_call(
                             cur_wait,
                         ),
                         sysnr::MSGRCV => crate::ipc::msg::rcv(
-                            space,
+                            &space,
                             args[0] as u32 as i32,
                             args[1],
                             args[2],
@@ -2336,7 +2347,7 @@ fn process_call(
                             cur_wait,
                         ),
                         sysnr::SEMOP => crate::ipc::sem::timedop(
-                            space,
+                            &space,
                             args[0] as u32 as i32,
                             args[1],
                             args[2],
@@ -2347,7 +2358,7 @@ fn process_call(
                             cur_wait,
                         ),
                         _ => crate::ipc::sem::timedop(
-                            space,
+                            &space,
                             args[0] as u32 as i32,
                             args[1],
                             args[2],
@@ -2359,7 +2370,8 @@ fn process_call(
                         ),
                     },
                     None => crate::ipc::IpcFlow::Done(Err(Errno::NoProcess)),
-                }
+                };
+                f
             };
             match flow {
                 crate::ipc::IpcFlow::Done(res) => {
@@ -2383,7 +2395,7 @@ fn process_call(
                     let rlim = rec.rlimits[12][0];
                     match (rec.space.as_ref(), rec.fs.as_mut()) {
                         (Some(space), Some(fs)) => crate::ipc::mqueue::open(
-                            space.as_space(),
+                            &space.as_space(),
                             fs,
                             args[0],
                             args[1] as u32 as i32,
@@ -2400,52 +2412,55 @@ fn process_call(
         }
         sysnr::MQ_UNLINK => {
             let reg = REGISTRY.lock();
-            match reg
+            let res = match reg
                 .group(parent)
                 .and_then(|r| Some((&r.creds, r.space.as_ref()?.as_space())))
             {
-                Some((creds, space)) => crate::ipc::mqueue::unlink(space, args[0], creds),
+                Some((creds, space)) => crate::ipc::mqueue::unlink(&space, args[0], creds),
                 None => Err(Errno::NoProcess),
-            }
+            };
+            res
         }
         sysnr::MQ_GETSETATTR => {
             let reg = REGISTRY.lock();
-            match reg
+            let res = match reg
                 .group(parent)
                 .and_then(|r| Some((r.fs.as_ref()?, r.space.as_ref()?.as_space())))
             {
                 Some((fs, space)) => crate::ipc::mqueue::getsetattr(
-                    space,
+                    &space,
                     fs,
                     args[0] as u32 as i32,
                     args[1],
                     args[2],
                 ),
                 None => Err(Errno::NoProcess),
-            }
+            };
+            res
         }
         sysnr::MQ_NOTIFY => {
             let reg = REGISTRY.lock();
-            match reg
+            let res = match reg
                 .group(parent)
                 .and_then(|r| Some((r.pid, r.fs.as_ref()?, r.space.as_ref()?.as_space())))
             {
                 Some((tgid, fs, space)) => {
-                    crate::ipc::mqueue::notify(space, fs, args[0] as u32 as i32, args[1], tgid)
+                    crate::ipc::mqueue::notify(&space, fs, args[0] as u32 as i32, args[1], tgid)
                 }
                 None => Err(Errno::NoProcess),
-            }
+            };
+            res
         }
         sysnr::MQ_TIMEDSEND => {
             let cur_wait = *ipc_wait;
             let outcome = {
                 let reg = REGISTRY.lock();
-                match reg
+                let o = match reg
                     .group(parent)
                     .and_then(|r| Some((r.pid, r.fs.as_ref()?, r.space.as_ref()?.as_space())))
                 {
                     Some((tgid, fs, space)) => crate::ipc::mqueue::timedsend(
-                        space,
+                        &space,
                         fs,
                         args[0] as u32 as i32,
                         args[1],
@@ -2458,7 +2473,8 @@ fn process_call(
                     None => crate::ipc::mqueue::SendOutcome::Flow(crate::ipc::IpcFlow::Done(Err(
                         Errno::NoProcess,
                     ))),
-                }
+                };
+                o
             };
             match outcome {
                 crate::ipc::mqueue::SendOutcome::Sent(pending) => {
@@ -2502,12 +2518,12 @@ fn process_call(
             let cur_wait = *ipc_wait;
             let flow = {
                 let reg = REGISTRY.lock();
-                match reg
+                let f = match reg
                     .group(parent)
                     .and_then(|r| Some((r.fs.as_ref()?, r.space.as_ref()?.as_space())))
                 {
                     Some((fs, space)) => crate::ipc::mqueue::timedreceive(
-                        space,
+                        &space,
                         fs,
                         args[0] as u32 as i32,
                         args[1],
@@ -2518,7 +2534,8 @@ fn process_call(
                         cur_wait,
                     ),
                     None => crate::ipc::IpcFlow::Done(Err(Errno::NoProcess)),
-                }
+                };
+                f
             };
             match flow {
                 crate::ipc::IpcFlow::Done(res) => {
@@ -2571,7 +2588,7 @@ fn read_sigset(parent: Pid, ptr: usize) -> Result<SignalSet, Errno> {
         .lock()
         .group(parent)
         .and_then(|r| r.space.as_ref())
-        .is_some_and(|s| user_access::copy_from_user(s.as_space(), ptr, &mut raw).is_ok());
+        .is_some_and(|s| user_access::copy_from_user(&s.as_space(), ptr, &mut raw).is_ok());
     if ok {
         Ok(SignalSet::from_ne_bytes(raw))
     } else {
@@ -2591,7 +2608,7 @@ fn write_uinfo(parent: Pid, uinfo: usize, sig: u8, slot: &SigInfoSlot) -> Result
         .lock()
         .group(parent)
         .and_then(|r| r.space.as_ref())
-        .is_some_and(|s| user_access::copy_to_user(s.as_space(), uinfo, &buf).is_ok());
+        .is_some_and(|s| user_access::copy_to_user(&s.as_space(), uinfo, &buf).is_ok());
     if ok {
         Ok(())
     } else {
@@ -2641,7 +2658,7 @@ fn timedwait_deadline(parent: Pid, ts_ptr: usize) -> Result<core::time::Duration
         .lock()
         .group(parent)
         .and_then(|r| r.space.as_ref())
-        .is_some_and(|s| user_access::copy_from_user(s.as_space(), ts_ptr, &mut raw).is_ok());
+        .is_some_and(|s| user_access::copy_from_user(&s.as_space(), ts_ptr, &mut raw).is_ok());
     if !ok {
         return Err(Errno::Fault);
     }
@@ -2699,7 +2716,7 @@ fn queue_info(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
         });
         let ok = caller
             .and_then(|r| r.space.as_ref())
-            .is_some_and(|s| user_access::copy_from_user(s.as_space(), args[2], &mut raw).is_ok());
+            .is_some_and(|s| user_access::copy_from_user(&s.as_space(), args[2], &mut raw).is_ok());
         (tgid, sid, ruid, euid, cap_kill, ok)
     };
     if !ok {
@@ -3189,9 +3206,9 @@ fn waitid(parent: Pid, frame: &mut TrapFrame, args: [usize; 6]) -> ProcessResult
                 .is_some_and(|s| {
                     let sp = s.as_space();
                     let info_ok = infop == 0
-                        || crate::mm::user_access::copy_to_user(sp, infop, &data).is_ok();
+                        || crate::mm::user_access::copy_to_user(&sp, infop, &data).is_ok();
                     let ru_ok = rusage_ptr == 0
-                        || crate::mm::user_access::copy_to_user(sp, rusage_ptr, &ru_bytes).is_ok();
+                        || crate::mm::user_access::copy_to_user(&sp, rusage_ptr, &ru_bytes).is_ok();
                     info_ok && ru_ok
                 });
             if !copied {
@@ -3243,7 +3260,7 @@ fn waitid(parent: Pid, frame: &mut TrapFrame, args: [usize; 6]) -> ProcessResult
                 .group(parent)
                 .and_then(|r| r.space.as_ref())
                 .is_some_and(|s| {
-                    crate::mm::user_access::copy_to_user(s.as_space(), infop, &[0u8; 128]).is_ok()
+                    crate::mm::user_access::copy_to_user(&s.as_space(), infop, &[0u8; 128]).is_ok()
                 });
             if !copied {
                 frame[TrapFrameArgs::RET] = crate::syscall::to_abi(Err(Errno::Fault));
@@ -3322,7 +3339,7 @@ fn pidfd_send_signal(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
         let user_info = if info_ptr != 0 {
             let space = caller.space.as_ref().ok_or(Errno::NoProcess)?.as_space();
             let mut raw = [0u8; 128];
-            user_access::copy_from_user(space, info_ptr, &mut raw).map_err(|_| Errno::Fault)?;
+            user_access::copy_from_user(&space, info_ptr, &mut raw).map_err(|_| Errno::Fault)?;
             Some(raw)
         } else {
             None
@@ -3548,7 +3565,7 @@ fn read_timespec(parent: Pid, ptr: usize) -> Result<[i64; 2], Errno> {
         .group(parent)
         .and_then(|r| r.space.as_ref())
         .is_some_and(|s| {
-            crate::mm::user_access::copy_from_user(s.as_space(), ptr, &mut data).is_ok()
+            crate::mm::user_access::copy_from_user(&s.as_space(), ptr, &mut data).is_ok()
         });
     if !valid {
         return Err(Errno::Fault);
@@ -3570,7 +3587,8 @@ fn write_timespec(parent: Pid, ptr: usize, value: core::time::Duration) -> Resul
         .and_then(|r| r.space.as_ref())
         .ok_or(Errno::NoProcess)
         .and_then(|s| {
-            crate::mm::user_access::copy_to_user(s.as_space(), ptr, &data).map_err(|_| Errno::Fault)
+            crate::mm::user_access::copy_to_user(&s.as_space(), ptr, &data)
+                .map_err(|_| Errno::Fault)
         })
         .map(|()| 0)
 }
@@ -3610,7 +3628,7 @@ fn set_time_of_day(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
         let space = rec.space.as_ref().ok_or(Errno::NoProcess)?.as_space();
         let tv = if tv_ptr != 0 {
             let mut raw = [0u8; 16];
-            user_access::copy_from_user(space, tv_ptr, &mut raw).map_err(|_| Errno::Fault)?;
+            user_access::copy_from_user(&space, tv_ptr, &mut raw).map_err(|_| Errno::Fault)?;
             let sec = i64::from_ne_bytes(raw[0..8].try_into().unwrap_or([0; 8]));
             let usec = i64::from_ne_bytes(raw[8..16].try_into().unwrap_or([0; 8]));
             Some([sec, usec])
@@ -3619,7 +3637,7 @@ fn set_time_of_day(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
         };
         if tz_ptr != 0 {
             let mut tz = [0u8; 8];
-            user_access::copy_from_user(space, tz_ptr, &mut tz).map_err(|_| Errno::Fault)?;
+            user_access::copy_from_user(&space, tz_ptr, &mut tz).map_err(|_| Errno::Fault)?;
         }
         (tv, rec.creds.has_cap(super::CAP_SYS_TIME))
     };
@@ -3685,9 +3703,9 @@ fn write_process_rlimit(
         }
         2 | 3 | 8 | 9 => {
             rec.space
-                .as_mut()
+                .as_ref()
                 .ok_or(Errno::NoProcess)?
-                .0
+                .as_space()
                 .set_memory_limit(resource, [limit[0] as usize, limit[1] as usize])
                 .map_err(|_| Errno::Invalid)?;
             rec.rlimits[resource] = limit;
@@ -3768,7 +3786,7 @@ fn prlimit_call(parent: Pid, nr: usize, args: [usize; 6]) -> Result<usize, Errno
             .ok_or(Errno::NoProcess)?
             .as_space();
         let mut raw = [0u8; 16];
-        user_access::copy_from_user(space, new_ptr, &mut raw).map_err(|_| Errno::Fault)?;
+        user_access::copy_from_user(&space, new_ptr, &mut raw).map_err(|_| Errno::Fault)?;
         let soft = u64::from_ne_bytes(raw[0..8].try_into().unwrap_or([0; 8]));
         let hard = u64::from_ne_bytes(raw[8..16].try_into().unwrap_or([0; 8]));
         if soft > hard {
@@ -3817,12 +3835,15 @@ fn prlimit_call(parent: Pid, nr: usize, args: [usize; 6]) -> Result<usize, Errno
         let mut raw = [0u8; 16];
         raw[0..8].copy_from_slice(&old[0].to_ne_bytes());
         raw[8..16].copy_from_slice(&old[1].to_ne_bytes());
-        let space = reg.records[caller_idx]
-            .space
-            .as_ref()
-            .ok_or(Errno::NoProcess)?
-            .as_space();
-        if user_access::copy_to_user(space, old_ptr, &raw).is_err() {
+        let copy_err = {
+            let space = reg.records[caller_idx]
+                .space
+                .as_ref()
+                .ok_or(Errno::NoProcess)?
+                .as_space();
+            user_access::copy_to_user(&space, old_ptr, &raw).is_err()
+        };
+        if copy_err {
             if new_limit.is_some() {
                 let _ = write_process_rlimit(&mut reg.records[target_idx], resource, old, true);
                 if resource == 0 {
@@ -3911,7 +3932,8 @@ fn prctl_call(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
                 .as_ref()
                 .ok_or(Errno::NoProcess)?
                 .as_space();
-            user_access::copy_to_user(space, arg2, &sig.to_ne_bytes()).map_err(|_| Errno::Fault)?;
+            user_access::copy_to_user(&space, arg2, &sig.to_ne_bytes())
+                .map_err(|_| Errno::Fault)?;
             Ok(0)
         }
         PR_GET_DUMPABLE => Ok(reg.records[idx].dumpable as usize),
@@ -3943,7 +3965,7 @@ fn prctl_call(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
                 .as_ref()
                 .ok_or(Errno::NoProcess)?
                 .as_space();
-            let comm = read_user_comm(space, arg2)?;
+            let comm = read_user_comm(&space, arg2)?;
             reg.threads[t_idx].comm = comm;
             let tgid = reg.records[idx].pid;
             if parent == tgid {
@@ -3958,7 +3980,7 @@ fn prctl_call(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
                 .as_ref()
                 .ok_or(Errno::NoProcess)?
                 .as_space();
-            user_access::copy_to_user(space, arg2, &comm).map_err(|_| Errno::Fault)?;
+            user_access::copy_to_user(&space, arg2, &comm).map_err(|_| Errno::Fault)?;
             Ok(0)
         }
         PR_GET_ENDIAN => {
@@ -3967,7 +3989,7 @@ fn prctl_call(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
                 .as_ref()
                 .ok_or(Errno::NoProcess)?
                 .as_space();
-            user_access::copy_to_user(space, arg2, &PR_ENDIAN_LITTLE.to_ne_bytes())
+            user_access::copy_to_user(&space, arg2, &PR_ENDIAN_LITTLE.to_ne_bytes())
                 .map_err(|_| Errno::Fault)?;
             Ok(0)
         }
@@ -4034,7 +4056,8 @@ fn prctl_call(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
                 .as_ref()
                 .ok_or(Errno::NoProcess)?
                 .as_space();
-            user_access::copy_to_user(space, arg2, &val.to_ne_bytes()).map_err(|_| Errno::Fault)?;
+            user_access::copy_to_user(&space, arg2, &val.to_ne_bytes())
+                .map_err(|_| Errno::Fault)?;
             Ok(0)
         }
         PR_SET_NO_NEW_PRIVS => {
@@ -4059,7 +4082,7 @@ fn prctl_call(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
                 .as_ref()
                 .ok_or(Errno::NoProcess)?
                 .as_space();
-            user_access::copy_to_user(space, arg2, &addr.to_ne_bytes())
+            user_access::copy_to_user(&space, arg2, &addr.to_ne_bytes())
                 .map_err(|_| Errno::Fault)?;
             Ok(0)
         }
@@ -4209,7 +4232,7 @@ fn get_rusage(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
         .as_ref()
         .ok_or(Errno::NoProcess)
         .and_then(|s| {
-            crate::mm::user_access::copy_to_user(s.as_space(), args[1], &data)
+            crate::mm::user_access::copy_to_user(&s.as_space(), args[1], &data)
                 .map_err(|_| Errno::Fault)
         })
         .map(|()| 0)
@@ -4227,7 +4250,7 @@ fn get_res_id(parent: Pid, args: [usize; 6], want_gid: bool) -> Result<usize, Er
     };
     let space = rec.space.as_ref().ok_or(Errno::NoProcess)?.as_space();
     for (ptr, value) in [(args[0], real), (args[1], effective), (args[2], saved)] {
-        user_access::copy_to_user(space, ptr, &value.to_ne_bytes()).map_err(|_| Errno::Fault)?;
+        user_access::copy_to_user(&space, ptr, &value.to_ne_bytes()).map_err(|_| Errno::Fault)?;
     }
     Ok(0)
 }
@@ -4239,14 +4262,14 @@ fn capget(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     let caller = reg.group(parent).ok_or(Errno::NoProcess)?;
     let space = caller.space.as_ref().ok_or(Errno::NoProcess)?.as_space();
     let mut header = [0u8; 8];
-    user_access::copy_from_user(space, args[0], &mut header).map_err(|_| Errno::Fault)?;
+    user_access::copy_from_user(&space, args[0], &mut header).map_err(|_| Errno::Fault)?;
     let version = u32::from_ne_bytes([header[0], header[1], header[2], header[3]]);
     let pid = i32::from_ne_bytes([header[4], header[5], header[6], header[7]]);
     let words = match version {
         0x1998_0330 => 1usize,
         0x2007_1026 | 0x2008_0522 => 2usize,
         _ => {
-            user_access::copy_to_user(space, args[0], &0x2008_0522u32.to_ne_bytes())
+            user_access::copy_to_user(&space, args[0], &0x2008_0522u32.to_ne_bytes())
                 .map_err(|_| Errno::Fault)?;
             return if args[1] == 0 {
                 Ok(0)
@@ -4289,7 +4312,7 @@ fn capget(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     for (dst, value) in bytes.chunks_exact_mut(4).zip(flat) {
         dst.copy_from_slice(&value.to_ne_bytes());
     }
-    user_access::copy_to_user(space, args[1], &bytes[..words * 12]).map_err(|_| Errno::Fault)?;
+    user_access::copy_to_user(&space, args[1], &bytes[..words * 12]).map_err(|_| Errno::Fault)?;
     Ok(0)
 }
 
@@ -4304,14 +4327,14 @@ fn capset(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
         .ok_or(Errno::NoProcess)?
         .as_space();
     let mut header = [0u8; 8];
-    user_access::copy_from_user(space, args[0], &mut header).map_err(|_| Errno::Fault)?;
+    user_access::copy_from_user(&space, args[0], &mut header).map_err(|_| Errno::Fault)?;
     let version = u32::from_ne_bytes([header[0], header[1], header[2], header[3]]);
     let pid = i32::from_ne_bytes([header[4], header[5], header[6], header[7]]);
     let words = match version {
         0x1998_0330 => 1usize,
         0x2007_1026 | 0x2008_0522 => 2usize,
         _ => {
-            user_access::copy_to_user(space, args[0], &0x2008_0522u32.to_ne_bytes())
+            user_access::copy_to_user(&space, args[0], &0x2008_0522u32.to_ne_bytes())
                 .map_err(|_| Errno::Fault)?;
             return Err(Errno::Invalid);
         }
@@ -4320,8 +4343,9 @@ fn capset(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
         return Err(Errno::Perm);
     }
     let mut bytes = [0u8; 24];
-    user_access::copy_from_user(space, args[1], &mut bytes[..words * 12])
+    user_access::copy_from_user(&space, args[1], &mut bytes[..words * 12])
         .map_err(|_| Errno::Fault)?;
+    drop(space);
     let word = |off: usize| {
         u32::from_ne_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as u64
     };
@@ -4377,7 +4401,7 @@ fn get_groups(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     let space = rec.space.as_ref().ok_or(Errno::NoProcess)?.as_space();
     for (i, g) in groups.iter().enumerate() {
         let ptr = args[1].checked_add(i * 4).ok_or(Errno::Fault)?;
-        user_access::copy_to_user(space, ptr, &g.to_ne_bytes()).map_err(|_| Errno::Fault)?;
+        user_access::copy_to_user(&space, ptr, &g.to_ne_bytes()).map_err(|_| Errno::Fault)?;
     }
     Ok(n)
 }
@@ -4588,9 +4612,10 @@ fn set_groups(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     for i in 0..size as usize {
         let ptr = args[1].checked_add(i * 4).ok_or(Errno::Fault)?;
         let mut raw = [0u8; 4];
-        user_access::copy_from_user(space, ptr, &mut raw).map_err(|_| Errno::Fault)?;
+        user_access::copy_from_user(&space, ptr, &mut raw).map_err(|_| Errno::Fault)?;
         groups.push(u32::from_ne_bytes(raw));
     }
+    drop(space);
     rec.creds.groups = groups;
     proc_sync_holding(&reg.records, parent);
     Ok(0)
@@ -4625,7 +4650,7 @@ fn sched_getparam(parent: Pid, pid_arg: usize, param: usize) -> Result<usize, Er
         .and_then(|r| r.space.as_ref())
         .ok_or(Errno::NoProcess)?
         .as_space();
-    crate::mm::user_access::copy_to_user(space, param, &priority.to_ne_bytes())
+    crate::mm::user_access::copy_to_user(&space, param, &priority.to_ne_bytes())
         .map_err(|_| Errno::Fault)?;
     Ok(0)
 }
@@ -4642,7 +4667,7 @@ fn read_sched_priority(parent: Pid, ptr: usize) -> Result<i32, Errno> {
         .and_then(|r| r.space.as_ref())
         .ok_or(Errno::NoProcess)?
         .as_space();
-    crate::mm::user_access::copy_from_user(space, ptr, &mut raw).map_err(|_| Errno::Fault)?;
+    crate::mm::user_access::copy_from_user(&space, ptr, &mut raw).map_err(|_| Errno::Fault)?;
     Ok(i32::from_ne_bytes(raw))
 }
 
@@ -4802,7 +4827,7 @@ fn sched_rr_get_interval(parent: Pid, pid_arg: usize, tp: usize) -> Result<usize
     if policy != super::sched::SCHED_FIFO {
         data[8..16].copy_from_slice(&(crate::config::TICK_MS * 1_000_000).to_ne_bytes());
     }
-    crate::mm::user_access::copy_to_user(space, tp, &data).map_err(|_| Errno::Fault)?;
+    crate::mm::user_access::copy_to_user(&space, tp, &data).map_err(|_| Errno::Fault)?;
     Ok(0)
 }
 
@@ -4820,7 +4845,7 @@ fn sched_getaffinity(parent: Pid, pid_arg: usize, len: usize, mask: usize) -> Re
     let n = len.min(8);
     let bits = 1u64.to_ne_bytes();
     if n > 0 {
-        crate::mm::user_access::copy_to_user(space, mask, &bits[..n]).map_err(|_| Errno::Fault)?;
+        crate::mm::user_access::copy_to_user(&space, mask, &bits[..n]).map_err(|_| Errno::Fault)?;
     }
     Ok(n)
 }
@@ -4841,7 +4866,7 @@ fn sched_setaffinity(parent: Pid, pid_arg: usize, len: usize, mask: usize) -> Re
         .as_space();
     let n = len.min(8);
     let mut data = [0u8; 8];
-    crate::mm::user_access::copy_from_user(space, mask, &mut data[..n])
+    crate::mm::user_access::copy_from_user(&space, mask, &mut data[..n])
         .map_err(|_| Errno::Fault)?;
     if data[0] & 1 == 0 {
         Err(Errno::Invalid)
@@ -4944,7 +4969,7 @@ fn clone3_call(
             .ok_or(Errno::NoProcess)?
             .as_space();
         let copy_len = size.min(CLONE_ARGS_SIZE_VER2);
-        user_access::copy_from_user(space, args_ptr, &mut raw[..copy_len])
+        user_access::copy_from_user(&space, args_ptr, &mut raw[..copy_len])
             .map_err(|_| Errno::Fault)?;
         if size > CLONE_ARGS_SIZE_VER2 {
             let mut tail = [0u8; 256];
@@ -4952,7 +4977,7 @@ fn clone3_call(
             while off < size {
                 let n = (size - off).min(tail.len());
                 let ptr = args_ptr.checked_add(off).ok_or(Errno::Fault)?;
-                user_access::copy_from_user(space, ptr, &mut tail[..n])
+                user_access::copy_from_user(&space, ptr, &mut tail[..n])
                     .map_err(|_| Errno::Fault)?;
                 if tail[..n].iter().any(|&b| b != 0) {
                     return Err(Errno::TooBig);
@@ -5033,8 +5058,8 @@ fn clone3_call(
             .as_space();
         user_access::check_user_range(pidfd_ptr, 4).map_err(|_| Errno::Fault)?;
         let mut probe = [0u8; 4];
-        user_access::copy_from_user(space, pidfd_ptr, &mut probe).map_err(|_| Errno::Fault)?;
-        user_access::copy_to_user(space, pidfd_ptr, &probe).map_err(|_| Errno::Fault)?;
+        user_access::copy_from_user(&space, pidfd_ptr, &mut probe).map_err(|_| Errno::Fault)?;
+        user_access::copy_to_user(&space, pidfd_ptr, &probe).map_err(|_| Errno::Fault)?;
         return Err(Errno::NotSupported);
     }
     let flags_usize = usize::try_from(flags).map_err(|_| Errno::Invalid)?;
@@ -5074,7 +5099,7 @@ fn clone3_call(
 }
 
 /// 创建独立地址空间的子进程，保留父现场，子进程从下一条指令返回零。
-/// `override_exit_sig` 为 `Some(sig)` 时来自 `clone3(2)`，否则取 `flags & 0xff`（要求 SIGCHLD）。
+/// `override_exit_sig` 为 `Some(sig)` 时来自 `clone3(2)` 或 `vfork`，否则取 `flags & 0xff`（要求 SIGCHLD）。
 fn fork_user(
     parent: Pid,
     frame: &TrapFrame,
@@ -5083,6 +5108,29 @@ fn fork_user(
     parent_tid: usize,
     child_tid: usize,
     override_exit_sig: Option<u8>,
+) -> Result<usize, Errno> {
+    fork_user_ext(
+        parent,
+        frame,
+        flags,
+        stack,
+        parent_tid,
+        child_tid,
+        override_exit_sig,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fork_user_ext(
+    parent: Pid,
+    frame: &TrapFrame,
+    flags: usize,
+    stack: usize,
+    parent_tid: usize,
+    child_tid: usize,
+    override_exit_sig: Option<u8>,
+    share_vm: bool,
 ) -> Result<usize, Errno> {
     let allowed = 0xff | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID | CLONE_PARENT_SETTID;
     let exit_sig = match override_exit_sig {
@@ -5108,9 +5156,9 @@ fn fork_user(
             .as_space();
         user_access::check_user_range(parent_tid, 4).map_err(|_| Errno::Fault)?;
         let mut probe = [0u8; 4];
-        user_access::copy_from_user(space, parent_tid, &mut probe).map_err(|_| Errno::Fault)?;
+        user_access::copy_from_user(&space, parent_tid, &mut probe).map_err(|_| Errno::Fault)?;
     }
-    let (space, creds) = {
+    let (local_space, creds) = {
         let mut reg = REGISTRY.lock();
         let nproc_exceeded = {
             let source = reg.group(parent).ok_or(Errno::NoProcess)?;
@@ -5123,14 +5171,19 @@ fn fork_user(
         }
         let source = reg.group_mut(parent).ok_or(Errno::NoProcess)?;
         let creds = source.creds.try_clone().map_err(|_| Errno::NoMem)?;
-        let space = source
-            .space
-            .as_mut()
-            .ok_or(Errno::NoProcess)?
-            .0
-            .deep_copy()
-            .map_err(|_| Errno::NoMem)?;
-        (space, creds)
+        let local_space = if share_vm {
+            source.space.as_ref().ok_or(Errno::NoProcess)?.clone()
+        } else {
+            let copied = source
+                .space
+                .as_ref()
+                .ok_or(Errno::NoProcess)?
+                .as_space()
+                .deep_copy()
+                .map_err(|_| Errno::NoMem)?;
+            crate::mm::address_space::LocalSpace::try_new(copied).map_err(|_| Errno::NoMem)?
+        };
+        (local_space, creds)
     };
     let fs = {
         let reg = REGISTRY.lock();
@@ -5154,8 +5207,11 @@ fn fork_user(
     if flags & CLONE_CHILD_SETTID != 0 && child_tid != 0 {
         // 写入经 user_access 完成，目标是子进程自身的用户内存；地址来自
         // 父进程参数，子进程尚未运行，无并发访问。
-        let _ =
-            crate::mm::user_access::copy_to_user(&space, child_tid, &(pid as u32).to_ne_bytes());
+        let _ = crate::mm::user_access::copy_to_user(
+            &local_space.as_space(),
+            child_tid,
+            &(pid as u32).to_ne_bytes(),
+        );
     }
     let mut task = Task::new_user(pid, pid, "child", child_frame).map_err(|_| Errno::NoMem)?;
     if sched_flags & 1 != 0 {
@@ -5176,11 +5232,7 @@ fn fork_user(
     super::registry::reserve().map_err(|_| Errno::NoMem)?;
     sched::reserve_task().map_err(|_| Errno::NoMem)?;
     super::proc_table_reserve().map_err(|_| Errno::NoMem)?;
-    super::registry::register(
-        pid,
-        "child",
-        Some(crate::mm::address_space::LocalSpace(space)),
-    );
+    super::registry::register(pid, "child", Some(local_space));
     {
         let mut locked = REGISTRY.lock();
         let reg = &mut *locked;
@@ -5264,11 +5316,19 @@ fn fork_user(
             match pi.cmp(&ci) {
                 core::cmp::Ordering::Less => {
                     let (head, tail) = reg.threads.split_at_mut(ci);
-                    tail[0].signal.fork_from(&head[pi].signal);
+                    if share_vm {
+                        tail[0].signal.clone_thread_from(&head[pi].signal);
+                    } else {
+                        tail[0].signal.fork_from(&head[pi].signal);
+                    }
                 }
                 core::cmp::Ordering::Greater => {
                     let (head, tail) = reg.threads.split_at_mut(pi);
-                    head[ci].signal.fork_from(&tail[0].signal);
+                    if share_vm {
+                        head[ci].signal.clone_thread_from(&tail[0].signal);
+                    } else {
+                        head[ci].signal.fork_from(&tail[0].signal);
+                    }
                 }
                 core::cmp::Ordering::Equal => {}
             }
@@ -5306,7 +5366,7 @@ fn fork_user(
         if flags & CLONE_PARENT_SETTID != 0 && parent_tid != 0 {
             if let Some(space) = reg.group(parent).and_then(|r| r.space.as_ref()) {
                 let _ = crate::mm::user_access::copy_to_user(
-                    space.as_space(),
+                    &space.as_space(),
                     parent_tid,
                     &(pid as u32).to_ne_bytes(),
                 );
@@ -5322,7 +5382,8 @@ fn fork_user(
 /// 创建共享地址空间与文件表的新线程：退出信号必须为 0，必须同时带 CLONE_THREAD、
 /// CLONE_SIGHAND 与 CLONE_VM；另接受 CLONE_FS、CLONE_FILES、CLONE_SYSVSEM、
 /// CLONE_SETTLS 与三个 tid 标志，CLONE_DETACHED 按 Linux 忽略。
-/// vfork：子进程按复制地址空间创建，父进程挂起到子进程 exec 或退出。
+/// vfork：子进程经引用计数与父进程共享同一地址空间（CLONE_VM | CLONE_VFORK），
+/// 父进程挂起到子进程 execve（替换自身空间）或退出（释放引用）后唤醒。
 fn fork_vfork(
     parent: Pid,
     frame: &TrapFrame,
@@ -5345,7 +5406,7 @@ fn fork_vfork(
         return Err(Errno::Invalid);
     }
     let inner = flags & (CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID | CLONE_PARENT_SETTID);
-    fork_user(
+    fork_user_ext(
         parent,
         frame,
         inner,
@@ -5353,6 +5414,7 @@ fn fork_vfork(
         parent_tid,
         child_tid,
         Some(exit_sig),
+        true,
     )
 }
 
@@ -5423,7 +5485,7 @@ fn fork_thread(
                 .and_then(|r| r.space.as_ref())
                 .is_some_and(|s| {
                     crate::mm::user_access::copy_to_user(
-                        s.as_space(),
+                        &s.as_space(),
                         ptid,
                         &(tid as u32).to_ne_bytes(),
                     )
@@ -5440,7 +5502,7 @@ fn fork_thread(
         if flags & CLONE_CHILD_SETTID != 0 {
             if let Some(space) = locked.group(parent).and_then(|r| r.space.as_ref()) {
                 let _ = crate::mm::user_access::copy_to_user(
-                    space.as_space(),
+                    &space.as_space(),
                     child_tid,
                     &(tid as u32).to_ne_bytes(),
                 );
@@ -5472,37 +5534,38 @@ fn process_vm_rw(parent: Pid, args: [usize; 6], is_write: bool) -> Result<usize,
 
     let reg = REGISTRY.lock();
     let caller_idx = reg.group_index(parent).ok_or(Errno::NoProcess)?;
-    let caller_space = reg.records[caller_idx]
+    let caller_local = reg.records[caller_idx]
         .space
         .as_ref()
-        .ok_or(Errno::NoProcess)?
-        .as_space();
+        .ok_or(Errno::NoProcess)?;
+    let caller_space = caller_local.as_space();
 
-    let import_iov =
-        |ptr: usize, count: usize| -> Result<(alloc::vec::Vec<(usize, usize)>, usize), Errno> {
-            if count == 0 {
-                return Ok((alloc::vec::Vec::new(), 0));
-            }
-            if ptr == 0 {
-                return Err(Errno::Fault);
-            }
-            let mut out = alloc::vec::Vec::new();
-            out.try_reserve_exact(count).map_err(|_| Errno::NoMem)?;
-            let mut total = 0usize;
-            for i in 0..count {
-                let mut raw = [0u8; 16];
-                let p = ptr.checked_add(i * 16).ok_or(Errno::Fault)?;
-                user_access::copy_from_user(caller_space, p, &mut raw).map_err(|_| Errno::Fault)?;
-                let base = usize::from_ne_bytes(raw[0..8].try_into().unwrap_or([0; 8]));
-                let len = usize::from_ne_bytes(raw[8..16].try_into().unwrap_or([0; 8]));
-                total = total
-                    .checked_add(len)
-                    .filter(|n| *n <= isize::MAX as usize)
-                    .ok_or(Errno::Invalid)?;
-                out.push((base, len));
-            }
-            Ok((out, total))
-        };
+    let import_iov = |ptr: usize,
+                      count: usize|
+     -> Result<(alloc::vec::Vec<(usize, usize)>, usize), Errno> {
+        if count == 0 {
+            return Ok((alloc::vec::Vec::new(), 0));
+        }
+        if ptr == 0 {
+            return Err(Errno::Fault);
+        }
+        let mut out = alloc::vec::Vec::new();
+        out.try_reserve_exact(count).map_err(|_| Errno::NoMem)?;
+        let mut total = 0usize;
+        for i in 0..count {
+            let mut raw = [0u8; 16];
+            let p = ptr.checked_add(i * 16).ok_or(Errno::Fault)?;
+            user_access::copy_from_user(&caller_space, p, &mut raw).map_err(|_| Errno::Fault)?;
+            let base = usize::from_ne_bytes(raw[0..8].try_into().unwrap_or([0; 8]));
+            let len = usize::from_ne_bytes(raw[8..16].try_into().unwrap_or([0; 8]));
+            total = total
+                .checked_add(len)
+                .filter(|n| *n <= isize::MAX as usize)
+                .ok_or(Errno::Invalid)?;
+            out.push((base, len));
+        }
+        Ok((out, total))
+    };
 
     let (local_iovs, local_total) = import_iov(local_iov_ptr, liovcnt)?;
     let (remote_iovs, remote_total) = import_iov(remote_iov_ptr, riovcnt)?;
@@ -5535,11 +5598,17 @@ fn process_vm_rw(parent: Pid, args: [usize; 6], is_write: bool) -> Result<usize,
         return Ok(0);
     }
 
-    let target_space = reg.records[target_idx]
+    let target_local = reg.records[target_idx]
         .space
         .as_ref()
-        .ok_or(Errno::NoProcess)?
-        .as_space();
+        .ok_or(Errno::NoProcess)?;
+    let target_guard = if caller_local.ptr_eq(target_local) {
+        None
+    } else {
+        Some(target_local.as_space())
+    };
+    let target_space: &crate::mm::address_space::UserAddressSpace =
+        target_guard.as_deref().unwrap_or(&caller_space);
 
     let mut scratch = [0u8; 4096];
     let mut li = 0usize;
@@ -5590,11 +5659,11 @@ fn process_vm_rw(parent: Pid, args: [usize; 6], is_write: bool) -> Result<usize,
             .min(rpage)
             .min(scratch.len());
         let step_ok = if is_write {
-            user_access::copy_from_user(caller_space, laddr, &mut scratch[..chunk]).is_ok()
+            user_access::copy_from_user(&caller_space, laddr, &mut scratch[..chunk]).is_ok()
                 && user_access::copy_to_user(target_space, raddr, &scratch[..chunk]).is_ok()
         } else {
             user_access::copy_from_user(target_space, raddr, &mut scratch[..chunk]).is_ok()
-                && user_access::copy_to_user(caller_space, laddr, &scratch[..chunk]).is_ok()
+                && user_access::copy_to_user(&caller_space, laddr, &scratch[..chunk]).is_ok()
         };
         if !step_ok {
             return if done > 0 {
@@ -5640,7 +5709,7 @@ fn sched_getattr(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
         .and_then(|r| r.space.as_ref())
         .ok_or(Errno::NoProcess)?
         .as_space();
-    user_access::copy_to_user(space, attr_ptr, &out[..copy_len]).map_err(|_| Errno::Fault)?;
+    user_access::copy_to_user(&space, attr_ptr, &out[..copy_len]).map_err(|_| Errno::Fault)?;
     Ok(0)
 }
 
@@ -5668,7 +5737,7 @@ fn sched_setattr(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
             .ok_or(Errno::NoProcess)?
             .as_space();
         let mut size_raw = [0u8; 4];
-        user_access::copy_from_user(space, attr_ptr, &mut size_raw).map_err(|_| Errno::Fault)?;
+        user_access::copy_from_user(&space, attr_ptr, &mut size_raw).map_err(|_| Errno::Fault)?;
         let declared = u32::from_ne_bytes(size_raw) as usize;
         let eff_size = if declared == 0 {
             SCHED_ATTR_SIZE_VER0
@@ -5679,18 +5748,18 @@ fn sched_setattr(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
             return Err(Errno::Invalid);
         }
         let read_len = eff_size.min(SCHED_ATTR_SIZE_VER1);
-        user_access::copy_from_user(space, attr_ptr, &mut raw[..read_len])
+        user_access::copy_from_user(&space, attr_ptr, &mut raw[..read_len])
             .map_err(|_| Errno::Fault)?;
         if eff_size > SCHED_ATTR_SIZE_VER1 {
             let mut tail = [0u8; 64];
             let mut off = SCHED_ATTR_SIZE_VER1;
             while off < eff_size {
                 let n = (eff_size - off).min(tail.len());
-                user_access::copy_from_user(space, attr_ptr + off, &mut tail[..n])
+                user_access::copy_from_user(&space, attr_ptr + off, &mut tail[..n])
                     .map_err(|_| Errno::Fault)?;
                 if tail[..n].iter().any(|&b| b != 0) {
                     let _ = user_access::copy_to_user(
-                        space,
+                        &space,
                         attr_ptr,
                         &(SCHED_ATTR_SIZE_VER1 as u32).to_ne_bytes(),
                     );
@@ -5802,7 +5871,7 @@ fn tgsigqueueinfo(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
             .group(parent)
             .and_then(|r| r.space.as_ref())
             .is_some_and(|s| {
-                user_access::copy_from_user(s.as_space(), uinfo_ptr, &mut raw).is_ok()
+                user_access::copy_from_user(&s.as_space(), uinfo_ptr, &mut raw).is_ok()
             });
         (stgid, ok)
     };

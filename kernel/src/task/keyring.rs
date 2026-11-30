@@ -1305,7 +1305,7 @@ where
     let reg = REGISTRY.lock();
     let rec = reg.group(pid).ok_or(Errno::NoProcess)?;
     let space = rec.space.as_ref().ok_or(Errno::Fault)?.as_space();
-    f(space)
+    f(&space)
 }
 
 // ---------- 系统调用入口 ----------

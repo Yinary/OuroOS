@@ -218,9 +218,9 @@ pub fn exec_at(
     let (image, interp_image, argv, envp, path, exe_value, fd_slots) = {
         let (mut lease, creds) = super::ProcessLease::take(pid)?;
         let (space, fs, _) = lease.parts_mut();
-        let path = crate::syscall::fs::user_string(space, path_ptr)?;
-        let mut argv = strings(space, argv_ptr)?;
-        let envp = strings(space, envp_ptr)?;
+        let path = crate::syscall::fs::user_string(&space, path_ptr)?;
+        let mut argv = strings(&space, argv_ptr)?;
+        let envp = strings(&space, envp_ptr)?;
         let (mut image, resolved_exe) =
             context::open_executable_at(fs, dirfd, &path, flags, Some(&creds))?;
         let empty_fd_exec = path.is_empty() && (flags & AT_EMPTY_PATH != 0);
@@ -302,7 +302,7 @@ pub fn exec_at(
         let reg = REGISTRY.lock();
         let current = reg.group(pid).ok_or(Errno::Invalid)?;
         let no_new_privs = reg.thread(pid).is_some_and(|t| t.no_new_privs);
-        space.inherit_memory_limits(current.space.as_ref().ok_or(Errno::Invalid)?.as_space());
+        space.inherit_memory_limits(&current.space.as_ref().ok_or(Errno::Invalid)?.as_space());
         let mut next_creds = current.creds.try_clone().map_err(|_| Errno::NoMem)?;
         if !no_new_privs {
             let mode = image.mode();
@@ -389,6 +389,7 @@ pub fn exec_at(
         cmdline.push(0);
     }
     space.sync_rss();
+    let new_local_space = LocalSpace::try_new(space).map_err(|_| Errno::NoMem)?;
     let mut exec_garbage = context::prepare_close_exec(fd_slots)?;
     let (old_space, old_creds, old_proc_kr, old_thread_kr, old_auth_kr) = {
         let mut locked = REGISTRY.lock();
@@ -396,7 +397,10 @@ pub fn exec_at(
         let index = reg.group_index(pid).ok_or(Errno::Invalid)?;
         let rec = &mut reg.records[index];
         if let Some(old) = rec.space.as_ref() {
-            space.check_exec_limits().map_err(|_| Errno::NoMem)?;
+            new_local_space
+                .as_space()
+                .check_exec_limits()
+                .map_err(|_| Errno::NoMem)?;
             let old_space = old.as_space();
             rec.max_rss_kib = rec.max_rss_kib.max(old_space.max_rss_kib());
             rec.minflt = rec.minflt.saturating_add(old_space.minflt());
@@ -404,7 +408,7 @@ pub fn exec_at(
             old_space.deactivate();
         }
         // —— 提交段：发布备齐对象，无分配、无失败路径、无锁内 Drop ——
-        let old_space = rec.space.replace(LocalSpace(space));
+        let old_space = rec.space.replace(new_local_space);
         let old_creds = core::mem::replace(&mut rec.creds, new_creds);
         rec.signal.reset_for_exec();
         let had_posix_timers = !rec.posix_timers.is_empty();

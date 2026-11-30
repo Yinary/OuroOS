@@ -2094,15 +2094,47 @@ pub fn phys_to_kernel_vaddr(pa: PhysAddr) -> usize {
     pa.raw() | VIRT_ADDR_START
 }
 
-/// 地址空间的单核使用凭证：让 `!Send` 的 [`UserAddressSpace`] 进入静态进程注册表。
-/// 约束详见 `docs/ostd-contracts.md` §1.2 与 §3.8。
-pub struct LocalSpace(pub(crate) UserAddressSpace);
+struct RawLocalSpace(UserAddressSpace);
 // SAFETY: 内核仅支持单核执行，地址空间只在创建核创建、激活与销毁，无跨核并发移动。
-unsafe impl Send for LocalSpace {}
+unsafe impl Send for RawLocalSpace {}
+
+/// [`LocalSpace`] 的独占借用守卫，可按引用或可变引用访问内部 [`UserAddressSpace`]。
+pub struct SpaceGuard<'a>(spin::MutexGuard<'a, RawLocalSpace>);
+
+impl core::ops::Deref for SpaceGuard<'_> {
+    type Target = UserAddressSpace;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0 .0
+    }
+}
+
+impl core::ops::DerefMut for SpaceGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0 .0
+    }
+}
+
+/// 地址空间的单核共享凭证：允许 `vfork` / `CLONE_VM` 进程经引用计数共享同一 [`UserAddressSpace`]，
+/// 最后一个持有者离开时自动停用并回收页表与物理帧。约束详见 `docs/ostd-contracts.md` §1.2 与 §3.8。
+#[derive(Clone)]
+pub struct LocalSpace(alloc::sync::Arc<spin::Mutex<RawLocalSpace>>);
 
 impl LocalSpace {
-    /// 借用内部地址空间。
-    pub fn as_space(&self) -> &UserAddressSpace {
-        &self.0
+    /// 以可失败引用计数分配包装地址空间。
+    pub fn try_new(space: UserAddressSpace) -> Result<Self, MapError> {
+        alloc::sync::Arc::try_new(spin::Mutex::new(RawLocalSpace(space)))
+            .map(Self)
+            .map_err(|_| MapError::OutOfMemory)
+    }
+
+    /// 借用内部地址空间（单核非抢占下无跨任务锁竞争）。
+    pub fn as_space(&self) -> SpaceGuard<'_> {
+        SpaceGuard(self.0.lock())
+    }
+
+    /// 判断两个凭证是否指向同一个共享地址空间实例。
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        alloc::sync::Arc::ptr_eq(&self.0, &other.0)
     }
 }
