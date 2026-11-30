@@ -550,7 +550,7 @@ IGN 或 DFL 且默认动作属 Ign/Cont 静默丢弃。同步（硬件）信号�
 |---|---|
 | inode 与挂载身份 | 已收口基础架构（`vfs/inode-identity`）：`fs/vfs.rs` 静态划分互不相交句柄区间（修复 ext2/memfd 重叠与 FAT/procfs 高位碰撞）、统一 `VfsInodeId(dev, ino)` 与集中式挂载表；FAT 卸载先刷盘再移除挂载记录以支持失败重试 |
 | 路径与文件操作 | 已统一路径解析（`vfs/path-resolution`）与扩展 rename（`fs/rename-extended`）：`openat`/`openat2`/`execve`/`execveat` 统一走带凭证目录搜索校验并优先解析 `/proc` 魔法链接；`renameat2` 完整支持普通移动、`RENAME_NOREPLACE`、`RENAME_EXCHANGE` 与 `RENAME_WHITEOUT`（需 `CAP_MKNOD`），解除覆盖在用空目录的 `EBUSY` 限制（转 `detach_directory` 延迟回收） |
-| FAT 接口 | 无目录遍历与时间字段，每次 read/write/stat 按路径重开，打开后 unlink 返回 EBUSY；需补齐统一接口 |
+| FAT 接口 | 已补齐统一 VFS 后端（`fs/fat-vfs`）：支持 `read_dir`/`getdents64`（含 LFN）、`MS_RDONLY` 挂载与写拒（`EROFS`/`ST_RDONLY`）、DOS 日期时间戳转 Unix `atime`/`mtime`/`ctime`/`btime`、任意长度 `truncate` 缩/扩、`rmdir`、`rename`（含 `RENAME_NOREPLACE`）与 `fsync`/`sync`；仍不提供 POSIX 每文件权限/符号链接，打开中 `unlink` 返回 `EBUSY` |
 | 共享页修改跟踪与写回 | 无脏状态，未修改页与只读映射也会尝试写回；只读 Ext4 根卷写回被拒绝并记日志。需 MM 提供修改跟踪，FS 保留失败数据并支持重试 |
 | 共享页一致性失败 | `coherent` 的页内访问失败只记日志并跳过更新；最后释放时写回失败仍释放页。需明确错误传播、数据持有者和恢复策略 |
 | 堆与栈预算 | exec 整镜像读入 Vec，rsext4 单次 extent run 可分配 1 MiB；I/O 和目录临时缓冲区虽可失败分配，仍有分配开销，部分路径保留页大小栈缓冲区。需测量内存与性能成本 |
