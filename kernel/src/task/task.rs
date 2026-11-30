@@ -46,8 +46,11 @@ pub(super) enum FutexEnd {
 /// 子进程退出唤醒全部 Children 等待者。
 #[derive(Clone, Copy, Debug)]
 pub enum WaitReason {
-    /// 绝对截止时间（nanosleep / clock_nanosleep）。
+    /// 单调截止时间（nanosleep / 相对与单调 clock_nanosleep）。
     Deadline(core::time::Duration),
+    /// 绝对墙钟截止时间（CLOCK_REALTIME/CLOCK_REALTIME_ALARM/CLOCK_TAI 的 TIMER_ABSTIME）；
+    /// 携带当前换算出的单调提示时刻，墙钟被修改时立即唤醒重算。
+    RealtimeDeadline(core::time::Duration),
     /// rt_sigtimedwait 等待集合内信号（含已屏蔽信号）或截止时间。
     SigTimedWait {
         set: super::signal::SignalSet,
@@ -66,6 +69,8 @@ pub enum WaitReason {
     Futex {
         key: FutexKey,
         deadline: Option<core::time::Duration>,
+        /// 若来自 FUTEX_CLOCK_REALTIME 绝对超时，则保留原始墙钟目标以在墙钟跳变时重算。
+        realtime_target: Option<core::time::Duration>,
         bitset: u32,
     },
     /// vfork 的父进程等待子进程 exec 或退出。
@@ -84,6 +89,7 @@ impl WaitReason {
     pub fn deadline(&self) -> Option<core::time::Duration> {
         match self {
             WaitReason::Deadline(d)
+            | WaitReason::RealtimeDeadline(d)
             | WaitReason::PollUntil(d)
             | WaitReason::SigTimedWait { deadline: d, .. } => Some(*d),
             WaitReason::Futex { deadline, .. } | WaitReason::Ipc { deadline, .. } => *deadline,

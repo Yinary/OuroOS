@@ -155,18 +155,23 @@ pub fn futex_call(
             if read_word(space, args[0])? != args[2] as u32 {
                 return Err(Errno::Again);
             }
-            let deadline = deadline_of(
+            let (deadline, realtime_target) = deadline_of(
                 space,
                 args[3],
                 cmd == FUTEX_WAIT_BITSET,
                 args[1] & FUTEX_CLOCK_REALTIME != 0,
             )?;
-            if deadline.is_some_and(|d| monotonic() >= d) {
+            if let Some(target) = realtime_target {
+                if realtime() >= target {
+                    return Err(Errno::TimedOut);
+                }
+            } else if deadline.is_some_and(|d| monotonic() >= d) {
                 return Err(Errno::TimedOut);
             }
             Ok(FutexStep::Wait(WaitReason::Futex {
                 key,
                 deadline,
+                realtime_target,
                 bitset,
             }))
         }
@@ -204,9 +209,9 @@ fn deadline_of(
     ts_ptr: usize,
     absolute: bool,
     realtime_clock: bool,
-) -> Result<Option<Duration>, Errno> {
+) -> Result<(Option<Duration>, Option<Duration>), Errno> {
     if ts_ptr == 0 {
-        return Ok(None);
+        return Ok((None, None));
     }
     let mut raw = [0; 16];
     user_access::copy_from_user(space, ts_ptr, &mut raw).map_err(|_| Errno::Fault)?;
@@ -217,13 +222,12 @@ fn deadline_of(
     }
     let span = Duration::new(sec as u64, ns as u32);
     if absolute && !realtime_clock {
-        return Ok(Some(span));
+        return Ok((Some(span), None));
     }
-    let now = monotonic();
-    let delta = if absolute {
-        span.saturating_sub(realtime())
-    } else {
-        span
-    };
-    now.checked_add(delta).map(Some).ok_or(Errno::Invalid)
+    if absolute && realtime_clock {
+        let dl = crate::time::realtime_to_monotonic(span);
+        return Ok((Some(dl), Some(span)));
+    }
+    let dl = monotonic().checked_add(span).ok_or(Errno::Invalid)?;
+    Ok((Some(dl), None))
 }

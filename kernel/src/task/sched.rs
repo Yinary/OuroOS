@@ -44,6 +44,7 @@ static WAKE_CHILDREN: AtomicBool = AtomicBool::new(false);
 static WAKE_PIPES: AtomicBool = AtomicBool::new(false);
 static WAKE_SIGNALS: AtomicBool = AtomicBool::new(false);
 static WAKE_STOPPED: AtomicBool = AtomicBool::new(false);
+static WAKE_REALTIME: AtomicBool = AtomicBool::new(false);
 
 /// 定向管道/套接字唤醒槽位容量；槽满时退回全局 WAKE_PIPES 广播，保证不丢唤醒。
 const PIPE_WAKE_SLOTS: usize = 64;
@@ -114,6 +115,7 @@ fn has_pending_wake() -> bool {
         || WAKE_PIPES.load(Ordering::Acquire)
         || WAKE_SIGNALS.load(Ordering::Acquire)
         || WAKE_STOPPED.load(Ordering::Acquire)
+        || WAKE_REALTIME.load(Ordering::Acquire)
         || WAKE_IPC_ALL.load(Ordering::Acquire)
         || WAKE_PIPE_IDS
             .iter()
@@ -131,6 +133,11 @@ pub fn request_signal_wake() {
 /// 请求唤醒处于作业控制停止态（`WaitReason::Stopped`）的任务（SIGCONT / SIGKILL 时调用）。
 pub fn request_stopped_wake() {
     WAKE_STOPPED.store(true, Ordering::Release);
+}
+
+/// 墙钟被 `clock_settime` / `settimeofday` 修改后，唤醒所有依赖绝对墙钟的等待者（clock_nanosleep/futex/timerfd）。
+pub fn request_realtime_wake() {
+    WAKE_REALTIME.store(true, Ordering::Release);
 }
 
 /// 读取当前任务指针（调用方保证处于任务上下文）。
@@ -434,27 +441,110 @@ impl Scheduler {
                 })
             });
         }
+        if WAKE_REALTIME.swap(false, Ordering::AcqRel) {
+            self.move_waiting(|_, r| {
+                matches!(
+                    r,
+                    WaitReason::RealtimeDeadline(_)
+                        | WaitReason::Pipe
+                        | WaitReason::PipeId(_)
+                        | WaitReason::PollUntil(_)
+                )
+            });
+            let now_mono = crate::time::monotonic();
+            let now_real = crate::time::realtime();
+            let mut i = 0;
+            let mut moved = false;
+            let mut changed = false;
+            while i < self.waiting.len() {
+                let should_wake = match &mut self.waiting[i].1 {
+                    WaitReason::Futex {
+                        deadline,
+                        realtime_target: Some(target),
+                        ..
+                    } => {
+                        if now_real >= *target {
+                            self.waiting[i].0.futex_end = Some(FutexEnd::TimedOut);
+                            true
+                        } else {
+                            *deadline = Some(now_mono.saturating_add(*target - now_real));
+                            changed = true;
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                if should_wake {
+                    let (mut task, _) = self.waiting.swap_remove(i);
+                    task.state = TaskState::Ready;
+                    if task.pid == task.tgid {
+                        super::proc_table_set_state(task.tgid, b'R');
+                    }
+                    self.ready.push_back(task);
+                    moved = true;
+                } else {
+                    i += 1;
+                }
+            }
+            if moved || changed {
+                self.refresh_deadline();
+            }
+        }
     }
 
     /// 到期扫描：Deadline 已到的等待者搬回就绪表，并触发已到期的 ITIMER_REAL。
     fn wake_expired(&mut self) {
         let now = crate::time::monotonic();
+        let now_real = crate::time::realtime();
         let itimer_fired = super::fire_expired_itimers(now);
-        self.move_waiting(|task, r| match r {
-            WaitReason::Deadline(d)
-            | WaitReason::PollUntil(d)
-            | WaitReason::SigTimedWait { deadline: d, .. } => now >= *d,
-            WaitReason::Ipc {
-                deadline: Some(d), ..
-            } => now >= *d,
-            WaitReason::Futex {
-                deadline: Some(d), ..
-            } if now >= *d => {
-                task.futex_end = Some(FutexEnd::TimedOut);
-                true
+        let mut adjusted = false;
+        let mut i = 0;
+        let mut moved = false;
+        while i < self.waiting.len() {
+            let wake = match &mut self.waiting[i].1 {
+                WaitReason::Deadline(d)
+                | WaitReason::RealtimeDeadline(d)
+                | WaitReason::PollUntil(d)
+                | WaitReason::SigTimedWait { deadline: d, .. } => now >= *d,
+                WaitReason::Ipc {
+                    deadline: Some(d), ..
+                } => now >= *d,
+                WaitReason::Futex {
+                    deadline: Some(d),
+                    realtime_target,
+                    ..
+                } if now >= *d => {
+                    if let Some(target) = realtime_target {
+                        if now_real < *target {
+                            *d = now.saturating_add(*target - now_real);
+                            adjusted = true;
+                            false
+                        } else {
+                            self.waiting[i].0.futex_end = Some(FutexEnd::TimedOut);
+                            true
+                        }
+                    } else {
+                        self.waiting[i].0.futex_end = Some(FutexEnd::TimedOut);
+                        true
+                    }
+                }
+                _ => false,
+            };
+            if wake {
+                let (mut task, _) = self.waiting.swap_remove(i);
+                task.state = TaskState::Ready;
+                if task.pid == task.tgid {
+                    super::proc_table_set_state(task.tgid, b'R');
+                }
+                self.ready.push_back(task);
+                moved = true;
+            } else {
+                i += 1;
             }
-            _ => false,
-        });
+        }
+        if moved || adjusted {
+            self.refresh_deadline();
+        }
         if itimer_fired {
             self.drain_wake_requests();
             self.refresh_deadline();
@@ -794,6 +884,7 @@ pub(super) fn wake_futex(
             key,
             bitset,
             deadline,
+            ..
         } = &mut s.waiting[i].1
         {
             if *key == from && *bitset & bits != 0 {

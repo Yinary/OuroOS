@@ -383,6 +383,8 @@ pub enum Errno {
     BadMsg,
     /// EDQUOT: 超出用户配额。
     DQuot,
+    /// ECANCELED: 操作已被取消（如 timerfd TFD_TIMER_CANCEL_ON_SET）。
+    Canceled,
     /// ENOKEY: 请求的密钥不存在。
     NoKey,
     /// EKEYEXPIRED: 密钥已过期。
@@ -455,6 +457,7 @@ impl Errno {
             Self::DeadLk => 35,
             Self::BadMsg => 74,
             Self::DQuot => 122,
+            Self::Canceled => 125,
             Self::NoKey => 126,
             Self::KeyExpired => 127,
             Self::KeyRevoked => 128,

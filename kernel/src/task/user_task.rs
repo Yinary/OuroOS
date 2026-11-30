@@ -134,6 +134,7 @@ enum RestartBlock {
         expected: u32,
         key: crate::mm::address_space::FutexKey,
         deadline: Option<core::time::Duration>,
+        realtime_target: Option<core::time::Duration>,
         bitset: u32,
     },
 }
@@ -834,7 +835,7 @@ fn park_check_signals(
                 frame[TrapFrameArgs::RET] = crate::syscall::to_abi(Err(Errno::Interrupted));
                 ParkOutcome::Completed
             }
-            WaitReason::Deadline(until) => {
+            WaitReason::Deadline(until) | WaitReason::RealtimeDeadline(until) => {
                 if is_absolute_nanosleep(frame) {
                     // clock_nanosleep 的绝对期限：清截止时间，不回写剩余时间，以 -EINTR 完成。
                     *sleep_deadline = None;
@@ -843,8 +844,10 @@ fn park_check_signals(
                     frame[TrapFrameArgs::RET] = crate::syscall::to_abi(Err(Errno::Interrupted));
                     ParkOutcome::Completed
                 } else {
-                    // nanosleep 与相对期限的 clock_nanosleep：清截止时间、回写剩余时间，以 -EINTR 完成。
+                    // nanosleep 与相对期限的 clock_nanosleep：清截止时间、回写剩余时间，
+                    // 回写失败返回 -EFAULT，否则返回 -EINTR。
                     *sleep_deadline = None;
+                    let mut err = Errno::Interrupted;
                     let rem_ptr = nanosleep_rem_ptr(frame);
                     if rem_ptr != 0 {
                         // 剩余时间 timespec：16 字节 secs/nsecs（小端）。
@@ -852,21 +855,24 @@ fn park_check_signals(
                         let mut rem = [0u8; 16];
                         rem[..8].copy_from_slice(&left.as_secs().to_ne_bytes());
                         rem[8..].copy_from_slice(&(left.subsec_nanos() as u64).to_ne_bytes());
-                        // 写失败忽略（不改变返回值）。
                         let reg = REGISTRY.lock();
                         if let Some(rec) = reg.group(pid) {
                             if let Some(space) = rec.space.as_ref() {
-                                let _ = crate::mm::user_access::copy_to_user(
+                                if crate::mm::user_access::copy_to_user(
                                     space.as_space(),
                                     rem_ptr,
                                     &rem,
-                                );
+                                )
+                                .is_err()
+                                {
+                                    err = Errno::Fault;
+                                }
                             }
                         }
                     }
-                    // Wait 路径原欠一次 syscall_ok，EINTR 完成恰好补上。
+                    // Wait 路径原欠一次 syscall_ok，完成恰好补上。
                     frame.syscall_ok();
-                    frame[TrapFrameArgs::RET] = crate::syscall::to_abi(Err(Errno::Interrupted));
+                    frame[TrapFrameArgs::RET] = crate::syscall::to_abi(Err(err));
                     ParkOutcome::Completed
                 }
             }
@@ -897,6 +903,7 @@ fn park_check_signals(
             WaitReason::Futex {
                 key,
                 deadline,
+                realtime_target,
                 bitset,
             } if d.flags & SA_RESTART != 0 => {
                 if restart_block.is_none() {
@@ -906,6 +913,7 @@ fn park_check_signals(
                         expected: args[2] as u32,
                         key,
                         deadline,
+                        realtime_target,
                         bitset,
                     });
                 }
@@ -977,6 +985,7 @@ fn process_call(
                         expected,
                         key,
                         deadline,
+                        realtime_target,
                         bitset,
                     },
                 ) => {
@@ -992,17 +1001,28 @@ fn process_call(
                                 Ok(u32::from_ne_bytes(bytes))
                             })
                     };
+                    let (timed_out, effective_dl) = if let Some(target) = realtime_target {
+                        if crate::time::realtime() >= target {
+                            (true, None)
+                        } else {
+                            (false, Some(crate::time::realtime_to_monotonic(target)))
+                        }
+                    } else {
+                        (
+                            deadline.is_some_and(|d| crate::time::monotonic() >= d),
+                            deadline,
+                        )
+                    };
                     match word {
                         Err(e) => Err(e),
                         Ok(cur) if cur != expected => Err(Errno::Again),
-                        Ok(_) if deadline.is_some_and(|d| crate::time::monotonic() >= d) => {
-                            Err(Errno::TimedOut)
-                        }
+                        Ok(_) if timed_out => Err(Errno::TimedOut),
                         Ok(_) => {
                             *restart_block = Some(block);
                             return ProcessResult::Wait(WaitReason::Futex {
                                 key,
-                                deadline,
+                                deadline: effective_dl,
+                                realtime_target,
                                 bitset,
                             });
                         }
@@ -1772,6 +1792,9 @@ fn process_call(
         sysnr::CLOCK_NANOSLEEP => match clock_nanosleep(parent, sleep_deadline, args) {
             SleepStep::Done(result) => result,
             SleepStep::Wait(until) => return ProcessResult::Wait(WaitReason::Deadline(until)),
+            SleepStep::WaitRealtime(until) => {
+                return ProcessResult::Wait(WaitReason::RealtimeDeadline(until))
+            }
         },
         sysnr::SETTIMEOFDAY => set_time_of_day(parent, args),
         sysnr::GETRLIMIT | sysnr::SETRLIMIT | sysnr::PRLIMIT64 => prlimit_call(parent, nr, args),
@@ -3467,6 +3490,8 @@ enum SleepStep {
     Done(Result<usize, Errno>),
     /// 尚未到期，挂起到该单调时刻后重执行。
     Wait(core::time::Duration),
+    /// 绝对墙钟尚未到期，挂起到单调提示时刻并在墙钟跳变时唤醒重算。
+    WaitRealtime(core::time::Duration),
 }
 
 /// clock_nanosleep(2) 的 TIMER_ABSTIME：期限是所在时钟上的绝对时间。
@@ -3528,11 +3553,12 @@ fn clock_settime(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     }
     crate::time::set_realtime(core::time::Duration::new(sec as u64, nsec as u32));
     super::posix_timer::on_realtime_changed();
+    sched::request_realtime_wake();
     Ok(0)
 }
 
 /// settimeofday(2)：设置墙钟（tv 非空时）并校验可选 tz；需要 CAP_SYS_TIME。
-/// 不修改单调时钟，也不回溯重排正在睡眠的 CLOCK_REALTIME 定时任务。
+/// 不修改单调时钟，墙钟变化后立即唤醒重算绝对墙钟定时器、timerfd 与睡眠任务。
 fn set_time_of_day(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     let (tv_ptr, tz_ptr) = (args[0], args[1]);
     let (tv, privileged) = {
@@ -3571,6 +3597,7 @@ fn set_time_of_day(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
         }
         crate::time::set_realtime(core::time::Duration::new(sec as u64, (usec as u32) * 1000));
         super::posix_timer::on_realtime_changed();
+        sched::request_realtime_wake();
     }
     Ok(0)
 }
@@ -3998,24 +4025,34 @@ fn clock_getres(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     }
 }
 
-/// clock_nanosleep(2)：睡到期限。相对期限与 REALTIME 上的绝对期限都换算成单调时刻，
-/// 再交给与 nanosleep 共用的到期等待。
+/// clock_nanosleep(2)：睡到期限。相对期限与单调绝对期限按单调时刻等待；
+/// 墙钟绝对期限（CLOCK_REALTIME/CLOCK_REALTIME_ALARM/CLOCK_TAI + TIMER_ABSTIME）保留原始墙钟目标，
+/// 墙钟被修改时立即唤醒并按新墙钟重算是否到期或继续睡眠。
 fn clock_nanosleep(
     parent: Pid,
     sleep_deadline: &mut Option<core::time::Duration>,
     args: [usize; 6],
 ) -> SleepStep {
-    if let Some(until) = *sleep_deadline {
-        if crate::time::monotonic() < until {
-            return SleepStep::Wait(until);
-        }
-        *sleep_deadline = None;
-        return SleepStep::Done(Ok(0));
-    }
     let clock = match crate::time::sleepable(args[0] as u32 as i32) {
         Ok(clock) => clock,
         Err(e) => return SleepStep::Done(Err(e)),
     };
+    let is_abs_realtime = args[1] & TIMER_ABSTIME != 0 && clock == crate::time::ClockKind::Realtime;
+    if let Some(target) = *sleep_deadline {
+        if is_abs_realtime {
+            let now_real = crate::time::realtime();
+            if now_real < target {
+                return SleepStep::WaitRealtime(crate::time::realtime_to_monotonic(target));
+            }
+            *sleep_deadline = None;
+            return SleepStep::Done(Ok(0));
+        }
+        if crate::time::monotonic() < target {
+            return SleepStep::Wait(target);
+        }
+        *sleep_deadline = None;
+        return SleepStep::Done(Ok(0));
+    }
     let [sec, nsec] = match read_timespec(parent, args[2]) {
         Ok(value) => value,
         Err(e) => return SleepStep::Done(Err(e)),
@@ -4024,15 +4061,19 @@ fn clock_nanosleep(
         return SleepStep::Done(Err(Errno::Invalid));
     }
     let amount = core::time::Duration::new(sec as u64, nsec as u32);
+    if is_abs_realtime {
+        if crate::time::realtime() >= amount {
+            return SleepStep::Done(Ok(0));
+        }
+        *sleep_deadline = Some(amount);
+        return SleepStep::WaitRealtime(crate::time::realtime_to_monotonic(amount));
+    }
     let until = if args[1] & TIMER_ABSTIME == 0 {
         crate::time::monotonic().checked_add(amount)
     } else {
         match clock {
             crate::time::ClockKind::Monotonic => Some(amount),
-            crate::time::ClockKind::Realtime => {
-                Some(crate::time::monotonic() + amount.saturating_sub(crate::time::realtime()))
-            }
-            crate::time::ClockKind::Process => None,
+            crate::time::ClockKind::Realtime | crate::time::ClockKind::Process => None,
         }
     };
     match until {

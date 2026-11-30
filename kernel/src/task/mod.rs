@@ -60,6 +60,7 @@ pub const CAP_IPC_OWNER: u32 = 15;
 pub const CAP_SYS_ADMIN: u32 = 21;
 pub const CAP_SYS_RESOURCE: u32 = 24;
 pub const CAP_SYS_TIME: u32 = 25;
+pub const CAP_WAKE_ALARM: u32 = 35;
 
 /// 进程凭证：真实、有效、保存的用户号与组号，文件系统访问用的号，补充组与能力集。
 /// init 从全 0 与全能力集开始，fork 继承，exec 保留。

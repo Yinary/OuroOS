@@ -42,6 +42,8 @@ const EPOLL_MAX_NESTS: usize = 4;
 const CLOCK_REALTIME: i32 = 0;
 const CLOCK_MONOTONIC: i32 = 1;
 const CLOCK_BOOTTIME: i32 = 7;
+const CLOCK_REALTIME_ALARM: i32 = 8;
+const CLOCK_BOOTTIME_ALARM: i32 = 9;
 
 /// eventfd 计数上限（u64::MAX - 1）。
 const EFD_MAX: u64 = u64::MAX - 1;
@@ -134,26 +136,52 @@ impl EventFd {
     }
 }
 
-/// timerfd 内部状态；到期时刻统一换算为单调时钟，唤醒由硬件定时器驱动，不忙等。
+/// timerfd 内部状态；支持单调/开机/墙钟/闹钟时钟、绝对墙钟跳变重算与 TFD_TIMER_CANCEL_ON_SET。
 pub(crate) struct TimerFd {
     id: u64,
     clockid: i32,
     deadline: Option<Duration>,
+    /// 绝对墙钟模式下保留原始墙钟到期时刻，墙钟跳变时动态重算。
+    real_deadline: Option<Duration>,
+    abstime_realtime: bool,
+    /// TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET 武装标志（仅限 CLOCK_REALTIME / CLOCK_REALTIME_ALARM）。
+    cancel_on_set: bool,
+    /// 检测到墙钟跳变后锁存取消态，下次 read 返回 ECANCELED 并清除。
+    canceled: bool,
+    /// 最近一次 settime 或消费跳变时的墙钟版本号。
+    armed_rt_gen: u64,
     interval: Duration,
     expirations: u64,
     event_gen: u64,
 }
 
 impl TimerFd {
+    #[inline]
+    fn is_realtime_clock(&self) -> bool {
+        matches!(self.clockid, CLOCK_REALTIME | CLOCK_REALTIME_ALARM)
+    }
+
     /// 按指定时钟源创建 `timerfd` 实例。
     pub fn new(id: u64, clockid: i32) -> Result<Self, Errno> {
-        if !matches!(clockid, CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME) {
+        if !matches!(
+            clockid,
+            CLOCK_REALTIME
+                | CLOCK_MONOTONIC
+                | CLOCK_BOOTTIME
+                | CLOCK_REALTIME_ALARM
+                | CLOCK_BOOTTIME_ALARM
+        ) {
             return Err(Errno::Invalid);
         }
         Ok(Self {
             id,
             clockid,
             deadline: None,
+            real_deadline: None,
+            abstime_realtime: false,
+            cancel_on_set: false,
+            canceled: false,
+            armed_rt_gen: crate::time::realtime_gen(),
             interval: Duration::ZERO,
             expirations: 0,
             event_gen: 1,
@@ -167,8 +195,55 @@ impl TimerFd {
         self.event_gen
     }
 
-    /// 推进到期计数（含周期定时器多周期累加）。
+    /// 推进到期计数（含周期定时器多周期累加、绝对墙钟跳变重算与 CANCEL_ON_SET 取消通知）。
     pub fn refresh(&mut self, now: Duration) {
+        let cur_gen = crate::time::realtime_gen();
+        if self.cancel_on_set && cur_gen != self.armed_rt_gen {
+            self.armed_rt_gen = cur_gen;
+            self.canceled = true;
+            self.deadline = None;
+            self.real_deadline = None;
+            self.abstime_realtime = false;
+            self.expirations = 0;
+            self.event_gen = self.event_gen.wrapping_add(1);
+            return;
+        }
+        if self.abstime_realtime {
+            let Some(rdl) = self.real_deadline else {
+                self.deadline = None;
+                return;
+            };
+            let now_real = crate::time::realtime();
+            if now_real < rdl {
+                self.deadline = Some(now.saturating_add(rdl - now_real));
+                return;
+            }
+            if self.interval.is_zero() {
+                self.expirations = self.expirations.saturating_add(1);
+                self.real_deadline = None;
+                self.deadline = None;
+            } else {
+                let elapsed = now_real.saturating_sub(rdl).as_nanos();
+                let period = self.interval.as_nanos().max(1);
+                let ticks = (elapsed / period).saturating_add(1);
+                self.expirations = self
+                    .expirations
+                    .saturating_add(ticks.min(u64::MAX as u128) as u64);
+                let advance_ns = ticks.saturating_mul(period);
+                let advance = Duration::new(
+                    (advance_ns / 1_000_000_000).min(u64::MAX as u128) as u64,
+                    (advance_ns % 1_000_000_000) as u32,
+                );
+                let mut next_real = rdl.saturating_add(advance);
+                if next_real <= now_real {
+                    next_real = now_real.saturating_add(self.interval);
+                }
+                self.real_deadline = Some(next_real);
+                self.deadline = Some(now.saturating_add(next_real - now_real));
+            }
+            self.event_gen = self.event_gen.wrapping_add(1);
+            return;
+        }
         let Some(dl) = self.deadline else {
             return;
         };
@@ -199,11 +274,11 @@ impl TimerFd {
         self.event_gen = self.event_gen.wrapping_add(1);
     }
 
-    /// 返回当前下一次到期时刻（若尚未有未读到期且处于武装状态）。
+    /// 返回当前下一次到期时刻（若尚未有未读到期/取消且处于武装状态）。
     pub fn next_deadline(&mut self) -> Option<Duration> {
         let now = crate::time::monotonic();
         self.refresh(now);
-        if self.expirations > 0 {
+        if self.canceled || self.expirations > 0 {
             None
         } else {
             self.deadline
@@ -214,13 +289,18 @@ impl TimerFd {
     pub fn gettime(&mut self) -> (Duration, Duration) {
         let now = crate::time::monotonic();
         self.refresh(now);
-        let rem = self
-            .deadline
-            .map_or(Duration::ZERO, |d| d.saturating_sub(now));
+        let rem = if self.abstime_realtime {
+            self.real_deadline.map_or(Duration::ZERO, |d| {
+                d.saturating_sub(crate::time::realtime())
+            })
+        } else {
+            self.deadline
+                .map_or(Duration::ZERO, |d| d.saturating_sub(now))
+        };
         (self.interval, rem)
     }
 
-    /// 设置或撤防定时器，返回旧的 `(interval, remaining)` 并清零历史未读计数。
+    /// 设置或撤防定时器，返回旧的 `(interval, remaining)` 并清零历史未读计数与取消态。
     pub fn settime(
         &mut self,
         flags: usize,
@@ -233,19 +313,27 @@ impl TimerFd {
         let now = crate::time::monotonic();
         let old = self.gettime();
         self.expirations = 0;
+        self.canceled = false;
+        self.armed_rt_gen = crate::time::realtime_gen();
+        self.cancel_on_set = self.is_realtime_clock()
+            && (flags & TFD_TIMER_ABSTIME != 0)
+            && (flags & TFD_TIMER_CANCEL_ON_SET != 0);
         if value.is_zero() {
+            self.abstime_realtime = false;
+            self.real_deadline = None;
             self.deadline = None;
             self.interval = Duration::ZERO;
+        } else if flags & TFD_TIMER_ABSTIME != 0 && self.is_realtime_clock() {
+            self.abstime_realtime = true;
+            self.real_deadline = Some(value);
+            self.deadline = Some(crate::time::realtime_to_monotonic(value));
+            self.interval = interval;
+            self.refresh(now);
         } else {
+            self.abstime_realtime = false;
+            self.real_deadline = None;
             let dl = if flags & TFD_TIMER_ABSTIME == 0 {
                 now.checked_add(value).ok_or(Errno::Invalid)?
-            } else if self.clockid == CLOCK_REALTIME {
-                let real = crate::time::realtime();
-                if value <= real {
-                    now
-                } else {
-                    now.checked_add(value - real).ok_or(Errno::Invalid)?
-                }
             } else {
                 value
             };
@@ -257,18 +345,18 @@ impl TimerFd {
         Ok(old)
     }
 
-    /// 推进到期计数并查询 `timerfd` 的 `poll` 就绪掩码。
+    /// 推进到期计数并查询 `timerfd` 的 `poll` 就绪掩码（取消态同样报告 POLLIN）。
     pub fn poll_events(&mut self, requested: u16) -> u16 {
         let now = crate::time::monotonic();
         self.refresh(now);
-        if self.expirations > 0 {
+        if self.canceled || self.expirations > 0 {
             0x41 & requested
         } else {
             0
         }
     }
 
-    /// 读取并清零 `timerfd` 累计到期次数。
+    /// 读取并清零 `timerfd` 累计到期次数；若触发 CANCEL_ON_SET 则消费取消态并返回 ECANCELED。
     pub fn read(
         &mut self,
         nonblock: bool,
@@ -276,6 +364,11 @@ impl TimerFd {
     ) -> Result<usize, Errno> {
         let now = crate::time::monotonic();
         self.refresh(now);
+        if self.canceled {
+            self.canceled = false;
+            self.event_gen = self.event_gen.wrapping_add(1);
+            return Err(Errno::Canceled);
+        }
         if self.expirations == 0 {
             return Err(if nonblock {
                 Errno::Again
