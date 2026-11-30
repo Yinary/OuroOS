@@ -101,7 +101,7 @@
 | 项 | 现状 / 计划 |
 |---|---|
 | 数据页/区域线性扫描 | 区域和页清单均按地址排序，查找走二分；fork/remap 仍逐页遍历 |
-| 通用页缓存 / swap / 远端 TLB | 未做；MAP_SHARED 文件页缓存已实现，不是通用读写页缓存 |
+| 通用页缓存 / swap / 远端 TLB | 已实现统一 `BTreeMap` 文件页缓存（`fs/page-cache`），普通文件读与 `MAP_SHARED` 映射共用同一页帧，支持有界干净页 LRU 淘汰与 `/proc/meminfo` `Cached` 记账；swap 与远端 TLB（单核非目标）未做 |
 | 全局堆失败策略 | 已改为 4 MiB 引导堆 + 按需动态扩展（上限 50% 物理内存，失败返空指针），内核自研路径与管道 `VecDeque` 扩容已统一走可失败 `try_reserve`；第三方 `rsext4` 内部仍有不可失败 `alloc::vec!`，随后端审计继续收口 |
 
 ## 2. polyhal 边界
