@@ -1471,12 +1471,16 @@ pub fn run(baseline: (usize, usize)) {
     // 回收关机时仍驻留的 System V 共享内存段。
     mm::shm::clear_all();
     let (total, free) = mm::frame::stats();
+    let heap_frames = crate::allocator::expanded_frames();
     assert_eq!(
-        (total, free + crate::fs::retained_frames()),
+        (total, free + crate::fs::retained_frames() + heap_frames),
         baseline,
         "frame conservation violated after all tasks exited"
     );
-    log::info!("task: all tasks exited, frame conservation holds");
+    log::info!(
+        "task: all tasks exited, frame conservation holds (dynamic heap: {} pages)",
+        heap_frames
+    );
     #[cfg(feature = "lock_debug")]
     {
         let (classes, edges) = crate::sync::lockdep_stats();
