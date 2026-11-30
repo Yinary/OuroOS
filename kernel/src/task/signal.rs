@@ -39,6 +39,10 @@ pub const SIGCHLD: u8 = 17;
 pub const SIGCONT: u8 = 18;
 /// SIGSTOP：不可捕获、不可屏蔽的停止信号。
 pub const SIGSTOP: u8 = 19;
+/// SIGVTALRM：虚拟时间定时器（ITIMER_VIRTUAL）到期信号。
+pub const SIGVTALRM: u8 = 26;
+/// SIGPROF：性能剖析定时器（ITIMER_PROF）到期信号。
+pub const SIGPROF: u8 = 27;
 /// SIGSYS：非法系统调用（同步信号）。
 pub const SIGSYS: u8 = 31;
 /// SIGRTMIN：POSIX 实时信号起始编号（32..=64 按 FIFO 排队）。

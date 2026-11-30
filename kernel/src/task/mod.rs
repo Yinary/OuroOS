@@ -318,6 +318,10 @@ pub struct ProcessRecord {
     pub creds: Credentials,
     /// ITIMER_REAL 定时器：(下次单调触发时刻, 重复周期)；fork 清零，exec 保留。
     pub itimer_real: Option<(core::time::Duration, core::time::Duration)>,
+    /// ITIMER_VIRTUAL 定时器：(剩余用户态纳秒, 重复周期纳秒)；fork 清零，exec 保留。
+    pub itimer_virtual: Option<(u64, u64)>,
+    /// ITIMER_PROF 定时器：(剩余用户+内核态纳秒, 重复周期纳秒)；fork 清零，exec 保留。
+    pub itimer_prof: Option<(u64, u64)>,
     /// POSIX 进程定时器（timer_create）；不跨 fork 继承，exec/exit 时清空。
     pub posix_timers: Vec<posix_timer::PosixTimer>,
     /// 下一个待分配的 POSIX 定时器 ID（timer_t，非负递增）。
@@ -1117,14 +1121,25 @@ pub fn proc_table_lookup(pid: u32) -> Option<(&'static str, u8, u32, Option<allo
 /// 最早到期的 ITIMER_REAL 单调时刻（纳秒；u64::MAX 表示当前无活动定时器）。
 static NEXT_ITIMER_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
 
-/// 在持 REGISTRY 锁下重算全局最早 ITIMER_REAL / POSIX 定时器触发时刻。
+/// 在持 REGISTRY 锁下重算全局最早 ITIMER_REAL / 活动 CPU itimer / POSIX 定时器触发时刻。
 fn recompute_next_itimer(reg: &Registry) {
     let now_mono = crate::time::monotonic();
     let now_real = crate::time::realtime();
+    let cur_tgid = sched::current_tgid();
     let mut min_ns = u64::MAX;
     for r in reg.records.iter().filter(|r| r.exit.is_none()) {
         if let Some((d, _)) = r.itimer_real {
             min_ns = min_ns.min(d.as_nanos().min(u64::MAX as u128) as u64);
+        }
+        if cur_tgid == Some(r.pid as u32) {
+            if let Some((rem_ns, _)) = r.itimer_virtual {
+                let wake = now_mono.saturating_add(core::time::Duration::from_nanos(rem_ns));
+                min_ns = min_ns.min(wake.as_nanos().min(u64::MAX as u128) as u64);
+            }
+            if let Some((rem_ns, _)) = r.itimer_prof {
+                let wake = now_mono.saturating_add(core::time::Duration::from_nanos(rem_ns));
+                min_ns = min_ns.min(wake.as_nanos().min(u64::MAX as u128) as u64);
+            }
         }
         if !r.posix_timers.is_empty() {
             let cpu_ns = r.user_ns.saturating_add(r.system_ns);
@@ -1136,6 +1151,79 @@ fn recompute_next_itimer(reg: &Registry) {
         }
     }
     NEXT_ITIMER_NS.store(min_ns, core::sync::atomic::Ordering::Release);
+}
+
+/// 推进 CPU 时间间隔定时器（`ITIMER_VIRTUAL` / `ITIMER_PROF`）：
+/// 扣减剩余纳秒，归零时按周期重载或停表并返回 true。
+fn advance_cpu_itimer(slot: &mut Option<(u64, u64)>, delta_ns: u64) -> bool {
+    let Some((rem_ns, interval_ns)) = *slot else {
+        return false;
+    };
+    if delta_ns == 0 {
+        return false;
+    }
+    if delta_ns < rem_ns {
+        *slot = Some((rem_ns - delta_ns, interval_ns));
+        return false;
+    }
+    *slot = if interval_ns > 0 {
+        let over = (delta_ns - rem_ns) % interval_ns;
+        Some((interval_ns - over, interval_ns))
+    } else {
+        None
+    };
+    true
+}
+
+/// 在持 `REGISTRY` 锁下将本次用户态/内核态 CPU 增量记入 `ITIMER_VIRTUAL` 与 `ITIMER_PROF`；
+/// 到期时向线程组投递 `SIGVTALRM` / `SIGPROF` 并刷新全局最近唤醒时刻，返回是否需要重装硬件定时器。
+pub(super) fn account_cpu_itimers(
+    reg: &mut Registry,
+    pid: Pid,
+    user_delta_ns: u64,
+    sys_delta_ns: u64,
+) -> bool {
+    let Some(idx) = reg.group_index(pid) else {
+        return false;
+    };
+    if reg.records[idx].exit.is_some()
+        || (reg.records[idx].itimer_virtual.is_none() && reg.records[idx].itimer_prof.is_none())
+    {
+        return false;
+    }
+    let tgid = reg.records[idx].pid;
+    let virt_fired = advance_cpu_itimer(&mut reg.records[idx].itimer_virtual, user_delta_ns);
+    let total_delta = user_delta_ns.saturating_add(sys_delta_ns);
+    let prof_fired = advance_cpu_itimer(&mut reg.records[idx].itimer_prof, total_delta);
+    let mut need_refresh = false;
+    for (fired, sig) in [
+        (virt_fired, signal::SIGVTALRM),
+        (prof_fired, signal::SIGPROF),
+    ] {
+        if !fired {
+            continue;
+        }
+        let sig_bit: signal::SignalSet = 1u64 << (sig - 1);
+        let all_blocked = reg
+            .threads
+            .iter()
+            .filter(|t| t.tgid == tgid)
+            .all(|t| t.signal.blocked() & sig_bit != 0);
+        let blocked = if all_blocked { sig_bit } else { 0 };
+        reg.records[idx].signal.generate(
+            sig,
+            SigInfoSlot {
+                code: 0x80, // SI_KERNEL
+                ..Default::default()
+            },
+            blocked,
+        );
+        need_refresh = true;
+    }
+    if need_refresh {
+        recompute_next_itimer(reg);
+    }
+    need_refresh
 }
 
 /// 返回全局最早的 ITIMER_REAL / POSIX 定时器触发时刻（无活动定时器时返回 None）。
@@ -1158,6 +1246,8 @@ pub(super) fn fire_expired_itimers(now: core::time::Duration) -> bool {
     for idx in 0..reg.records.len() {
         if reg.records[idx].exit.is_some() {
             reg.records[idx].itimer_real = None;
+            reg.records[idx].itimer_virtual = None;
+            reg.records[idx].itimer_prof = None;
             reg.records[idx].posix_timers.clear();
             continue;
         }
@@ -1236,6 +1326,8 @@ mod registry {
             did_exec: false,
             creds: Credentials::root(),
             itimer_real: None,
+            itimer_virtual: None,
+            itimer_prof: None,
             posix_timers: Vec::new(),
             next_timer_id: 0,
             rlimits: default_rlimits(),
@@ -1346,7 +1438,10 @@ mod registry {
                 state.mark_exited();
                 sched::request_pipe_wake();
             }
-            let had_itimer = rec.itimer_real.take().is_some() || !rec.posix_timers.is_empty();
+            let had_itimer = rec.itimer_real.take().is_some()
+                || rec.itimer_virtual.take().is_some()
+                || rec.itimer_prof.take().is_some()
+                || !rec.posix_timers.is_empty();
             rec.posix_timers.clear();
             // 快照置僵尸（procfs 可见的存活规则与注册表一致）
             proc_table_mark_zombie(pid);

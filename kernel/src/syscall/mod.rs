@@ -136,6 +136,7 @@ pub mod sysnr {
     pub const CLOCK_GETRES: usize = 114;
     pub const CLOCK_NANOSLEEP: usize = 115;
     pub const SCHED_YIELD: usize = 124;
+    pub const RESTART_SYSCALL: usize = 128;
     pub const KILL: usize = 129;
     pub const TKILL: usize = 130;
     pub const TGKILL: usize = 131;
@@ -927,7 +928,8 @@ pub fn dispatch(
         }
         // KILL/TGKILL/RT_SIGSUSPEND/RT_SIGTIMEDWAIT/RT_SIGQUEUEINFO/SYSINFO/
         // PPOLL 改目标记录或依赖循环局部等待状态，在锁外（process_call）处理。
-        sysnr::KILL
+        sysnr::RESTART_SYSCALL
+        | sysnr::KILL
         | sysnr::TKILL
         | sysnr::TGKILL
         | sysnr::RT_SIGSUSPEND
