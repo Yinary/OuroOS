@@ -254,17 +254,17 @@ pub fn wait_for_interrupt() {
 /// 调试构建启动期自检：连续两次验证 `wait_for_interrupt` 确实挂起等待并由
 /// 硬件时钟中断唤醒（避免退化为忙等自旋或单次定时器未续设导致挂死）。
 #[cfg(debug_assertions)]
-pub fn self_test_idle() {
+pub fn self_test_idle(timer_events: fn() -> u64) {
     let was_enabled = polyhal::irq::IRQ::int_enabled();
     polyhal::irq::IRQ::int_disable();
     for round in 0..2 {
-        let before = crate::timer::events();
+        let before = timer_events();
         wait_for_interrupt();
         assert!(
             !polyhal::irq::IRQ::int_enabled(),
             "wait_for_interrupt returned with IRQ enabled"
         );
-        let after = crate::timer::events();
+        let after = timer_events();
         assert!(
             after > before,
             "wait_for_interrupt returned without servicing a timer interrupt (round {})",
@@ -277,9 +277,20 @@ pub fn self_test_idle() {
     log::info!("hal: idle interrupt wake self-test passed (2/2 ticks)");
 }
 
+/// 经内核别名写入用户代码后同步指令缓存。PolyHAL 未提供对应封装。
+pub fn fence_icache() {
+    // SAFETY: 当前运行在内核特权态；指令不访问 Rust 内存，无寄存器破坏。
+    unsafe {
+        #[cfg(target_arch = "riscv64")]
+        core::arch::asm!("fence.i");
+        #[cfg(target_arch = "loongarch64")]
+        core::arch::asm!("ibar 0");
+    }
+}
+
 /// 请求虚拟机关机。GED 请求异步处理，CPU 可在设备完成关机前被唤醒。
 #[cfg(target_arch = "loongarch64")]
-pub(crate) fn shutdown() -> ! {
+pub fn shutdown() -> ! {
     // GED 寄存器和关机值来自本项目固定版本 PolyHAL 0.4.0（MIT）的
     // components/instruction/loongarch64.rs。DMW0 为非缓存设备窗口。
     let ged_sleep_control = (0x8000_0000_0000_0000usize | 0x100e_001c) as *mut u8;
@@ -294,4 +305,4 @@ pub(crate) fn shutdown() -> ! {
 }
 
 #[cfg(target_arch = "riscv64")]
-pub(crate) use polyhal::instruction::shutdown;
+pub use polyhal::instruction::shutdown;

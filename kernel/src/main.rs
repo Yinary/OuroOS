@@ -1,26 +1,24 @@
 //! OuroOS 内核入口
 #![no_std]
+#![deny(unsafe_code)]
 #![feature(allocator_api)]
-#![feature(naked_functions)]
 #![no_main]
 
 extern crate alloc;
 
-mod allocator;
+pub use ostd::hal::irq;
+pub(crate) use ostd::{allocator, drivers, hal, sync};
+
 mod config;
 mod dmesg;
-mod drivers;
 mod elf;
 mod entropy;
 mod fs;
-mod hal;
-pub use hal::irq;
 mod ipc;
 mod lang_items;
 mod mm;
 mod net;
 mod sigframe;
-mod sync;
 mod syscall;
 mod task;
 mod time;
@@ -60,6 +58,8 @@ fn rust_main(hartid: usize) {
     #[cfg(all(debug_assertions, target_arch = "loongarch64"))]
     trap::self_test_unaligned();
     drivers::init().expect("block device initialization failed");
+    #[cfg(debug_assertions)]
+    drivers::self_test(timer::events);
     if let Err(err) = fs::init() {
         log::error!(
             "root filesystem initialization failed: {err:?}; continuing without root volume"
@@ -82,8 +82,8 @@ fn rust_main(hartid: usize) {
     }
     #[cfg(debug_assertions)]
     {
-        hal::self_test_idle();
-        hal::irq::self_test();
+        hal::self_test_idle(timer::events);
+        hal::irq::self_test(timer::events);
     }
 
     // 墙钟与 RTC 的秒边界对齐一次。

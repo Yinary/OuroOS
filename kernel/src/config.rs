@@ -23,13 +23,6 @@ pub const ARCH_NAME: &str = match () {
     () => "unknown",
 };
 
-/// 内核静态引导堆大小：4 MiB（位于内核 `.bss`，仅用于 `mm::init()` 建立物理帧位图前；
-/// 帧分配器就绪后堆不足时按需从物理帧分配器动态扩展）。
-pub const KERNEL_HEAP_SIZE: usize = 0x40_0000;
-
-/// 内核动态堆单次最小扩容步长：2 MiB（按 2 的幂页对齐，避免高频小步扩容）。
-pub const KERNEL_HEAP_GROW_MIN: usize = 0x20_0000;
-
 /// 时钟中断间隔（毫秒）；同时作为各调度策略的时间片长度
 pub const TICK_MS: u64 = 10;
 

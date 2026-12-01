@@ -17,7 +17,12 @@ use buddy_system_allocator::Heap;
 use polyhal::{consts::VIRT_ADDR_START, pagetable::PAGE_SIZE};
 use spin::Mutex;
 
-use crate::config::{KERNEL_HEAP_GROW_MIN, KERNEL_HEAP_SIZE};
+/// 内核静态引导堆大小：4 MiB（位于内核 `.bss`，仅用于 `mm::init_low_level()` 建立物理帧位图前；
+/// 帧分配器就绪后堆不足时按需从物理帧分配器动态扩展）。
+pub const KERNEL_HEAP_SIZE: usize = 0x40_0000;
+
+/// 内核动态堆单次最小扩容步长：2 MiB（按 2 的幂页对齐，避免高频小步扩容）。
+pub const KERNEL_HEAP_GROW_MIN: usize = 0x20_0000;
 
 /// 支持按需动态扩展的内核伙伴堆。
 struct DynamicHeap {

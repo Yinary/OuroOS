@@ -6,9 +6,89 @@ use super::{
     kstack::WINDOW_ROOT_INDEX,
 };
 use alloc::vec::Vec;
-use polyhal::{consts::VIRT_ADDR_START, pagetable::MappingFlags, PhysAddr};
+use polyhal::{
+    consts::VIRT_ADDR_START,
+    pagetable::{MappingFlags, PAGE_SIZE},
+    PhysAddr,
+};
 
-pub(super) struct UserPageTable {
+/// 经 `UserPageTable::translate_user` 校验后的用户物理页凭证（字段私有，外部不可伪造）。
+/// 持有该凭证时保证目标页已映射到用户空间，所有字节拷贝按单页边界与权限位校验。
+#[derive(Clone, Copy)]
+pub struct UserPhys {
+    addr: PhysAddr,
+    flags: MappingFlags,
+}
+
+impl UserPhys {
+    /// 返回已翻译的用户物理地址（含页内偏移）。
+    pub fn addr(self) -> PhysAddr {
+        self.addr
+    }
+
+    /// 返回当前硬件叶表项的权限位。
+    pub fn flags(self) -> MappingFlags {
+        self.flags
+    }
+
+    /// 从用户物理页的 `offset` 处读取 `dst.len()` 字节到内核缓冲区（不跨页）。
+    pub fn copy_from(self, offset: usize, dst: &mut [u8]) -> bool {
+        if !self.flags.contains(MappingFlags::U)
+            || !self.flags.intersects(MappingFlags::R | MappingFlags::X)
+        {
+            return false;
+        }
+        let page_off = self.addr.raw() & (PAGE_SIZE - 1);
+        let Some(end) = page_off
+            .checked_add(offset)
+            .and_then(|v| v.checked_add(dst.len()))
+        else {
+            return false;
+        };
+        if end > PAGE_SIZE {
+            return false;
+        }
+        // SAFETY: `UserPhys` 仅由 `UserPageTable::translate_user` 为带 U 且可读/可执行的用户页构造，
+        // `page_off + offset + dst.len() <= PAGE_SIZE` 保证不跨页边界，直映源地址与内核 `dst` 不重叠。
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                ((self.addr.raw() + offset) | VIRT_ADDR_START) as *const u8,
+                dst.as_mut_ptr(),
+                dst.len(),
+            );
+        }
+        true
+    }
+
+    /// 将内核缓冲区 `src` 写入用户物理页的 `offset` 处（不跨页）。
+    pub fn copy_to(self, offset: usize, src: &[u8]) -> bool {
+        if !self.flags.contains(MappingFlags::U | MappingFlags::W) {
+            return false;
+        }
+        let page_off = self.addr.raw() & (PAGE_SIZE - 1);
+        let Some(end) = page_off
+            .checked_add(offset)
+            .and_then(|v| v.checked_add(src.len()))
+        else {
+            return false;
+        };
+        if end > PAGE_SIZE {
+            return false;
+        }
+        // SAFETY: `UserPhys` 仅由 `UserPageTable::translate_user` 为带 U|W 的用户页构造，
+        // `page_off + offset + src.len() <= PAGE_SIZE` 保证不跨页边界，内核 `src` 与直映目标不重叠。
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                src.as_ptr(),
+                ((self.addr.raw() + offset) | VIRT_ADDR_START) as *mut u8,
+                src.len(),
+            );
+        }
+        true
+    }
+}
+
+pub struct UserPageTable {
     root: OwnedFrame,
     tables: Vec<OwnedFrame>,
     kernel: usize,
@@ -56,7 +136,7 @@ impl UserPageTable {
         }
     }
 
-    pub(super) fn new() -> Result<Self, FrameError> {
+    pub fn new() -> Result<Self, FrameError> {
         let root = OwnedFrame::new()?;
         let kernel = super::KERNEL_ROOT.load(core::sync::atomic::Ordering::Relaxed);
         let kernel_table = TablePa::from_kernel_root(kernel);
@@ -88,7 +168,7 @@ impl UserPageTable {
         Some((pa, (va >> 12) & 511))
     }
     /// 先预备所有缺失页表页，再发布表项；任何分配失败都不会改变原表。
-    pub(super) fn map(
+    pub fn map(
         &mut self,
         va: usize,
         data: PhysAddr,
@@ -126,7 +206,7 @@ impl UserPageTable {
         }
         Ok(())
     }
-    pub(super) fn translate(&self, va: usize) -> Option<(PhysAddr, MappingFlags)> {
+    pub fn translate(&self, va: usize) -> Option<(PhysAddr, MappingFlags)> {
         let (pa, i) = self.path(va)?;
         let pte = pa.read(i);
         let flags = arch::flags(pte);
@@ -136,8 +216,16 @@ impl UserPageTable {
             Some((PhysAddr::new(arch::address(pte).raw() + (va & 4095)), flags))
         }
     }
+    /// 翻译用户态虚地址并返回带权限位的已校验物理页凭证。
+    pub fn translate_user(&self, va: usize) -> Option<UserPhys> {
+        let (addr, flags) = self.translate(va)?;
+        if !flags.contains(MappingFlags::U) {
+            return None;
+        }
+        Some(UserPhys { addr, flags })
+    }
     /// 只更新已有表槽；PROT_NONE 保留数据页所有权，但硬件叶项清零。
-    pub(super) fn protect(&mut self, va: usize, data: PhysAddr, flags: MappingFlags) {
+    pub fn protect(&mut self, va: usize, data: PhysAddr, flags: MappingFlags) {
         if let Some((pa, i)) = self.path(va) {
             self.write_entry(pa, i, arch::leaf(data, flags));
             if self.is_active() {
@@ -146,10 +234,7 @@ impl UserPageTable {
         }
     }
     /// 批量更新一批已有驻留页的权限，按页数自适应执行选择性按页或整表 TLB 刷新。
-    pub(super) fn protect_pages(
-        &mut self,
-        pages: impl Iterator<Item = (usize, PhysAddr, MappingFlags)>,
-    ) {
+    pub fn protect_pages(&mut self, pages: impl Iterator<Item = (usize, PhysAddr, MappingFlags)>) {
         let mut last = None;
         let mut batch = arch::TlbFlushBatch::new();
         for (va, data, flags) in pages {
@@ -173,7 +258,7 @@ impl UserPageTable {
     }
     /// 在返回用户态前撤销整批共享页的写权限。地址有序时可复用同一张末级表，
     /// 修改页数较少时仅按 VA 选择性刷 TLB，超过阈值再退回整表刷新。
-    pub(super) fn write_protect_pages(&mut self, pages: impl Iterator<Item = usize>) {
+    pub fn write_protect_pages(&mut self, pages: impl Iterator<Item = usize>) {
         let mut last = None;
         let mut batch = arch::TlbFlushBatch::new();
         for va in pages {
@@ -205,7 +290,7 @@ impl UserPageTable {
         }
     }
     /// 批量解除页映射并延迟合并 TLB 刷新；若释放了中间页表页则提升为单次整表刷新。
-    pub(super) fn unmap_pages(&mut self, pages: impl Iterator<Item = usize>) {
+    pub fn unmap_pages(&mut self, pages: impl Iterator<Item = usize>) {
         let active = self.is_active();
         let mut batch = arch::TlbFlushBatch::new();
         for va in pages {
@@ -215,7 +300,7 @@ impl UserPageTable {
             batch.flush();
         }
     }
-    pub(super) fn unmap(&mut self, va: usize) {
+    pub fn unmap(&mut self, va: usize) {
         let active = self.is_active();
         let mut batch = arch::TlbFlushBatch::new();
         self.unmap_no_flush(va, &mut batch);
@@ -255,15 +340,15 @@ impl UserPageTable {
             self.tables.swap_remove(i);
         }
     }
-    pub(super) fn activate(&self) {
+    pub fn activate(&self) {
         if !self.is_active() {
             arch::switch(self.root.addr().raw());
         }
     }
-    pub(super) fn deactivate(&self) {
+    pub fn deactivate(&self) {
         arch::switch(self.kernel);
     }
-    pub(super) fn is_active(&self) -> bool {
+    pub fn is_active(&self) -> bool {
         arch::current() == self.root.addr().raw()
     }
 }

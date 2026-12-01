@@ -604,7 +604,7 @@ IGN 或 DFL 且默认动作属 Ign/Cont 静默丢弃。同步（硬件）信号�
 | 项 | 现状 | 处理 |
 |---|---|---|
 | README | “演示视频”“团队成员”为空 | 补内容或删除空节 |
-| 物理 `ostd` crate 拆分 | 当前通过 52/68 文件 `#![forbid(unsafe_code)]` 在单 crate 内逻辑隔离 | 后续评估将 `hal`/`mm` 底层/`drivers`/`sync` 抽为独立 `ostd` crate |
+| 物理 `ostd` crate 拆分 | 已完成 workspace 成员 `ostd` crate 物理拆分：承载 `allocator`、`drivers`（VirtIO-Blk DMA/IRQ 与 RTC）、`hal`（上下文浮点切换、`wait_for_interrupt`、指令缓存同步与双架构无锁 IRQ 分发）、`mm` 底层（`arch`/`frame`/`kernel_pt`/`kstack`/`page_table` 含 `UserPhys` 安全拷贝凭证/`region`）与 `sync`（`DebugMutex`/Lockdep）；`kernel` 根部启用 `#![deny(unsafe_code)]`，`mm/user_access.rs` 与 `mm/self_test.rs` 升为 `#![forbid(unsafe_code)]`，上层仅保留 `sched::switch_context` 与 `RawLocalSpace: Send` 两处单行受控边界 | 已收官 |
 
 ### 存储调用链栈预算
 

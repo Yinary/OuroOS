@@ -264,7 +264,7 @@ impl OwnedFrame {
     }
     /// 将页内指定范围经内核直映可变切片交给回调填充，避免经临时栈缓冲二次拷贝。
     /// 要求 `&mut self` 以禁止经共享 `FrameRef` 产生可变引用别名。
-    pub(crate) fn fill_range_with<E>(
+    pub fn fill_range_with<E>(
         &mut self,
         offset: usize,
         len: usize,
@@ -284,7 +284,7 @@ impl OwnedFrame {
     }
     /// 清零页内半开区间；边界裁剪到本页，空区间无副作用。
     /// 单核非抢占路径经裸指针写入，不构造 Rust 引用；调用方须避免覆写 COW 只读共享页。
-    pub(crate) fn clear_range(&self, start: usize, end: usize) {
+    pub fn clear_range(&self, start: usize, end: usize) {
         let end = end.min(PAGE_SIZE);
         if start < end {
             // SAFETY: self 持有整页，start < end <= PAGE_SIZE，用户态已暂停。
@@ -331,7 +331,7 @@ impl FrameRef {
     }
 
     /// 复制一整页。目标页由源页完整初始化后才交给调用方；分配失败时回收。
-    pub(super) fn duplicate(&self) -> Result<Self, FrameError> {
+    pub fn duplicate(&self) -> Result<Self, FrameError> {
         let dest = OwnedFrame {
             pa: frame_alloc(1)?,
         };
@@ -363,8 +363,27 @@ impl core::ops::Deref for FrameRef {
     }
 }
 
+/// 启动自检：验证非法页数拒绝、连续多页申请与逐页归还后的帧守恒。
+pub fn self_test_contiguous() {
+    let baseline = stats();
+    assert!(matches!(frame_alloc(0), Err(FrameError::InvalidCount)));
+    assert!(matches!(
+        frame_alloc(usize::MAX),
+        Err(FrameError::InvalidCount)
+    ));
+    let run = frame_alloc(3).expect("contiguous allocation");
+    assert_eq!(stats().1, baseline.1 - 3);
+    for i in 0..3 {
+        // SAFETY: 本测试独占连续申请的三页，未映射，每页只释放一次。
+        unsafe {
+            frame_dealloc(PhysAddr::new(run.raw() + i * PAGE_SIZE));
+        }
+    }
+    assert_eq!(stats(), baseline);
+}
+
 /// 仅 debug 启动自检可用；没有用户可控的故障注入入口。
 #[cfg(debug_assertions)]
-pub(crate) fn set_test_budget(budget: Option<usize>) {
+pub fn set_test_budget(budget: Option<usize>) {
     ALLOCATOR.lock().budget = budget;
 }

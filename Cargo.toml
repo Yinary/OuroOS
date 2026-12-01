@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["kernel"]
+members = ["ostd", "kernel"]
 exclude = ["third_party/rsext4"]
 
 # 本地 vendor 的 polyhal 与 polyhal-trap：rv 时钟频率改读设备树，并修复
