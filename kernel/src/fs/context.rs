@@ -279,6 +279,7 @@ pub(crate) struct OpenFile {
 impl Drop for OpenFile {
     fn drop(&mut self) {
         fs::locks::release_ofd(self.ofd_id);
+        super::fasync::remove_ofd(self.ofd_id);
         match &self.kind {
             Kind::Inode {
                 ino,
@@ -304,7 +305,7 @@ impl Drop for OpenFile {
                 writing,
                 ino,
             } => {
-                let maybe_cleanup = {
+                let (maybe_cleanup, peer_hup) = {
                     let mut p = pipe.lock();
                     if *reading {
                         p.readers = p.readers.saturating_sub(1);
@@ -313,11 +314,13 @@ impl Drop for OpenFile {
                         p.writers = p.writers.saturating_sub(1);
                     }
                     p.event_gen = p.event_gen.wrapping_add(1);
-                    if p.readers == 0 && p.writers == 0 {
+                    let hup = (*writing && p.writers == 0) || (*reading && p.readers == 0);
+                    let cleanup = if p.readers == 0 && p.writers == 0 {
                         p.fifo_ino
                     } else {
                         None
-                    }
+                    };
+                    (cleanup, hup)
                 };
                 if let Some(fifo_ino) = maybe_cleanup {
                     let mut fifos = FIFOS.lock();
@@ -337,19 +340,38 @@ impl Drop for OpenFile {
                     crate::task::sched::request_pipe_wake();
                 }
                 // 对端计数变化可能使等待者可读（EOF）或写失败（EPIPE），
-                // 按管道实例定向唤醒；无锁原子槽位，可在任意持锁环境下调用。
+                // 按管道实例定向唤醒；仅当某端全部关闭时才触发异步 POLL_HUP 通知。
                 crate::task::sched::request_pipe_id_wake(*id);
+                if peer_hup {
+                    super::fasync::enqueue(*id, super::fasync::POLL_HUP, super::fasync::BAND_HUP);
+                }
             }
             Kind::Socket(id) => {
                 crate::net::close(*id);
             }
             Kind::PtyMaster { pair } => {
+                let wake_slave = pair.lock().wake_slave;
                 if let Some((pgid, sig)) = super::pty::release_end(pair, true) {
                     crate::task::send_pgrp_signal(pgid, sig);
                 }
+                if pair.lock().master_refs == 0 {
+                    super::fasync::enqueue(
+                        wake_slave,
+                        super::fasync::POLL_HUP,
+                        super::fasync::BAND_HUP,
+                    );
+                }
             }
             Kind::PtySlave { pair } => {
+                let wake_master = pair.lock().wake_master;
                 let _ = super::pty::release_end(pair, false);
+                if pair.lock().slave_refs == 0 {
+                    super::fasync::enqueue(
+                        wake_master,
+                        super::fasync::POLL_HUP,
+                        super::fasync::BAND_HUP,
+                    );
+                }
             }
             _ => {}
         }
@@ -3190,13 +3212,69 @@ impl OpenFile {
         }
     }
 
-    /// 更新共享的追加、非阻塞标志；未实现的可变标志返回 EOPNOTSUPP。
+    /// 返回打开对象用于异步 I/O (`O_ASYNC`/`SIGIO`) 订阅的唤醒键。
+    pub(crate) fn async_wake_id(&self) -> Option<u64> {
+        match &self.kind {
+            Kind::Pipe { id, .. }
+            | Kind::EventFd { id, .. }
+            | Kind::TimerFd { id, .. }
+            | Kind::Inotify { id, .. } => Some(*id),
+            Kind::Socket(id) => Some(id.wake_id()),
+            Kind::PtyMaster { pair } => Some(pair.lock().wake_master),
+            Kind::PtySlave { pair } => Some(pair.lock().wake_slave),
+            _ => None,
+        }
+    }
+
+    /// 读写完成后返回需要通知对端的异步 I/O 事件 `(wake_id, si_code, band)`（锁外触发）。
+    pub(crate) fn async_io_event(&self, reading: bool) -> Option<(u64, i32, i64)> {
+        use super::fasync::{BAND_IN, BAND_OUT, POLL_IN, POLL_OUT};
+        match &self.kind {
+            Kind::Pipe { id, .. } => Some(if reading {
+                (*id, POLL_OUT, BAND_OUT)
+            } else {
+                (*id, POLL_IN, BAND_IN)
+            }),
+            Kind::EventFd { id, .. } => (!reading).then_some((*id, POLL_IN, BAND_IN)),
+            Kind::PtyMaster { pair } => {
+                let ws = pair.lock().wake_slave;
+                Some(if reading {
+                    (ws, POLL_OUT, BAND_OUT)
+                } else {
+                    (ws, POLL_IN, BAND_IN)
+                })
+            }
+            Kind::PtySlave { pair } => {
+                let wm = pair.lock().wake_master;
+                Some(if reading {
+                    (wm, POLL_OUT, BAND_OUT)
+                } else {
+                    (wm, POLL_IN, BAND_IN)
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// 更新共享的追加、非阻塞与异步通知标志；未实现的可变标志返回 EOPNOTSUPP。
     pub(crate) fn set_status_flags(&mut self, flags: usize) -> Result<usize, Errno> {
-        if flags & (0x2000 | 0x4000 | 0x40000) != 0 {
+        self.set_status_flags_with_fd(flags, -1)
+    }
+
+    /// 更新共享文件状态标志并同步 `O_ASYNC` 登记表（记录 fd 提示供 `si_fd` 使用）。
+    pub(crate) fn set_status_flags_with_fd(
+        &mut self,
+        flags: usize,
+        fd_hint: i32,
+    ) -> Result<usize, Errno> {
+        if flags & (0x4000 | 0x40000) != 0 {
             return Err(Errno::NotSupported);
         }
-        let mutable = 0x400 | 0x800;
-        self.flags = (self.flags & !mutable) | (flags & mutable);
+        let mutable = 0x400 | 0x800 | super::fasync::O_ASYNC;
+        let next = (self.flags & !mutable) | (flags & mutable);
+        let enabled = next & super::fasync::O_ASYNC != 0;
+        super::fasync::set_enabled(self.ofd_id, self.async_wake_id(), enabled, fd_hint)?;
+        self.flags = next;
         Ok(0)
     }
 

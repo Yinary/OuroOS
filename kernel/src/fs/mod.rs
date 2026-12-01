@@ -16,6 +16,7 @@ pub mod context;
 pub mod event;
 mod ext2;
 mod ext2_mount;
+pub mod fasync;
 pub mod fat;
 pub mod inotify;
 pub mod locks;

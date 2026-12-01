@@ -1699,7 +1699,107 @@ fn fcntl(
         1 => ctx.descriptor_flags(fd),
         2 => ctx.set_descriptor_flags(fd, argument as u32 as usize),
         3 => Ok(handle.lock().status_flags()),
-        4 => handle.lock().set_status_flags(argument as u32 as usize),
+        4 => handle
+            .lock()
+            .set_status_flags_with_fd(argument as u32 as usize, fd as i32),
+        fs::fasync::F_SETOWN => {
+            let f = handle.lock();
+            let flags = f.status_flags();
+            if flags & 0x200000 != 0 {
+                return Err(Errno::BadF);
+            }
+            let raw = argument as i32;
+            if raw == i32::MIN {
+                return Err(Errno::Invalid);
+            }
+            let (owner_type, owner_pid) = if raw < 0 {
+                (fs::fasync::F_OWNER_PGRP, -raw)
+            } else {
+                (fs::fasync::F_OWNER_PID, raw)
+            };
+            fs::fasync::set_owner(
+                f.ofd_id(),
+                f.async_wake_id(),
+                flags & fs::fasync::O_ASYNC != 0,
+                owner_type,
+                owner_pid,
+                fd as i32,
+            )?;
+            Ok(0)
+        }
+        fs::fasync::F_GETOWN => {
+            let f = handle.lock();
+            if f.status_flags() & 0x200000 != 0 {
+                return Err(Errno::BadF);
+            }
+            let (owner_type, owner_pid) = fs::fasync::get_owner(f.ofd_id());
+            if owner_pid == 0 {
+                Ok(0)
+            } else if owner_type == fs::fasync::F_OWNER_PGRP {
+                Ok((-owner_pid) as isize as usize)
+            } else {
+                Ok(owner_pid as usize)
+            }
+        }
+        fs::fasync::F_SETOWN_EX => {
+            let mut raw = [0u8; 8];
+            user_access::copy_from_user(space, argument, &mut raw).map_err(|_| Errno::Fault)?;
+            let owner_type = i32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            let owner_pid = i32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]);
+            let f = handle.lock();
+            let flags = f.status_flags();
+            if flags & 0x200000 != 0 {
+                return Err(Errno::BadF);
+            }
+            fs::fasync::set_owner(
+                f.ofd_id(),
+                f.async_wake_id(),
+                flags & fs::fasync::O_ASYNC != 0,
+                owner_type,
+                owner_pid,
+                fd as i32,
+            )?;
+            Ok(0)
+        }
+        fs::fasync::F_GETOWN_EX => {
+            let f = handle.lock();
+            if f.status_flags() & 0x200000 != 0 {
+                return Err(Errno::BadF);
+            }
+            let (owner_type, owner_pid) = fs::fasync::get_owner(f.ofd_id());
+            drop(f);
+            let mut raw = [0u8; 8];
+            raw[0..4].copy_from_slice(&owner_type.to_ne_bytes());
+            raw[4..8].copy_from_slice(&owner_pid.to_ne_bytes());
+            user_access::copy_to_user(space, argument, &raw).map_err(|_| Errno::Fault)?;
+            Ok(0)
+        }
+        fs::fasync::F_SETSIG => {
+            let raw = argument as i32;
+            if !(0..=64).contains(&raw) {
+                return Err(Errno::Invalid);
+            }
+            let f = handle.lock();
+            let flags = f.status_flags();
+            if flags & 0x200000 != 0 {
+                return Err(Errno::BadF);
+            }
+            fs::fasync::set_sig(
+                f.ofd_id(),
+                f.async_wake_id(),
+                flags & fs::fasync::O_ASYNC != 0,
+                raw as u8,
+                fd as i32,
+            )?;
+            Ok(0)
+        }
+        fs::fasync::F_GETSIG => {
+            let f = handle.lock();
+            if f.status_flags() & 0x200000 != 0 {
+                return Err(Errno::BadF);
+            }
+            Ok(usize::from(fs::fasync::get_sig(f.ofd_id())))
+        }
         1031 => handle.lock().set_pipe_size(argument as u32 as usize),
         1032 => handle.lock().pipe_size(),
         1033 => {
@@ -2071,9 +2171,17 @@ fn rw(
     } else {
         None
     };
+    let async_ev = if matches!(res, Ok(done) if done > 0) {
+        file.async_io_event(reading)
+    } else {
+        None
+    };
     drop(file);
     if let Some((pgid, sig)) = pending_tty_sig {
         crate::task::send_pgrp_signal(pgid, sig);
+    }
+    if let Some((wake_id, code, band)) = async_ev {
+        fs::fasync::enqueue(wake_id, code, band);
     }
     res
 }

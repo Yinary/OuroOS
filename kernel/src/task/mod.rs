@@ -594,6 +594,106 @@ pub(crate) fn send_pgrp_signal(pgid: i32, sig: u8) {
     }
 }
 
+/// 向 `O_ASYNC` 属主（线程、线程组或进程组）投递 `SIGIO` 或 `F_SETSIG` 信号。
+/// 调用方不得持有 `REGISTRY` 或文件/网络锁。
+pub(crate) fn send_async_io_signal(
+    owner_type: i32,
+    owner_pid: i32,
+    configured_sig: u8,
+    si_code: i32,
+    band: i64,
+    fd_hint: i32,
+) {
+    if owner_pid <= 0 || configured_sig > 64 {
+        return;
+    }
+    let sig = if configured_sig == 0 {
+        signal::SIGIO
+    } else {
+        configured_sig
+    };
+    let slot = if configured_sig == 0 {
+        signal::SigInfoSlot {
+            code: 0x80, // SI_KERNEL
+            ..Default::default()
+        }
+    } else {
+        signal::SigInfoSlot {
+            code: si_code,
+            band,
+            fd: Some(fd_hint),
+            ..Default::default()
+        }
+    };
+    let target = owner_pid as usize;
+    let delivered = {
+        let mut locked = REGISTRY.lock();
+        let reg = &mut *locked;
+        let mut sent = false;
+        match owner_type {
+            crate::fs::fasync::F_OWNER_TID => {
+                if let Some(tgid) = reg.thread(target).map(|t| t.tgid) {
+                    if let Some(idx) = reg.group_index(tgid) {
+                        if reg.records[idx].exit.is_none() {
+                            if let Some(t) = reg.threads.iter_mut().find(|t| t.tid == target) {
+                                signal::generate_thread(
+                                    &reg.records[idx].signal,
+                                    &mut t.signal,
+                                    sig,
+                                    slot,
+                                );
+                                sent = true;
+                            }
+                        }
+                    }
+                }
+            }
+            crate::fs::fasync::F_OWNER_PID => {
+                if let Some(idx) = reg.group_index(target) {
+                    if reg.records[idx].exit.is_none() {
+                        let sig_bit: signal::SignalSet = 1u64 << (sig - 1);
+                        let all_blocked = reg
+                            .threads
+                            .iter()
+                            .filter(|t| t.tgid == target)
+                            .all(|t| t.signal.blocked() & sig_bit != 0);
+                        let blocked = if all_blocked { sig_bit } else { 0 };
+                        reg.records[idx].signal.generate(sig, slot, blocked);
+                        sent = true;
+                    }
+                }
+            }
+            crate::fs::fasync::F_OWNER_PGRP => {
+                let mut indices = [0usize; 64];
+                let mut count = 0usize;
+                for (idx, rec) in reg.records.iter().enumerate() {
+                    if rec.exit.is_none() && rec.pgid == target && count < indices.len() {
+                        indices[count] = idx;
+                        count += 1;
+                    }
+                }
+                let sig_bit: signal::SignalSet = 1u64 << (sig - 1);
+                for &idx in &indices[..count] {
+                    let tgid = reg.records[idx].pid;
+                    let all_blocked = reg
+                        .threads
+                        .iter()
+                        .filter(|t| t.tgid == tgid)
+                        .all(|t| t.signal.blocked() & sig_bit != 0);
+                    let blocked = if all_blocked { sig_bit } else { 0 };
+                    reg.records[idx].signal.generate(sig, slot, blocked);
+                    sent = true;
+                }
+            }
+            _ => {}
+        }
+        sent
+    };
+    if delivered {
+        sched::request_pipe_id_wake(signal::SIGNALFD_WAKE_ID);
+    }
+}
+
 /// 查询进程的 `(pgid, sid, ctty, is_orphaned_pgrp)`（调用方不得持 REGISTRY 锁）。
 pub(crate) fn process_jobctl_info(tgid: u32) -> Option<(usize, usize, crate::fs::pty::Ctty, bool)> {
     let reg = REGISTRY.lock();

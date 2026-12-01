@@ -642,6 +642,7 @@ pub fn is_unix(id: SocketId) -> Result<bool, Errno> {
 /// 关闭套接字并通知对端或清理待接收队列；将待释放的条目移出 NET 锁外析构，避免 SCM_RIGHTS 嵌套加锁死锁。
 pub fn close(id: SocketId) {
     let mut dropped_servers = Vec::new();
+    let mut notify_hup: Option<u64> = None;
     let dropped_entry = {
         let mut net = NET.lock();
         let Some(entry) = net.sockets.remove(&id) else {
@@ -659,6 +660,7 @@ pub fn close(id: SocketId) {
                 net.detach_peer(peer_id, reset);
                 if let Some(pid) = peer_id {
                     crate::task::sched::request_pipe_id_wake(pid.wake_id());
+                    notify_hup = Some(pid.wake_id());
                 }
                 crate::task::sched::request_pipe_id_wake(id.wake_id());
             }
@@ -682,6 +684,13 @@ pub fn close(id: SocketId) {
     };
     drop(dropped_servers);
     drop(dropped_entry);
+    if let Some(wid) = notify_hup {
+        crate::fs::fasync::enqueue(
+            wid,
+            crate::fs::fasync::POLL_HUP,
+            crate::fs::fasync::BAND_HUP,
+        );
+    }
 }
 
 /// 绑定本地 IPv4 地址；端口为 0 时自动分配临时端口。
@@ -931,7 +940,14 @@ pub fn connect(id: SocketId, dst: Option<SocketAddr>, nonblock: bool) -> Result<
         {
             q.push_back(server_id);
         }
-        crate::task::sched::request_pipe_id_wake(listener_id.wake_id());
+        let wake_listener = listener_id.wake_id();
+        crate::task::sched::request_pipe_id_wake(wake_listener);
+        drop(net);
+        crate::fs::fasync::enqueue(
+            wake_listener,
+            crate::fs::fasync::POLL_IN,
+            crate::fs::fasync::BAND_IN,
+        );
         return Ok(());
     }
     if is_unix_dgram {
@@ -1109,7 +1125,14 @@ pub fn connect(id: SocketId, dst: Option<SocketAddr>, nonblock: bool) -> Result<
     {
         accept_queue.push_back(server_id);
     }
-    crate::task::sched::request_pipe_id_wake(listener_id.wake_id());
+    let wake_listener = listener_id.wake_id();
+    crate::task::sched::request_pipe_id_wake(wake_listener);
+    drop(net);
+    crate::fs::fasync::enqueue(
+        wake_listener,
+        crate::fs::fasync::POLL_IN,
+        crate::fs::fasync::BAND_IN,
+    );
     if nonblock {
         Err(Errno::InProgress)
     } else {
@@ -1241,6 +1264,7 @@ pub fn sendmsg_with_rights(
     rights: Vec<crate::fs::context::Handle>,
 ) -> Result<usize, Errno> {
     let mut unused_rights = rights;
+    let mut notify_peer: Option<u64> = None;
     let res = (|| {
         let dontwait = nonblock || (flags & MSG_DONTWAIT != 0);
         let mut net = NET.lock();
@@ -1321,7 +1345,9 @@ pub fn sendmsg_with_rights(
                                 {
                                     recv_u.rx_bytes += payload.len();
                                     recv_u.rx.push_back(UdpDatagram { src, data: payload });
-                                    crate::task::sched::request_pipe_id_wake(recv_id.wake_id());
+                                    let wid = recv_id.wake_id();
+                                    crate::task::sched::request_pipe_id_wake(wid);
+                                    notify_peer = Some(wid);
                                 }
                             }
                         }
@@ -1382,7 +1408,9 @@ pub fn sendmsg_with_rights(
                         let count = data.len().min(avail);
                         rx.try_reserve(count).map_err(|_| Errno::NoMem)?;
                         rx.extend(&data[..count]);
-                        crate::task::sched::request_pipe_id_wake(pid.wake_id());
+                        let wid = pid.wake_id();
+                        crate::task::sched::request_pipe_id_wake(wid);
+                        notify_peer = Some(wid);
                         Ok(count)
                     }
                     SockKind::UnixStream {
@@ -1415,7 +1443,9 @@ pub fn sendmsg_with_rights(
                             peer_rights.try_reserve(1).map_err(|_| Errno::NoMem)?;
                             peer_rights.push_back(core::mem::take(&mut unused_rights));
                         }
-                        crate::task::sched::request_pipe_id_wake(pid.wake_id());
+                        let wid = pid.wake_id();
+                        crate::task::sched::request_pipe_id_wake(wid);
+                        notify_peer = Some(wid);
                         Ok(count)
                     }
                     _ => Err(Errno::Pipe),
@@ -1498,7 +1528,9 @@ pub fn sendmsg_with_rights(
                     data: payload,
                     rights: core::mem::take(&mut unused_rights),
                 });
-                crate::task::sched::request_pipe_id_wake(pid.wake_id());
+                let wid = pid.wake_id();
+                crate::task::sched::request_pipe_id_wake(wid);
+                notify_peer = Some(wid);
                 Ok(data.len())
             }
             SockKind::Tcp(_) => Err(Errno::Pipe),
@@ -1506,6 +1538,9 @@ pub fn sendmsg_with_rights(
         }
     })();
     drop(unused_rights);
+    if let Some(wid) = notify_peer {
+        crate::fs::fasync::enqueue(wid, crate::fs::fasync::POLL_IN, crate::fs::fasync::BAND_IN);
+    }
     res
 }
 
@@ -1781,6 +1816,15 @@ pub fn shutdown(id: SocketId, how: i32) -> Result<(), Errno> {
         crate::task::sched::request_pipe_id_wake(pid.wake_id());
     }
     crate::task::sched::request_pipe_id_wake(id.wake_id());
+    let notify_wid = peer_to_wake.map(|p| p.wake_id());
+    drop(net);
+    if let Some(wid) = notify_wid {
+        crate::fs::fasync::enqueue(
+            wid,
+            crate::fs::fasync::POLL_HUP,
+            crate::fs::fasync::BAND_HUP,
+        );
+    }
     Ok(())
 }
 
