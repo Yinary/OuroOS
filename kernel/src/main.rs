@@ -116,14 +116,14 @@ fn rust_main(hartid: usize) {
     let disk_init = if user_images::TEST_ELF.is_empty() {
         fs::context::Context::new()
             .ok()
-            .and_then(|ctx| fs::context::executable(&ctx, "/init").ok())
+            .and_then(|ctx| fs::context::open_executable(&ctx, "/init", None).ok())
     } else {
         None
     };
     let images: &[(&str, &[u8])] = if !user_images::TEST_ELF.is_empty() {
         &[("test", user_images::TEST_ELF)]
-    } else if let Some(image) = disk_init.as_ref() {
-        &[("basic-init", image.as_slice())]
+    } else if disk_init.is_some() {
+        &[]
     } else if fs::mounted() {
         // 根卷已挂载但盘上没有 /init（官方原盘布局）：启动内置用户态
         // 启动器，由它建立解释器/shell 布局并运行盘上的官方组脚本
@@ -146,6 +146,24 @@ fn rust_main(hartid: usize) {
     };
     let mut spawned = 0usize;
     let mut no_entropy = false;
+    if let Some(init_file) = disk_init {
+        match task::spawn_user_source("basic-init", &init_file) {
+            Ok(pid) => {
+                spawned += 1;
+                println!("[task] spawned basic-init as pid {}", pid);
+            }
+            Err(task::SpawnError::Load(e)) => {
+                println!("[task] spawn basic-init failed: elf {:?}", e)
+            }
+            Err(task::SpawnError::OutOfMemory) => {
+                println!("[task] spawn basic-init failed: out of memory")
+            }
+            Err(task::SpawnError::NoEntropy) => {
+                no_entropy = true;
+                println!("[task] spawn basic-init failed: no boot entropy")
+            }
+        }
+    }
     for &(name, elf) in images {
         match task::spawn_user(name, elf) {
             Ok(pid) => {

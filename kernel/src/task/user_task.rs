@@ -42,8 +42,14 @@ pub enum SpawnError {
 /// 孵化一个用户任务并加入就绪队列，返回 pid。
 ///
 /// 调用前提：内核页表活动（rv 侧新空间复制内核半区需要内核根）；
+/// 从内存 ELF 切片孵化用户任务（转发至流式 [`spawn_user_source`]）。
 pub fn spawn_user(name: &'static str, elf: &[u8]) -> Result<Pid, SpawnError> {
-    if elf.is_empty() {
+    spawn_user_source(name, &elf)
+}
+
+/// 从任意流式 [`elf::ElfSource`]（如磁盘 `/init` 的 `ExecutableFile` 或内存镜像）孵化用户任务。
+pub fn spawn_user_source(name: &'static str, src: &dyn elf::ElfSource) -> Result<Pid, SpawnError> {
+    if src.size() == 0 {
         return Err(SpawnError::Load(ElfError::Truncated));
     }
     // pid 先分配（失败路径会产生空洞，仅要求唯一性，见注册表说明）
@@ -51,7 +57,7 @@ pub fn spawn_user(name: &'static str, elf: &[u8]) -> Result<Pid, SpawnError> {
 
     // —— 可失败段 ——
     let mut space = UserAddressSpace::new().map_err(|_| SpawnError::OutOfMemory)?;
-    let entry = elf::load_elf(&mut space, elf).map_err(SpawnError::Load)?;
+    let entry = elf::load_elf_source(&mut space, src).map_err(SpawnError::Load)?;
     space.init_heap();
     space.map_stack().map_err(|_| SpawnError::OutOfMemory)?;
     let mut frame = TrapFrame::new();

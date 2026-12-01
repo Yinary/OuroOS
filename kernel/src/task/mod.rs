@@ -32,7 +32,7 @@ use signal::{
 pub use futex::{futex_call, FutexStep};
 pub use sched::yield_now;
 pub use task::{Pid, PollWatch, WaitReason};
-pub use user_task::{spawn_user, SpawnError};
+pub use user_task::{spawn_user, spawn_user_source, SpawnError};
 
 /// 一次任务终止的完整记录。
 #[derive(Debug, Clone, Copy)]

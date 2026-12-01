@@ -4618,17 +4618,6 @@ pub fn open_executable_at(
     Ok((file, resolved))
 }
 
-/// 读取可执行文件完整字节内容。
-#[allow(dead_code)]
-pub fn executable(ctx: &Context, path: &str) -> Result<Vec<u8>, Errno> {
-    let file = open_executable(ctx, path, None)?;
-    let len = file.size();
-    let mut data = Vec::new();
-    data.try_reserve_exact(len).map_err(|_| Errno::NoMem)?;
-    data.resize(len, 0);
-    file.read_exact_at(0, &mut data)?;
-    Ok(data)
-}
 /// 获取 mmap 用的普通文件，权限来自打开方式。
 /// 单文件描述符在 poll/select/epoll 下的就绪事件计算。
 pub(super) fn fd_poll_events(

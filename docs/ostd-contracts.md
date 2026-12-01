@@ -100,7 +100,7 @@
 
 | 项 | 现状 / 计划 |
 |---|---|
-| 数据页/区域线性扫描 | 区域和页清单均按地址排序，查找走二分；fork/remap 仍逐页遍历 |
+| 数据页/区域线性扫描 | 已收口：区域和页清单均按地址排序，`unmap`/`protect`/`advise`/`reserve_fixed`/`remap`/`map_backed`/`overlaps` 统一走 `O(log N)` 二分范围切片（`page_range`/`area_range`）与 `O(N+M)` 双指针单遍归并（`pages_with_areas`） |
 | 通用页缓存 / swap / 远端 TLB | 已实现统一 `BTreeMap` 文件页缓存（`fs/page-cache`），普通文件读与 `MAP_SHARED` 映射共用同一页帧，支持有界干净页 LRU 淘汰与 `/proc/meminfo` `Cached` 记账；swap 与远端 TLB（单核非目标）未做 |
 | 全局堆失败策略 | 已改为 4 MiB 引导堆 + 按需动态扩展（上限 50% 物理内存，失败返空指针），内核自研路径、管道 `VecDeque` 扩容与第三方 `rsext4` 运行期路径均已统一走可失败 `try_reserve`/`try_reserve_exact` 分配（返回 `ENOMEM`） |
 
@@ -557,7 +557,7 @@ IGN 或 DFL 且默认动作属 Ign/Cont 静默丢弃。同步（硬件）信号�
 | FAT 接口 | 已补齐统一 VFS 后端（`fs/fat-vfs`）：支持 `read_dir`/`getdents64`（含 LFN）、`MS_RDONLY` 挂载与写拒（`EROFS`/`ST_RDONLY`）、DOS 日期时间戳转 Unix `atime`/`mtime`/`ctime`/`btime`、任意长度 `truncate` 缩/扩、`rmdir`、`rename`（含 `RENAME_NOREPLACE`）与 `fsync`/`sync`；仍不提供 POSIX 每文件权限/符号链接，打开中 `unlink` 返回 `EBUSY` |
 | 共享页修改跟踪与写回 | 已收口（`fs/page-cache-writeback`）：共享可写文件页在首次读缺页时以只读 PTE 安装，写缺页时显式标脏（`dirty` + `writable_mapped`）；只读或未写共享映射零写回开销；`fsync`/`msync`/`sync` 显式写回脏页，失败时保留脏页供后续重试 |
 | 共享页一致性失败 | 已收口（`fs/page-cache-writeback`）：`coherent_read_checked` 与 `coherent_write` 将页内读写错误向上传播至 `fs::read`/`fs::write` 调用方，不再静默吞错；写回失败页继续由缓存持有供重试 |
-| 堆与栈预算 | exec 整镜像读入 Vec，rsext4 单次 extent run 可分配 1 MiB；I/O 和目录临时缓冲区虽可失败分配，仍有分配开销，部分路径保留页大小栈缓冲区。需测量内存与性能成本 |
+| 堆与栈预算 | `execve` 已全面流式分块装入（`ElfSource` + `ExecutableFile`，优先 64 KiB 可失败分块，堆紧时降级为 4 KiB 栈缓冲逐页装载，已删除整文件读入路径）；I/O 大读写复用单槽 64 KiB 池、小读写走 256 字节栈缓冲；`rsext4` 运行期缓冲均已改可失败分配 |
 | 分配失败覆盖 | 内核堆已改为按需动态扩展，管道 `VecDeque` 扩容与第三方 `rsext4` 运行期缓存/块读写/目录/extent/重放缓冲均已收口为可失败 `try_reserve_exact`（返回 `ENOMEM`） |
 | 脏卷启动与恢复 | 已收口（`fs/jbd2-recovery`）：可写有日志卷挂载时自动执行两阶段 JBD2 重放（含跨事务 revoke 与 v3 校验和验证）；恢复失败、带 `EXT4_ERROR_FS` 或无日志脏卷自动降级为只读挂载，启动入口记录错误日志不再 `expect` panic |
 | FAT 卸载失败 | 已收口（`vfs/inode-identity`）：卸载前先刷新底层块设备，失败时保留挂载记录供重试，刷盘成功后再注销挂载并调用消费式 unmount |
