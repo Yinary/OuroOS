@@ -1,6 +1,10 @@
 //! VirtIO 块设备与物理 DMA 适配；两个平台的总线枚举集中在此。
 //! 使用 virtio-drivers 0.7.5（MIT），来源见 docs/third-party.md。
+mod completion;
 mod dma;
+use alloc::boxed::Box;
+pub use completion::{irq_count, total_irq_count};
+use virtio_drivers::device::blk::{BlkReq, BlkResp};
 pub mod rtc;
 use crate::sync::DebugMutex;
 use alloc::vec::Vec;
@@ -32,6 +36,8 @@ pub enum Error {
 struct BlockDevice {
     disk: Disk,
     bounce: DmaPages,
+    header: Box<(BlkReq, BlkResp)>,
+    offline: bool,
 }
 
 /// 平台 MMIO 寄存器的 32 位易变访问指针。调用前提：pa 位于已映射的
@@ -53,16 +59,25 @@ fn mmio_address(pa: usize) -> usize {
     }
 }
 
-fn attach(bus: Bus) -> Result<(), Error> {
-    let disk = VirtIOBlk::<Dma, _>::new(bus).map_err(|e| match e {
+fn attach(bus: Bus, line: u32, ack: usize) -> Result<(), Error> {
+    let mut disk = VirtIOBlk::<Dma, _>::new(bus).map_err(|e| match e {
         virtio_drivers::Error::DmaError => Error::NoMemory,
         _ => Error::Io,
     })?;
     log::info!("virtio block: {} sectors", disk.capacity());
-    let bounce = DmaPages::try_alloc(1)?;
+    let bounce = DmaPages::try_alloc(16).or_else(|_| DmaPages::try_alloc(1))?;
+    let header =
+        Box::try_new((BlkReq::default(), BlkResp::default())).map_err(|_| Error::NoMemory)?;
     let mut disks = DISKS.lock();
     disks.try_reserve(1).map_err(|_| Error::NoMemory)?;
-    disks.push(BlockDevice { disk, bounce });
+    completion::install(disks.len(), line, ack)?;
+    disk.enable_interrupts();
+    disks.push(BlockDevice {
+        disk,
+        bounce,
+        header,
+        offline: false,
+    });
     Ok(())
 }
 
@@ -77,7 +92,7 @@ pub fn init() -> Result<(), Error> {
             let bus = unsafe { Bus::new(NonNull::new_unchecked(ptr)) };
             if let Ok(bus) = bus {
                 if bus.device_type() == DeviceType::Block {
-                    attach(bus)?;
+                    attach(bus, completion::mmio_line(pa), mmio_address(pa + 0x60))?;
                 }
             }
         }
@@ -120,11 +135,13 @@ pub fn init() -> Result<(), Error> {
                 }
                 index += if bar.takes_two_entries() { 2 } else { 1 };
             }
-            root.set_command(
-                bdf,
-                Command::MEMORY_SPACE | Command::BUS_MASTER | Command::INTERRUPT_DISABLE,
-            );
-            attach(Bus::new::<Dma>(&mut root, bdf).map_err(|_| Error::Io)?)?;
+            let (line, ack) = completion::pci_source(&mut root, bdf)?;
+            root.set_command(bdf, Command::MEMORY_SPACE | Command::BUS_MASTER);
+            attach(
+                Bus::new::<Dma>(&mut root, bdf).map_err(|_| Error::Io)?,
+                line,
+                ack,
+            )?;
         }
     }
     #[cfg(debug_assertions)]
@@ -142,61 +159,87 @@ pub fn capacity(id: usize) -> Result<u64, Error> {
         .ok_or(Error::NoDevice)
 }
 
-/// 同步读连续扇区到内核缓冲区，用户地址不得直接传入。
+enum Transfer<'a> {
+    Read(&'a mut [u8]),
+    Write(&'a [u8]),
+}
+impl Transfer<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Read(b) => b.len(),
+            Self::Write(b) => b.len(),
+        }
+    }
+}
+
+impl BlockDevice {
+    fn transfer(&mut self, sector: usize, mut data: Transfer<'_>) -> Result<(), Error> {
+        if self.offline {
+            return Err(Error::Io);
+        }
+        let len = data.len();
+        bounds(&self.disk, sector, len)?;
+        let bounce = self.bounce.bytes();
+        for offset in (0..len).step_by(bounce.len()) {
+            let n = bounce.len().min(len - offset);
+            let block = sector + offset / 512;
+            let buf = &mut bounce[..n];
+            let (req, resp) = &mut *self.header;
+            if let Transfer::Write(src) = &data {
+                buf.copy_from_slice(&src[offset..offset + n]);
+            }
+            // SAFETY: 请求头、状态和数据均由设备长期独占。超时隔离整盘，直到关机都不释放或重用它们。
+            let token = unsafe {
+                match data {
+                    Transfer::Read(_) => self.disk.read_blocks_nb(block, req, buf, resp),
+                    Transfer::Write(_) => self.disk.write_blocks_nb(block, req, buf, resp),
+                }
+            }
+            .map_err(|_| Error::Io)?;
+            if completion::wait(&mut self.disk, token).is_err() {
+                self.offline = true;
+                return Err(Error::Io);
+            }
+            // SAFETY: used ring 已返回此 token；提交与回收使用同一组地址，回收后设备已结束 DMA。
+            unsafe {
+                match data {
+                    Transfer::Read(_) => self.disk.complete_read_blocks(token, req, buf, resp),
+                    Transfer::Write(_) => self.disk.complete_write_blocks(token, req, buf, resp),
+                }
+            }
+            .map_err(|_| Error::Io)?;
+            if let Transfer::Read(dst) = &mut data {
+                dst[offset..offset + n].copy_from_slice(buf);
+            }
+        }
+        Ok(())
+    }
+}
+/// 同步读取连续扇区，通过设备中断等待请求完成。
 pub fn read(id: usize, sector: usize, data: &mut [u8]) -> Result<(), Error> {
-    let mut disks = DISKS.lock();
-    let BlockDevice { disk, bounce } = disks.get_mut(id).ok_or(Error::NoDevice)?;
-    bounds(disk, sector, data.len())?;
-    if data.is_empty() {
-        return Ok(());
-    }
-    if crate::mm::kstack::contiguous_dma(data.as_ptr() as usize, data.len()).is_some() {
-        return disk.read_blocks(sector, data).map_err(|_| Error::Io);
-    }
-    let bounce = bounce.bytes();
-    let mut block = sector;
-    for chunk in data.chunks_mut(bounce.len()) {
-        let buf = &mut bounce[..chunk.len()];
-        disk.read_blocks(block, buf).map_err(|_| Error::Io)?;
-        chunk.copy_from_slice(buf);
-        block += chunk.len() / 512;
-    }
-    Ok(())
-}
-
-/// 同步写连续扇区；返回前设备已结束对缓冲区的访问。
-pub fn write(id: usize, sector: usize, data: &[u8]) -> Result<(), Error> {
-    let mut disks = DISKS.lock();
-    let BlockDevice { disk, bounce } = disks.get_mut(id).ok_or(Error::NoDevice)?;
-    bounds(disk, sector, data.len())?;
-    if data.is_empty() {
-        return Ok(());
-    }
-    if crate::mm::kstack::contiguous_dma(data.as_ptr() as usize, data.len()).is_some() {
-        return disk.write_blocks(sector, data).map_err(|_| Error::Io);
-    }
-    let bounce = bounce.bytes();
-    let mut block = sector;
-    for chunk in data.chunks(bounce.len()) {
-        let buf = &mut bounce[..chunk.len()];
-        buf.copy_from_slice(chunk);
-        disk.write_blocks(block, buf).map_err(|_| Error::Io)?;
-        block += chunk.len() / 512;
-    }
-    Ok(())
-}
-
-/// 将块设备已完成的写请求同步到后端。
-pub fn flush(id: usize) -> Result<(), Error> {
     DISKS
         .lock()
         .get_mut(id)
         .ok_or(Error::NoDevice)?
-        .disk
-        .flush()
-        .map_err(|_| Error::Io)
+        .transfer(sector, Transfer::Read(data))
 }
-
+/// 同步写入连续扇区，通过设备中断等待请求完成。
+pub fn write(id: usize, sector: usize, data: &[u8]) -> Result<(), Error> {
+    DISKS
+        .lock()
+        .get_mut(id)
+        .ok_or(Error::NoDevice)?
+        .transfer(sector, Transfer::Write(data))
+}
+/// 上游仅提供同步 FLUSH，返回时脏数据已提交给后端。
+pub fn flush(id: usize) -> Result<(), Error> {
+    let mut disks = DISKS.lock();
+    let dev = disks.get_mut(id).ok_or(Error::NoDevice)?;
+    if dev.offline {
+        return Err(Error::Io);
+    }
+    dev.disk.flush().map_err(|_| Error::Io)
+}
 fn bounds(disk: &Disk, sector: usize, len: usize) -> Result<(), Error> {
     if len % 512 != 0 || sector.checked_add(len / 512).ok_or(Error::Range)? as u64 > disk.capacity()
     {
