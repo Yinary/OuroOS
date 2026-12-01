@@ -324,6 +324,8 @@ pub struct ProcessRecord {
     /// 进程组标识与会话标识；fork 继承，exec 保留。
     pub pgid: Pid,
     pub sid: Pid,
+    /// 控制终端标识；fork 继承，setsid 清除，TIOCSCTTY/TIOCNOTTY 更新。
+    pub ctty: crate::fs::pty::Ctty,
     /// 是否执行过 execve；setpgid 据此拒绝修改子进程的进程组。
     pub did_exec: bool,
     /// 凭证；fork 继承，exec 保留。
@@ -560,6 +562,93 @@ pub(super) fn mark_group_stopped(reg: &mut Registry, pid: Pid, sig: u8) -> bool 
         sched::request_child_wake_for(parent_tgid);
     }
     true
+}
+
+/// 向目标进程组内全部存活进程投递控制终端/作业控制信号（调用方不得持 REGISTRY 锁）。
+pub(crate) fn send_pgrp_signal(pgid: i32, sig: u8) {
+    if pgid <= 0 || !(1..=64).contains(&sig) {
+        return;
+    }
+    let target = pgid as usize;
+    let mut reg = REGISTRY.lock();
+    let mut indices = [0usize; 64];
+    let mut count = 0usize;
+    for (idx, rec) in reg.records.iter().enumerate() {
+        if rec.exit.is_none() && rec.pgid == target && count < indices.len() {
+            indices[count] = idx;
+            count += 1;
+        }
+    }
+    for &idx in &indices[..count] {
+        let pid = reg.records[idx].pid;
+        deliver_jobctl_side_effects(&mut reg, idx, sig);
+        let blocked = reg.thread(pid).map_or(0, |t| t.signal.blocked());
+        reg.records[idx].signal.generate(
+            sig,
+            signal::SigInfoSlot {
+                code: 0x80, // SI_KERNEL
+                ..Default::default()
+            },
+            blocked,
+        );
+    }
+}
+
+/// 查询进程的 `(pgid, sid, ctty, is_orphaned_pgrp)`（调用方不得持 REGISTRY 锁）。
+pub(crate) fn process_jobctl_info(tgid: u32) -> Option<(usize, usize, crate::fs::pty::Ctty, bool)> {
+    let reg = REGISTRY.lock();
+    let rec = reg.group(tgid as usize)?;
+    if rec.exit.is_some() {
+        return None;
+    }
+    let orphaned = is_orphaned_pgrp(&reg, rec.pgid, rec.sid);
+    Some((rec.pgid, rec.sid, rec.ctty, orphaned))
+}
+
+/// 为同一会话内全部存活进程设置控制终端（TIOCSCTTY / TIOCNOTTY 使用）。
+pub(crate) fn set_session_ctty(sid: usize, ctty: crate::fs::pty::Ctty) {
+    if sid == 0 {
+        return;
+    }
+    let mut reg = REGISTRY.lock();
+    for rec in reg.records.iter_mut() {
+        if rec.exit.is_none() && rec.sid == sid {
+            rec.ctty = ctty;
+        }
+    }
+}
+
+/// 清除单个进程的控制终端绑定（非会话首进程调用 `TIOCNOTTY`）。
+pub(crate) fn clear_process_ctty(tgid: u32) {
+    let mut reg = REGISTRY.lock();
+    if let Some(rec) = reg.group_mut(tgid as usize) {
+        rec.ctty = crate::fs::pty::Ctty::None;
+    }
+}
+
+/// 判断目标进程对信号 `sig` 是否处于忽略（SIG_IGN）或屏蔽状态。
+pub(crate) fn signal_ignored_or_blocked(tgid: u32, sig: u8) -> bool {
+    let reg = REGISTRY.lock();
+    let Some(rec) = reg.group(tgid as usize) else {
+        return false;
+    };
+    if rec.signal.disposition(sig).handler == signal::SIG_IGN {
+        return true;
+    }
+    reg.thread(tgid as usize)
+        .is_some_and(|t| t.signal.blocked().has(sig))
+}
+
+/// 检查 `pgid` 是否属于会话 `sid` 中的活跃进程组（TIOCSPGRP 校验）。
+pub(crate) fn pgrp_in_session(pgid: i32, sid: usize) -> bool {
+    if pgid <= 0 || sid == 0 {
+        return false;
+    }
+    let target = pgid as usize;
+    let reg = REGISTRY.lock();
+    reg.records
+        .iter()
+        .any(|r| r.exit.is_none() && r.pgid == target && r.sid == sid)
 }
 
 /// 判断进程组 `(pgid, sid)` 是否已成为孤儿进程组（POSIX.1-2008）：
@@ -1447,6 +1536,7 @@ mod registry {
             parent: 0,
             pgid: pid,
             sid: pid,
+            ctty: crate::fs::pty::Ctty::Console,
             did_exec: false,
             creds: Credentials::root(),
             itimer_real: None,
