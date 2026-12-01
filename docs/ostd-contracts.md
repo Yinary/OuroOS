@@ -102,7 +102,7 @@
 |---|---|
 | 数据页/区域线性扫描 | 区域和页清单均按地址排序，查找走二分；fork/remap 仍逐页遍历 |
 | 通用页缓存 / swap / 远端 TLB | 已实现统一 `BTreeMap` 文件页缓存（`fs/page-cache`），普通文件读与 `MAP_SHARED` 映射共用同一页帧，支持有界干净页 LRU 淘汰与 `/proc/meminfo` `Cached` 记账；swap 与远端 TLB（单核非目标）未做 |
-| 全局堆失败策略 | 已改为 4 MiB 引导堆 + 按需动态扩展（上限 50% 物理内存，失败返空指针），内核自研路径与管道 `VecDeque` 扩容已统一走可失败 `try_reserve`；第三方 `rsext4` 内部仍有不可失败 `alloc::vec!`，随后端审计继续收口 |
+| 全局堆失败策略 | 已改为 4 MiB 引导堆 + 按需动态扩展（上限 50% 物理内存，失败返空指针），内核自研路径、管道 `VecDeque` 扩容与第三方 `rsext4` 运行期路径均已统一走可失败 `try_reserve`/`try_reserve_exact` 分配（返回 `ENOMEM`） |
 
 ## 2. polyhal 边界
 
@@ -406,7 +406,7 @@ FS 通过 `fs::mapping` 注册 MM 映射钩子：注册后，长度改变先由 
 | 信号残余 | core 位与控制终端作业控制信号等偏差与欠账集中登记 §4.5 |
 | ELF（动态库） | 内核不加载 DT_NEEDED 库（由用户态解释器完成）；`dlopen` 复杂场景待进一步覆盖 |
 | mm | 用户页执行禁止（NX）；换出（swap） |
-| fs | FAT `getdents`/重命名/符号链接；Ext4 外部 xattr 持久化与异常断电后自动日志重放 |
+| fs | FAT 符号链接与 POSIX 权限（FAT 盘上格式固有边界） |
 
 **待修缺陷**：行为与 Linux 不同，并经手册页或 Linux 6.12 源码确认属于错误。
 只登记，暂不修复。一条修掉后从本表删除，并去掉对应条目“性质”栏里的标注。
@@ -466,7 +466,7 @@ IGN 或 DFL 且默认动作属 Ign/Cont 静默丢弃。同步（硬件）信号�
 
 | restart_syscall | 支持 `restart_syscall(128)` 与线程级 `RestartBlock`：被 `SA_RESTART` 信号打断的 `futex(FUTEX_WAIT/FUTEX_WAIT_BITSET)` 保存原绝对截止时间并经 `restart_syscall(128)` 精确续等；无活动重启块时直接调用返回 `-EINTR` | 与 Linux 一致 |
 
-**欠账**（下一里程碑）：控制终端作业控制信号与孤儿进程组 SIGHUP/SIGCONT。
+**欠账**（下一里程碑）：控制终端作业控制信号与 `SIGWINCH`（孤儿进程组 `SIGHUP`/`SIGCONT` 已完成）。
 
 ## 5. sync 锁模型
 
@@ -523,10 +523,10 @@ IGN 或 DFL 且默认动作属 Ign/Cont 静默丢弃。同步（硬件）信号�
 | Ext4 元数据布局 | rsext4 按超级块的 `s_desc_size`、`s_inode_size` 读取布局，不固定为 64 字节描述符或 128 字节 inode；4 KiB 限制来自后端 `BLOCK_SIZE` |
 | inode 标识 | 统一由 `fs/vfs.rs` 静态划分互不相交的内核句柄区间（Ext4 `1..0x2000_0000`、Ext2 `0x2000_0000..0x3000_0000`、memfd `0x3000_0000..0x4000_0000`、procfs `<pid>` `0x4000_0000..0x7FFF_0000`、FAT `0x8000_0000..0xFFFF_F000`、procfs 静态节点 `0xFFFF_F000..=0xFFFF_FFFF`），经 `vfs::classify` 零锁分发并由 `VfsInodeId(dev, ino)` 表达跨挂载身份；集中式 `vfs::MOUNTS` 统一登记挂载记录与 `/proc/mounts` 快照 |
 | 共享页与普通读写 | read 叠加已有共享页，write 更新后端后同步已有共享页；truncate 改变长度前检查存活共享页，当前单核非抢占路径中检查后直接进入截断，不允许中途调度；成功初始化的共享页在最后释放时尝试写回，长度限于当前 EOF 内；失败限制见 §6.5 |
-| 显式同步 | Ext4 fsync 先写回该 inode 的驻留共享页，再同步后端缓存、日志、`BlockCache` 全部脏块与底层块设备 `flush`；关机时同步并卸载可写根卷，释放块缓存物理页帧；FAT fsync 返回 ENOTSUP |
+| 显式同步 | Ext4 `fsync` 先写回该 inode 的驻留共享页，再同步后端缓存、日志、`BlockCache` 全部脏块与底层块设备 `flush`；关机时同步并卸载可写根卷，释放块缓存物理页帧；FAT 与 Ext2 卷的 `fsync`/`sync`/`sync_mapping` 均已接入底层块设备刷盘 |
 | 块缓存与帧记账 | `BlockCache` 数据存放于独占 `OwnedFrame`（上限 4096 块 = 16 MiB），按需分配，OOM 时淘汰既有槽或直通底层；持有帧数计入 `fs::retained_frames()`（任务退出帧守恒自检）与 `/proc/meminfo` 的 `Buffers`/`MemAvailable` 字段 |
 | 字节块访问 | 完整对齐的扇区范围一次提交；不完整扇区先读后改，调用方负责串行化重叠写入 |
-| 错误边界 | FS 对外返回项目 `Errno`，后端错误由适配层转换；不保证任意失败都无磁盘副作用，也不据此保证第三方内部无 panic |
+| 错误边界 | FS 对外返回项目 `Errno`，后端错误由适配层转换；第三方 `rsext4` 运行期路径已审计清理 `unwrap`/`expect`/`unreachable!` 与不可失败分配，但仍不保证任意硬件/介质故障都无磁盘副作用 |
 
 ### 6.4 已兑现
 
@@ -534,7 +534,7 @@ IGN 或 DFL 且默认动作属 Ign/Cont 静默丢弃。同步（硬件）信号�
 |---|---|
 | 文件调用分层 | 用户参数与 Linux ABI 在 syscall，FD 与打开文件操作在 context，磁盘格式在后端 |
 | FD 与 inode 生命周期 | dup/fork 共享偏移，CLOEXEC 按描述符管理；Ext4 打开后 unlink 仍可访问，最后关闭回收 |
-| Ext4 目录遍历 | 后端按块解析，统一返回文件名、类型、inode 与续读位置；缓冲区可失败分配并跨块复用，FAT 尚未接入 |
+| 目录遍历 | Ext4、FAT（含 LFN 与根目录合成 `.`/`..`）及 Ext2 后端均已接入 `getdents64`，统一返回文件名、类型、inode 与续读位置；缓冲区可失败分配并跨块复用 |
 | 属性、容量与链接读取 | 统一 Metadata 提供所有者、大小、块数及可用时间；状态查询区分链接自身与目标，readlinkat 返回链接原文，statfs/fstatfs 查询 Ext4/FAT 卷容量，具体标志与限制见 §4 |
 | 任意长度截断 | truncate/ftruncate 与 O_TRUNC 共用 inode 接口；Ext4 稀疏扩展不按逻辑长度分配块，缩短处理尾块及预分配回收；映射、后端及权限边界见 §4 |
 | 定位与向量 I/O | 普通与定位读写共用搬运流程，iovec 先复制到内核；已有进展时返回短传输，支持范围见 §4 |
@@ -545,7 +545,7 @@ IGN 或 DFL 且默认动作属 Ign/Cont 静默丢弃。同步（硬件）信号�
   提交所有权单一化）；commit 块落盘前先
   持久化 journal 超级块（s_start/s_sequence）。断电窗口经标准工具验证：
   commit 已落盘场景完整重放出 mkdir 新目录（inode/位图/目录块原子一致），
-  commit 未落盘场景零应用；不包含异常关机后的自动日志恢复 |
+  commit 未落盘场景零应用；可写有日志卷挂载时自动执行两阶段 JBD2 日志恢复（含跨事务 revoke 与 v3 校验和验证），恢复失败或带 `EXT4_ERROR_FS` 时安全降级只读挂载 |
 | 有界块访问 | 对齐请求批量提交，分区与设备分别检查访问范围；rv 使用 MMIO，la 使用 PCI ECAM |
 
 ### 6.5 欠账
@@ -616,13 +616,13 @@ IGN 或 DFL 且默认动作属 Ign/Cont 静默丢弃。同步（硬件）信号�
 
 ### 匿名缺页与用户访问
 
-地址空间页表与缺页新增页清单使用 RefCell 提供单核内部可变性；物理页不向调用者暴露可变引用。结构修改前将新增页合并至所有权清单，fork 同时复制两份清单中的私有页，未驻留区域保持未驻留。缺页先检查区域和实际权限，再准备数据页、元数据与页表；失败不发布新页。用户缓冲区复制仍先准备完整区间再复制，错误不产生部分数据写入；准备阶段可能使前面的合法页驻留。用户缺页分配失败仍沿用 task 的致命异常退出接口；信号投递尚待任务模块接入。
+地址空间页表与缺页新增页清单使用 RefCell 提供单核内部可变性；物理页不向调用者暴露可变引用。结构修改前将新增页合并至所有权清单，fork 同时复制两份清单中的私有页，未驻留区域保持未驻留。缺页先检查区域和实际权限，再准备数据页、元数据与页表；失败不发布新页。用户缓冲区复制仍先准备完整区间再复制，错误不产生部分数据写入；准备阶段可能使前面的合法页驻留。用户缺页分配失败终止当前任务；访存权限违例与文件越界/I/O 错误已通过线程定向 `force_signal` 投递可捕获的 `SIGSEGV`/`SIGBUS`（详见 §4.5 与下文）。
 
 ### 锁页与映射同步
 
-mlock/munlock/mlock2 保存区域锁页属性，部分解锁拆分区域，ONFAULT 保持未驻留页延迟分配；普通锁页填充页后才提交锁属性。fork 不继承锁，DONTNEED 拒绝锁页，munmap 解除对应锁。已接入 RLIMIT_MEMLOCK 字节限额；缺少进程凭证模型，不能宣称通过 LTP 的凭证测例。mlockall 支持 CURRENT/FUTURE/ONFAULT，munlockall 同时清除未来策略；fork 不继承未来锁策略。
+mlock/munlock/mlock2 保存区域锁页属性，部分解锁拆分区域，ONFAULT 保持未驻留页延迟分配；普通锁页填充页后才提交锁属性。fork 不继承锁，DONTNEED 拒绝锁页，munmap 解除对应锁。已接入 `RLIMIT_MEMLOCK` 字节限额与进程 `Credentials`/`CAP_IPC_LOCK` 能力校验。mlockall 支持 CURRENT/FUTURE/ONFAULT，munlockall 同时清除未来策略；fork 不继承未来锁策略。
 
-msync 按相交 VMA 的文件偏移选择缓存页，再同步 Ext4 后端，失败返回后端错误；私有页不回写。最后一个映射释放时若写失败，缓存继续持有页，可在 fsync 或关机前重试。MS_INVALIDATE 遇锁页返回 EBUSY。成功同步后共享别名继续使用同一缓存页，私有副本保留进程自己的修改。MS_ASYNC 仍同步等待，FAT 同步仍返回 EOPNOTSUPP。页写入获后端接受与设备持久化是两个阶段。
+msync 按相交 VMA 的文件偏移选择缓存页，再同步对应后端（Ext4/FAT/Ext2），失败返回后端错误；私有页不回写。最后一个映射释放时若写失败，缓存继续持有页，可在 fsync 或关机前重试。MS_INVALIDATE 遇锁页返回 EBUSY。成功同步后共享别名继续使用同一缓存页，私有副本保留进程自己的修改。MS_ASYNC 仍同步等待。页写入获后端接受与设备持久化是两个阶段。
 
 ### 进程资源限额
 
@@ -636,9 +636,9 @@ getrlimit/setrlimit/prlimit64 支持全部 16 项 `RLIMIT_*`（0..=15）及跨�
 |---|---|---|
 | MM | `mm::frame::memory_snapshot() -> MemorySnapshot`，同一次帧分配器加锁中读取已登记和空闲 RAM，字段 total_kib/free_kib 的单位为 KiB。无换页、无可回收缓存估算时，MemAvailable 可取 free_kib 的保守值。 | 已提供 |
 | procfs/VFS | 打开 /proc/meminfo 时取一次快照，生成 MemTotal、MemFree、MemAvailable、SwapFree 等字段；同一次打开按偏移读取，读尽返回 EOF。无交换设备时 SwapFree 为 0。 | 已接入只读 meminfo；brk01 越过临时目录的 chown，通过 1 条断言 |
-| task | current_credentials(pid) 返回真实/有效 UID、GID，进程创建/exec 保留或更新凭证；getgid/getegid 等调用以及 VFS 授权共用此来源。 | 身份查询与切换调用已接入进程记录里的 `Credentials`；VFS 授权未接入 |
-| fs | set_owner(inode, uid: Option<u32>, gid: Option<u32>, credentials) 返回 Result；None 对应 uid/gid 的 -1，检查调用者权限，成功后 stat 与重新挂载均应可观察更新。 | 已接入 Ext4 的 fchownat/fchown，chown01、chown05、fchown01 共通过 8 条断言；mincore01 已越过 chown，属旧接口用例，不打印 Summary |
-| task/signal | 注册用户信号动作、投递访存异常与恢复用户上下文；无处理器时按相应信号终止进程。 | 已实现（§4.5）；原版 LTP 的信号用例接入与验收仍待 |
+| task | current_credentials(pid) 返回真实/有效 UID、GID，进程创建/exec 保留或更新凭证；getgid/getegid 等调用以及 VFS 授权共用此来源。 | 身份查询、切换、能力集与 VFS 路径/打开/修改授权均已接入进程 `Credentials` |
+| fs | set_owner(inode, uid: Option<u32>, gid: Option<u32>, credentials) 返回 Result；None 对应 uid/gid 的 -1，检查调用者权限，成功后 stat 与重新挂载均应可观察更新。 | 已接入 Ext4/Ext2 的 fchownat/fchown 与 DAC/能力鉴权 |
+| task/signal | 注册用户信号动作、投递访存异常与恢复用户上下文；无处理器时按相应信号终止进程。 | 已实现并完成双架构信号/故障回归验收（§4.5） |
 
 测试基线是 pre-2025 的 LTP 20240524。表中状态取自启动器逐例驱动的全量运行，见下文。
 
