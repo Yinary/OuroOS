@@ -182,7 +182,13 @@ impl Ext4Inode {
     }
 
     pub fn clear_setid_bits_for_chown(&mut self) {
-        self.i_mode &= !(Self::S_ISUID | Self::S_ISGID);
+        if self.is_dir() {
+            return;
+        }
+        self.i_mode &= !Self::S_ISUID;
+        if self.i_mode & Self::S_IXGRP != 0 {
+            self.i_mode &= !Self::S_ISGID;
+        }
     }
 
     /// Returns true when `i_block` is interpreted as an extent tree root.

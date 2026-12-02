@@ -7,7 +7,9 @@ mod inode;
 mod time;
 mod types;
 
-pub use api::{chmod, chown, chown_inode, set_flags, set_project, utimens, utimens_inode};
+pub use api::{
+    chmod, chmod_inode, chown, chown_inode, set_flags, set_project, utimens, utimens_inode,
+};
 pub(crate) use types::{
     Ext4DtimeUpdate, Ext4InodeMetadataUpdate, Ext4MetadataReason, Ext4ModeUpdate,
 };

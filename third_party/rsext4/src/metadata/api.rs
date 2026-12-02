@@ -20,6 +20,16 @@ pub fn chmod<B: BlockDevice>(
 ) -> Ext4Result<()> {
     let path = normalize_path(path);
     let (inode_num, _) = get_inode_with_num(fs, device, &path)?.ok_or(Ext4Error::invalid_input())?;
+    chmod_inode(device, fs, inode_num, mode)
+}
+
+/// 按 inode 更新权限位（保留类型位），供 FD 与已删名/重命名对象复用。
+pub fn chmod_inode<B: BlockDevice>(
+    device: &mut Jbd2Dev<B>,
+    fs: &mut Ext4FileSystem,
+    inode_num: InodeNumber,
+    mode: u16,
+) -> Ext4Result<()> {
     let _ = fs.apply_inode_metadata(device, inode_num, Ext4InodeMetadataUpdate::chmod(mode))?;
     Ok(())
 }

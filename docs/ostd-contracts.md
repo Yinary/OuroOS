@@ -298,8 +298,8 @@ try_lock 失败即报告“持锁跨调度”。
 | mknodat | 支持在 Ext4 线性目录创建普通文件（`S_IFREG`/0）、命名管道（`S_IFIFO`）、套接字节点（`S_IFSOCK`）与字符/块设备节点（`S_IFCHR`/`S_IFBLK`，非特权进程返回 `EPERM`，设备号按 Ext4 规范写入 `i_block`）；`/dev/` 下 `S_IFBLK` 保持内核块设备表登记供 `mount` 解析；非法文件类型返回 `EINVAL`；FAT 卷仅允许 `S_IFREG`，其余返回 `EOPNOTSUPP` | 打开 `S_IFIFO` 遵循 `fifo(7)` 语义（`O_RDWR` 不阻塞，`O_WRONLY\|O_NONBLOCK` 无读端返回 `ENXIO`，阻塞打开按两端会合唤醒）；打开 `S_IFCHR` 识别标准内存设备号 `1:3`/`1:5`/`1:8`/`1:9`，其余设备节点与 `S_IFSOCK` 返回 `ENXIO` | 语义兼容；未实现：除标准内存设备外的动态字符/块设备驱动绑定 |
 | fchdir | 将当前工作目录切换到已打开的目录 FD（允许 `O_PATH` 目录 FD）；非目录 FD 返回 `ENOTDIR`，无效 FD 返回 `EBADF`，已删名目录返回 `ENOENT`；非特权进程（`euid != 0`）按目录属主/属组/其他执行位校验搜索权限，缺失返回 `EACCES` | 暂未接入补充组与 capabilities 校验 | 未实现：补充组与 CAP_DAC_OVERRIDE |
 | faccessat/faccessat2 | 默认按真实 UID/GID 与补充组检查读、写、执行权限和沿途目录搜索权限；AT_EACCESS 沿用当前 fsuid/fsgid。支持 AT_SYMLINK_NOFOLLOW 与 AT_EMPTY_PATH，后者按 cwd 或 FD 的当前 inode 查询，含 O_PATH 和已删名文件。原始 faccessat 只有三个参数，不读取第四寄存器。 | 按属主、属组、其他用户的顺序选择权限位；选定 UID 为 0 时沿用特权规则，普通文件的 X_OK 仍要求至少一个执行位。根 Ext4 与辅助 Ext2 的只读状态拒绝普通文件、目录及链接的 W_OK；设备和 FIFO 不受此限制。身份选择和只读检查依据 Linux 6.12 fs/open.c、fs/namei.c。 | 未实现：ACL、细分 capabilities、immutable 与 noexec 挂载属性；沿用 UTF-8 路径及目录路径身份限制 |
-| fchown/fchownat | Ext4 按 FD 或路径修改属主和属组，两个 ID 独立接受 -1 保留。支持 AT_SYMLINK_NOFOLLOW、空字符串配合 AT_EMPTY_PATH，以及已删名但仍打开的 inode。普通属主可保留原属主并改到原属组、文件系统组或补充组。 | 特权沿用进程有效 UID 为 0 的规则，普通属主按文件系统 UID 判断。暂未接入 CAP_CHOWN、目录搜索授权、FAT、虚拟对象或空指针形式的 AT_EMPTY_PATH。沿用后端 ctime、set-ID 位及日志更新规则。 | 缺陷 2；未实现 |
-| fchmod/fchmodat | 保留 07777 权限位（含 setuid/setgid/sticky），类型位由 inode 持有；仅普通文件与目录可改。fchmod 按已打开对象的 inode 身份生效（rename/unlink 后仍有效，管道/procfs FD 返回 ENOENT）；fchmodat 按路径且总是跟随符号链接，不读取第四个参数，fchmodat2 未实现；FAT 卷返回 ENOTSUP | 通用调用表没有 chmod，libc 的 chmod 走 fchmodat；无属主校验与 ACL | 缺陷 2；未实现：ACL |
+| fchown/fchownat | Ext4 与 memfd 按 FD 或路径修改属主和属组，两个 ID 独立接受 -1 保留。支持 AT_SYMLINK_NOFOLLOW、空字符串配合 AT_EMPTY_PATH，以及已删名但仍打开的 inode。路径解析校验沿途目录搜索权限；按 `CAP_CHOWN` 判定特权，非特权属主（`fsuid == uid`）可保留原属主并改到原属组、文件系统组或补充组，越权或不可变/仅追加文件返回 EPERM；无 `S_IXGRP` 时保留强制锁 `S_ISGID`。 | 暂未接入 FAT、虚拟对象或空指针形式的 AT_EMPTY_PATH。沿用后端 ctime、set-ID 位清除及日志更新规则。 | 未实现：FAT |
+| fchmod/fchmodat | 按 inode 身份更新 07777 权限位（含 setuid/setgid/sticky），支持普通文件、目录、命名管道、设备/套接字节点与 memfd，rename/unlink 后仍有效；`fchmod` 拒绝 `O_PATH`（EBADF），`fchmodat` 校验沿途目录搜索权限、跟随符号链接且不读取第四个参数；按 `fsuid == uid \|\| CAP_FOWNER` 校验属主权限，非 `CAP_FSETID` 且不在目标属组内时剥离 `S_ISGID`，不可变/仅追加文件返回 EPERM；FAT/Ext2 卷返回 ENOTSUP | 通用调用表没有 chmod，libc 的 chmod 走 fchmodat；无 ACL 支持 | 未实现：ACL |
 | syslog/klogctl | 按 man 2 action 编码：READ(2) 消耗式游标读取、READ_ALL(3) 全量、READ_CLEAR(4) 读后清空、CLEAR(5)、OPEN/CLOSE(0/1) 无操作返回 0、console 开关(6/7)无操作、SET_CONSOLE_LEVEL(8) 仅接受 1..=8 并记录（不变更实际输出）、SIZE_UNREAD(9)/SIZE_BUFFER(10) 返回未读/容量；其余 EINVAL | 日志环上限 8 KiB，只收集显式登记事件（启动报告/终态/panic），无内核分级日志 | 未实现：内核分级日志 |
 | getrandom | 设备树 rng-seed 播种 ChaCha20 流（单次请求上限 64 KiB，可失败分配）；flags 仅接受 GRND_NONBLOCK/GRND_RANDOM；无种子时一律 EAGAIN（无合法阻塞唤醒来源），绝不以时间/常量伪造熵 | 缺少可信启动熵时 execve 返回 EIO，保留旧映像；启动阶段若因此无法创建任何用户任务，内核同步文件系统并关机。 | 设计：不伪造熵；未实现：等待熵就绪 |
 | ioctl | 支持 `/dev/misc/rtc` 的 `RTC_RD_TIME` 、块设备的 BLKGETSIZE64 与管道/普通文件的 `FIONREAD`（`0x541B`，返回当前可读字节数 `i32`；cmd 按 `unsigned int` 截断比较）；其余命令与设备一律 ENOTTY | 终端 TCGETS/TCWINSZ、FIONBIO 等未实现（more 依赖的 isatty 降级为非终端） | 未实现 |
@@ -409,7 +409,6 @@ FS 通过 `fs::mapping` 注册 MM 映射钩子：注册后，长度改变先由 
 
 | 编号 | 位置 | 本内核现状 | Linux 语义与依据 |
 |---|---|---|---|
-| 缺陷 2 | §4.3 fchmod、fchown | 不校验属主，任何进程都能改权限位和属主 | chmod(2)、chown(2)：有效号不是属主且没有特权时报 EPERM |
 | 缺陷 11 | §4.5 sa_flags | SA_NOCLDSTOP 只保存不执行 | sigaction(2)：子进程停止/继续状态机未实现（SA_NODEFER 与 SA_RESETHAND 已修复） |
 | 缺陷 13 | §4.2 vfork | 子进程不与父进程共享地址空间 | vfork(2)：子进程与父进程共享全部内存，父进程挂起到子进程 exec 或退出 |
 

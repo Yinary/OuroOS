@@ -17,7 +17,7 @@ pub use lookup::get_inode_with_num;
 pub(crate) use mkdir::ensure_directory;
 pub use mkdir::{mkdir, mkdir_with_owner};
 // OuroOS patch: create a directory by parent inode.
-pub use mkdir::mkdir_in_parent;
+pub use mkdir::{mkdir_in_parent, mkdir_in_parent_with_owner};
 pub use path::{normalize_path, split_paren_child_and_translatevalid};
 // OuroOS patch: read directory records separately from file data.
 pub use read::read_dir_at;

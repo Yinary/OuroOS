@@ -55,6 +55,11 @@ pub(crate) fn update_times(ino: u32, times: [TimeUpdate; 2]) -> Result<(), Errno
 }
 
 /// 更新 Ext4 inode 的属主和属组。None 保留对应字段。
+/// Linux 能力位编号（linux/capability.h）：属主变更与权限位变更鉴权。
+const CAP_CHOWN: u32 = 0;
+const CAP_FOWNER: u32 = 3;
+const CAP_FSETID: u32 = 4;
+
 pub(crate) fn set_owner(
     ino: u32,
     uid: Option<u32>,
@@ -64,17 +69,29 @@ pub(crate) fn set_owner(
     if ino & FAT_INODE != 0 || ext2_mount::is_handle(ino) || procfs::pid_ino_parts(ino).is_some() {
         return Err(Errno::NotSupported);
     }
-    let info = ext4::metadata(ino)?;
-    if credentials.euid != 0 {
-        let changes_owner = uid.is_some_and(|uid| uid != info.uid);
-        let forbidden_group = gid.is_some_and(|gid| {
-            gid != info.gid && gid != credentials.fsgid && !credentials.groups.contains(&gid)
+    let is_memfd = memfd::is_memfd_ino(ino);
+    let info = if is_memfd {
+        memfd::metadata(ino)?
+    } else {
+        ext4::metadata(ino)?
+    };
+    if xattr::get_inode_flags(ino) & (xattr::FS_IMMUTABLE_FL | xattr::FS_APPEND_FL) != 0 {
+        return Err(Errno::Perm);
+    }
+    if !credentials.has_cap(CAP_CHOWN) && (uid.is_some() || gid.is_some()) {
+        let changes_owner = uid.is_some_and(|u| u != info.uid);
+        let forbidden_group = gid.is_some_and(|g| {
+            g != info.gid && g != credentials.fsgid && !credentials.groups.contains(&g)
         });
         if credentials.fsuid != info.uid || changes_owner || forbidden_group {
             return Err(Errno::Perm);
         }
     }
-    ext4::set_owner(ino, uid, gid)?;
+    if is_memfd {
+        memfd::set_owner(ino, uid, gid)?;
+    } else {
+        ext4::set_owner(ino, uid, gid)?;
+    }
     if inotify::has_watches() {
         inotify::notify_inode(ino, inotify::IN_ATTRIB, info.mode & 0xf000 == 0x4000);
     }
@@ -741,8 +758,8 @@ pub(crate) fn read_link(ino: u32) -> Result<alloc::string::String, Errno> {
     }
 }
 
-/// 在指定父目录下创建新对象。
-pub fn create(parent: u32, name: &str, mode: u16) -> Result<u32, Errno> {
+/// 在指定父目录下创建新对象并写入属主/属组。
+pub fn create(parent: u32, name: &str, mode: u16, owner: (u32, u32)) -> Result<u32, Errno> {
     let (actual_parent, ino) = if parent == procfs::DEVDIR {
         let dev_ino = match ext4::lookup("/dev") {
             Ok(ino) => ino,
@@ -752,13 +769,16 @@ pub fn create(parent: u32, name: &str, mode: u16) -> Result<u32, Errno> {
             }
             Err(e) => return Err(e),
         };
-        (dev_ino, ext4::create(dev_ino, name, mode)?)
+        (
+            dev_ino,
+            ext4::create_with_owner(dev_ino, name, mode, owner)?,
+        )
     } else if ext2_mount::is_handle(parent) {
         return Err(Errno::NotSupported);
     } else if parent & FAT_INODE != 0 {
         (parent, fat::create(parent, name, mode)?)
     } else {
-        (parent, ext4::create(parent, name, mode)?)
+        (parent, ext4::create_with_owner(parent, name, mode, owner)?)
     };
     xattr::purge_inode(ino);
     if inotify::has_dir_watches() {
@@ -834,7 +854,7 @@ pub(crate) fn create_regular(
         }
         Ok(ino)
     } else {
-        create(parent, name, mode)
+        create(parent, name, mode, owner)
     }
 }
 
@@ -1313,24 +1333,50 @@ pub fn contains_mount(path: &str) -> bool {
     fat::contains_mount(path) || ext2_mount::contains_mount(path)
 }
 
-/// chmod 公共校验与执行：仅普通文件与目录，mode 保留 07777；space 仅
-/// 用于最终的用户拷贝路径（当前实现无数据交付，预留签名一致性）。
+/// chmod 公共校验与执行：校验属主/CAP_FOWNER 与不可变标志，按 POSIX 剥离无权
+/// 置位的 S_ISGID，保留 07777 权限位并按 inode 更新。
 pub fn chmod_apply(
     path: &str,
     ino: u32,
     mode: usize,
-    _space: &crate::mm::address_space::UserAddressSpace,
+    credentials: &crate::task::Credentials,
 ) -> Result<usize, Errno> {
-    let (cur_mode, ..) = stat(ino)?;
-    if !matches!(cur_mode & 0xf000, 0x8000 | 0x4000 | 0x1000) {
+    if ino & FAT_INODE != 0 || ext2_mount::is_handle(ino) {
+        return Err(Errno::NotSupported);
+    }
+    if procfs::is_virtual_ino(ino) {
+        return Err(Errno::Perm);
+    }
+    let info = metadata::metadata(ino)?;
+    if info.mode & 0xf000 == 0xa000 {
+        return Err(Errno::NotSupported);
+    }
+    if !matches!(
+        info.mode & 0xf000,
+        0x8000 | 0x4000 | 0x1000 | 0x2000 | 0x6000 | 0xc000
+    ) {
         return Err(Errno::Invalid);
     }
-    chmod_by_ino(ino, path, mode as u16 & 0o7777)?;
+    if xattr::get_inode_flags(ino) & (xattr::FS_IMMUTABLE_FL | xattr::FS_APPEND_FL) != 0 {
+        return Err(Errno::Perm);
+    }
+    if credentials.fsuid != info.uid && !credentials.has_cap(CAP_FOWNER) {
+        return Err(Errno::Perm);
+    }
+    let mut perm = (mode as u16) & 0o7777;
+    if perm & 0o2000 != 0
+        && !credentials.has_cap(CAP_FSETID)
+        && info.gid != credentials.fsgid
+        && !credentials.groups.contains(&info.gid)
+    {
+        perm &= !0o2000;
+    }
+    chmod_by_ino(ino, path, perm)?;
     Ok(0)
 }
 
 /// chmod(2) 底层：按 inode 身份更新权限位（fd 与路径解析殊途同归到
-/// inode）；FAT 卷不支持（权限位为固定 0777 合成）。
+/// inode）；FAT/Ext2 卷不支持。
 pub fn chmod_by_ino(ino: u32, path: &str, mode: u16) -> Result<(), Errno> {
     if memfd::is_memfd_ino(ino) {
         return memfd::chmod(ino, mode);
@@ -1338,7 +1384,7 @@ pub fn chmod_by_ino(ino: u32, path: &str, mode: u16) -> Result<(), Errno> {
     if ino & FAT_INODE != 0 || ext2_mount::is_handle(ino) {
         return Err(Errno::NotSupported);
     }
-    ext4::chmod_by_ino(ino, path, mode)?;
+    ext4::chmod_by_ino(ino, mode)?;
     if inotify::has_watches() {
         let is_dir = stat(ino).is_ok_and(|(m, ..)| m & 0xf000 == 0x4000);
         inotify::notify_path_event(ino, path, is_dir, inotify::IN_ATTRIB);
