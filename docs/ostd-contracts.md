@@ -278,7 +278,7 @@ try_lock 失败即报告“持锁跨调度”。
 |---|---|---|
 | 文件 | setxattr、lsetxattr、fsetxattr、getxattr、lgetxattr、fgetxattr、listxattr、llistxattr、flistxattr、removexattr、lremovexattr、fremovexattr、getcwd、dup、dup3、fcntl、flock、mkdirat、mknodat、unlinkat、symlinkat、linkat、mount、umount2、chdir、fchdir、openat、openat2、close、pipe2、getdents64、lseek、read、write、readv、writev、pread64、pwrite64、preadv、pwritev、sendfile、vmsplice、splice、tee、copy_file_range、fadvise64、readlinkat、readahead、statfs、fstatfs、newfstatat、fstat、sync、fsync、statx、umask、utimensat、renameat、renameat2、truncate、ftruncate、fchmodat、fchmod、fchownat、fchown、eventfd2、signalfd4、timerfd_create、timerfd_settime、timerfd_gettime、epoll_create1、epoll_ctl、epoll_pwait、epoll_pwait2、inotify_init1、inotify_add_watch、inotify_rm_watch、io_setup、io_destroy、io_submit、io_cancel、io_getevents、io_pgetevents | `syscall/fs.rs`、`fs/xattr.rs`、`fs/inotify.rs`、`fs/aio.rs`、`fs/context.rs`、`fs/locks.rs`、`fs/event.rs`、`syscall/mod.rs`、`task::process_call` |
 | futex | WAIT、WAKE、REQUEUE、CMP_REQUEUE、WAIT_BITSET、WAKE_BITSET；PRIVATE 标志按线程组和虚拟地址匹配，共享操作按映射后备匹配，私有映射在写时复制后保留等待键；普通等待的相对超时与 bitset 等待的绝对超时都换算成单调时刻；被信号打断返回 EINTR；支持 set_robust_list/get_robust_list 与线程退出健壮锁清理 | WAKE_OP 与 PI 系列返回 ENOSYS；线程退出先遍历 robust_list 置 FUTEX_OWNER_DIED 并唤醒等待者，再清零 `clear_child_tid` 并唤醒等待者 |
-| vfork | 接受 CLONE_VM 与 CLONE_VFORK 加 SIGCHLD：子进程按复制地址空间创建，父进程挂起到子进程 exec 或退出后返回子进程号；posix_spawn 可用 | 缺陷 13：子进程按复制地址空间创建，不与父进程共享内存，见 §4.4 |
+| vfork | 接受 CLONE_VM 与 CLONE_VFORK 加退出信号：子进程通过引用计数 `LocalSpace` 与父进程共享同一地址空间（修改栈/堆/全局变量对父进程立即可见），子进程备用栈按 `CLONE_VM` 重置；父进程挂起到子进程 `execve`（替换为独立地址空间）或退出（仅释放子进程引用）后唤醒并返回子进程号；posix_spawn 可用 | 与 Linux 语义一致（原缺陷 13 已修复） |
 | 进程 | exit、nanosleep、sched_yield、times、getpid、getppid、gettid、getuid、geteuid、getgid、getegid、getresuid、getresgid、getgroups、setuid、setgid、setreuid、setregid、setresuid、setresgid、setfsuid、setfsgid、setgroups、setpgid、getpgid、setsid、getsid、clone、clone3、execve、execveat、wait4、waitid、kcmp、membarrier、capget、capset、pselect6、ppoll、getitimer、setitimer、timer_create、timer_gettime、timer_getoverrun、timer_settime、timer_delete、clock_settime、settimeofday、getrlimit、setrlimit、prlimit64、prctl、personality、ioprio_set、ioprio_get、process_vm_readv、process_vm_writev、add_key、request_key、keyctl | `task::process_call`、`task::posix_timer`、`task::keyring` |
 | 资源统计 | getrusage | `task::process_call` |
 | 调度查询与亲和 | sched_getscheduler、sched_getparam、sched_setscheduler、sched_setparam、sched_setattr、sched_getattr、sched_get_priority_max、sched_get_priority_min、sched_rr_get_interval、sched_getaffinity、sched_setaffinity | `task::process_call` |
@@ -409,7 +409,7 @@ FS 通过 `fs::mapping` 注册 MM 映射钩子：注册后，长度改变先由 
 
 | 编号 | 位置 | 本内核现状 | Linux 语义与依据 |
 |---|---|---|---|
-| 缺陷 13 | §4.2 vfork | 子进程不与父进程共享地址空间 | vfork(2)：子进程与父进程共享全部内存，父进程挂起到子进程 exec 或退出 |
+| （无） | — | 当前登记的全部已知语义缺陷均已修复 | — |
 
 **设计决策（为什么这样选）**：仅收录有明确理由的架构取舍；每条回答“为什么”与对应代价。没有正当理由的限制归入欠账或缺陷，不称作设计。
 

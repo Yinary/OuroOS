@@ -997,7 +997,7 @@ pub(super) fn exit_group_current(exit: ExitInfo) -> ! {
                 .filter(|t| t.tgid == tgid && t.robust_list != 0)
             {
                 let list = super::futex::collect_robust_list_wakes(
-                    space,
+                    &space,
                     tgid,
                     thread.tid,
                     thread.robust_list,
@@ -1085,7 +1085,7 @@ pub(super) fn exit_current(exit: ExitInfo) -> ! {
             reg.group(pid)
                 .and_then(|r| r.space.as_ref())
                 .map_or_else(alloc::vec::Vec::new, |s| {
-                    super::futex::collect_robust_list_wakes(s.as_space(), tgid, pid, robust)
+                    super::futex::collect_robust_list_wakes(&s.as_space(), tgid, pid, robust)
                 })
         };
         let clear_key = if clear == 0 {
@@ -1096,7 +1096,7 @@ pub(super) fn exit_current(exit: ExitInfo) -> ! {
                 if clear % core::mem::align_of::<u32>() != 0 {
                     return None;
                 }
-                crate::mm::user_access::copy_to_user(space, clear, &[0; 4]).ok()?;
+                crate::mm::user_access::copy_to_user(&space, clear, &[0; 4]).ok()?;
                 space.futex_key(tgid, clear, false)
             })
         };

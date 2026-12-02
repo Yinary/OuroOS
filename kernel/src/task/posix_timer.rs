@@ -373,7 +373,7 @@ pub(super) fn sys_timer_create(parent: Pid, args: [usize; 6]) -> Result<usize, E
             .ok_or(Errno::Fault)?
             .as_space();
         let mut raw = [0u8; 64];
-        user_access::copy_from_user(space, sevp, &mut raw).map_err(|_| Errno::Fault)?;
+        user_access::copy_from_user(&space, sevp, &mut raw).map_err(|_| Errno::Fault)?;
         let val = u64::from_ne_bytes(raw[0..8].try_into().unwrap_or([0; 8]));
         let signo = i32::from_ne_bytes(raw[8..12].try_into().unwrap_or([0; 4]));
         let mode = i32::from_ne_bytes(raw[12..16].try_into().unwrap_or([0; 4]));
@@ -439,7 +439,7 @@ pub(super) fn sys_timer_create(parent: Pid, args: [usize; 6]) -> Result<usize, E
             .as_ref()
             .ok_or(Errno::Fault)?
             .as_space();
-        user_access::copy_to_user(space, timerid_ptr, &id.to_ne_bytes())
+        user_access::copy_to_user(&space, timerid_ptr, &id.to_ne_bytes())
             .map_err(|_| Errno::Fault)?;
     }
 
@@ -487,7 +487,7 @@ pub(super) fn sys_timer_settime(parent: Pid, args: [usize; 6]) -> Result<usize, 
                 .ok_or(Errno::Fault)?
                 .as_space();
             let mut raw = [0u8; 32];
-            user_access::copy_from_user(space, new_ptr, &mut raw).map_err(|_| Errno::Fault)?;
+            user_access::copy_from_user(&space, new_ptr, &mut raw).map_err(|_| Errno::Fault)?;
             let int_sec = i64::from_ne_bytes(raw[0..8].try_into().unwrap_or([0; 8]));
             let int_nsec = i64::from_ne_bytes(raw[8..16].try_into().unwrap_or([0; 8]));
             let val_sec = i64::from_ne_bytes(raw[16..24].try_into().unwrap_or([0; 8]));
@@ -523,7 +523,7 @@ pub(super) fn sys_timer_settime(parent: Pid, args: [usize; 6]) -> Result<usize, 
                 .as_ref()
                 .ok_or(Errno::Fault)?
                 .as_space();
-            user_access::copy_to_user(space, old_ptr, &raw).map_err(|_| Errno::Fault)?;
+            user_access::copy_to_user(&space, old_ptr, &raw).map_err(|_| Errno::Fault)?;
         }
 
         // 提交新配置。
@@ -586,7 +586,7 @@ pub(super) fn sys_timer_gettime(parent: Pid, args: [usize; 6]) -> Result<usize, 
             .as_ref()
             .ok_or(Errno::Fault)?
             .as_space();
-        user_access::copy_to_user(space, curr_ptr, &raw).map_err(|_| Errno::Fault)?;
+        user_access::copy_to_user(&space, curr_ptr, &raw).map_err(|_| Errno::Fault)?;
         if fired {
             recompute_next_itimer(&reg);
         }

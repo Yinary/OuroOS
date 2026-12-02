@@ -736,7 +736,8 @@ impl ProcessLease {
         }
         let creds = rec.creds.try_clone().map_err(|_| Errno::NoMem)?;
         let tgid = rec.pid;
-        let space = rec.space.take();
+        // 克隆地址空间共享句柄（不置空 rec.space，兼容 vfork / CLONE_VM 共享地址空间）。
+        let space = rec.space.clone();
         let fs = rec.fs.take();
         Ok((
             Self {
@@ -749,12 +750,12 @@ impl ProcessLease {
         ))
     }
 
-    /// 仅短锁租借地址空间（供用户缺页锁外调页使用，零凭证克隆与 `fs` 移动）。
+    /// 仅短锁租借地址空间共享句柄（供用户缺页锁外调页使用，零凭证克隆与 `fs` 移动）。
     pub(crate) fn take_space(pid: Pid) -> Option<Self> {
-        let mut reg = REGISTRY.lock();
-        let rec = reg.group_mut(pid)?;
+        let reg = REGISTRY.lock();
+        let rec = reg.group(pid)?;
         let tgid = rec.pid;
-        let space = rec.space.take()?;
+        let space = rec.space.clone()?;
         Some(Self {
             tgid,
             space: Some(space),
@@ -767,7 +768,7 @@ impl ProcessLease {
         self.tgid
     }
 
-    pub(crate) fn space(&self) -> &crate::mm::address_space::UserAddressSpace {
+    pub(crate) fn space(&self) -> crate::mm::address_space::SpaceGuard<'_> {
         self.space
             .as_ref()
             .expect("ProcessLease missing space")
@@ -777,11 +778,15 @@ impl ProcessLease {
     pub(crate) fn parts_mut(
         &mut self,
     ) -> (
-        &mut crate::mm::address_space::UserAddressSpace,
+        crate::mm::address_space::SpaceGuard<'_>,
         &mut crate::fs::context::Context,
         &mut usize,
     ) {
-        let space = &mut self.space.as_mut().expect("ProcessLease missing space").0;
+        let space = self
+            .space
+            .as_ref()
+            .expect("ProcessLease missing space")
+            .as_space();
         let fs = self.fs.as_mut().expect("ProcessLease missing fs");
         (space, fs, &mut self.pipe_write_done)
     }
@@ -791,6 +796,7 @@ impl ProcessLease {
         let space = self.space.take();
         let fs = self.fs.take();
         let pipe_write_done = self.pipe_write_done;
+        drop(space);
         let mut reg = REGISTRY.lock();
         let blocked = if let Some(t) = reg.threads.iter_mut().find(|t| t.tid == pid) {
             t.pipe_write_done = pipe_write_done;
@@ -799,9 +805,6 @@ impl ProcessLease {
             0
         };
         if let Some(rec) = reg.records.iter_mut().find(|r| r.pid == self.tgid) {
-            if let Some(s) = space {
-                rec.space = Some(s);
-            }
             if let Some(f) = fs {
                 rec.fs = Some(f);
             }
@@ -821,16 +824,11 @@ impl ProcessLease {
         }
     }
 
-    /// 归还缺页租借的地址空间并按需同步 `/proc` 内存统计快照。
+    /// 归还缺页租借的地址空间句柄并按需同步 `/proc` 内存统计快照。
     pub(crate) fn finish_space(mut self, pid: Pid, sync_stats: bool) {
-        let space = self.space.take();
-        let mut reg = REGISTRY.lock();
-        if let Some(rec) = reg.records.iter_mut().find(|r| r.pid == self.tgid) {
-            if let Some(s) = space {
-                rec.space = Some(s);
-            }
-        }
+        drop(self.space.take());
         if sync_stats {
+            let reg = REGISTRY.lock();
             proc_sync_stats_holding(&reg, pid);
         }
     }
@@ -838,17 +836,13 @@ impl ProcessLease {
 
 impl Drop for ProcessLease {
     fn drop(&mut self) {
-        if self.space.is_none() && self.fs.is_none() {
+        drop(self.space.take());
+        let Some(fs) = self.fs.take() else {
             return;
-        }
+        };
         let mut reg = REGISTRY.lock();
         if let Some(rec) = reg.records.iter_mut().find(|r| r.pid == self.tgid) {
-            if let Some(s) = self.space.take() {
-                rec.space = Some(s);
-            }
-            if let Some(f) = self.fs.take() {
-                rec.fs = Some(f);
-            }
+            rec.fs = Some(fs);
         }
     }
 }
