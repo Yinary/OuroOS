@@ -203,10 +203,11 @@ pub(crate) fn sync_inode(ino: u32) -> Result<(), Errno> {
     }
 }
 
-/// 同步全部已挂载可写文件系统缓存。
+/// 同步全部已挂载可写文件系统的页缓存与卷缓存。
 pub(crate) fn sync() -> Result<(), Errno> {
     #[cfg(not(feature = "rsext4-readonly"))]
     {
+        cache::flush(None)?;
         ext4::sync()?;
         ext2_mount::sync(None)?;
         fat::sync(None)?;
@@ -1550,10 +1551,10 @@ pub fn read(ino: u32, offset: usize, data: &mut [u8]) -> Result<usize, Errno> {
         }
     }
     let n = read_raw(ino, offset, data)?;
-    cache::coherent(ino, offset, &mut data[..n], false);
+    cache::coherent_read_checked(ino, offset, &mut data[..n])?;
     Ok(n)
 }
-/// 写磁盘后同步共享页。
+/// 写磁盘后同步共享页，页缓存一致性失败向上传播。
 pub fn write(ino: u32, offset: usize, data: &[u8]) -> Result<usize, Errno> {
     let (n, old) = match vfs::classify(ino) {
         vfs::BackendKind::Memfd => {
@@ -1581,7 +1582,7 @@ pub fn write(ino: u32, offset: usize, data: &[u8]) -> Result<usize, Errno> {
         cache::resize_inode(ino, old, end);
         mapping::commit_resize(ino, old as u64, end as u64);
     }
-    cache::coherent_write(ino, offset, &data[..n]);
+    cache::coherent_write(ino, offset, &data[..n])?;
     Ok(n)
 }
 

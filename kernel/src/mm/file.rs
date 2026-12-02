@@ -266,6 +266,10 @@ impl FilePage {
         self.addr().is_some() || fs::cache::resident(self.file.ino, self.offset)
     }
     pub(super) fn fault(&self) -> Result<PhysAddr, MapError> {
+        self.fault_for(false)
+    }
+    /// 按访问类型（读/写）调入文件页：共享可写映射在首次写缺页时标脏，读缺页保持干净。
+    pub(super) fn fault_for(&self, write: bool) -> Result<PhysAddr, MapError> {
         let length = fs::stat(self.file.ino).map_err(map_io)?.1;
         if self.offset as u64 >= length {
             return Err(MapError::FileFault);
@@ -286,13 +290,41 @@ impl FilePage {
                 }
                 Data::Private(frame)
             }
-            Mode::Shared { .. } => {
-                Data::Shared(fs::cache::page(self.file.ino, self.offset).map_err(map_io)?)
+            Mode::Shared { writable } => {
+                let mark_w = write && writable;
+                let page = fs::cache::page_for_mapping(self.file.ino, self.offset, mark_w)
+                    .map_err(map_io)?;
+                if mark_w {
+                    page.mark_dirty();
+                }
+                Data::Shared(page)
             }
         };
         let pa = data.addr();
         *self.data.borrow_mut() = Some(Resident::register(self.file.ino, self.offset, data)?);
         Ok(pa)
+    }
+    /// 共享可写文件页在尚未标脏前须以只读叶项安装，以在首次写入时精确捕获脏页状态。
+    pub(super) fn needs_dirty_trap(&self) -> bool {
+        match self.mode {
+            Mode::Shared { writable: true } => self
+                .data
+                .borrow()
+                .as_ref()
+                .is_some_and(|r| matches!(&r.data, Data::Shared(page) if !page.is_dirty())),
+            _ => false,
+        }
+    }
+    /// 首次写入共享可写文件页时将底层页缓存标记为脏并允许后续硬件直写。
+    pub(super) fn mark_shared_dirty(&self) {
+        if let Mode::Shared { writable: true } = self.mode {
+            if let Some(resident) = self.data.borrow().as_ref() {
+                if let Data::Shared(page) = &resident.data {
+                    page.mark_dirty();
+                    page.mark_writable_mapped();
+                }
+            }
+        }
     }
     /// 私有文件驻留页正由多个地址空间共享，写入前须执行写时复制。
     pub(super) fn is_cow_shared(&self) -> bool {
