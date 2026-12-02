@@ -75,6 +75,8 @@ pub enum WaitReason {
         key: u64,
         deadline: Option<core::time::Duration>,
     },
+    /// 作业控制停止态（SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU），仅由 SIGCONT 或 SIGKILL 唤醒。
+    Stopped,
 }
 
 impl WaitReason {

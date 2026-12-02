@@ -17,11 +17,17 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use polyhal::{irq::IRQ, println};
 
 use crate::{
-    mm, mm::address_space::LocalSpace, sync::DebugMutex, syscall::signal::SA_NOCLDWAIT,
+    mm,
+    mm::address_space::LocalSpace,
+    sync::DebugMutex,
+    syscall::signal::{SA_NOCLDSTOP, SA_NOCLDWAIT},
     trap::UserFault,
 };
 
-use signal::{SigInfoSlot, SignalGroup, ThreadSig, CLD_EXITED, CLD_KILLED, SIGCHLD, SIG_IGN};
+use signal::{
+    SigInfoSlot, SignalGroup, SignalSetExt, ThreadSig, CLD_CONTINUED, CLD_EXITED, CLD_KILLED,
+    CLD_STOPPED, SIGCHLD, SIGCONT, SIGKILL, SIG_IGN, STOP_SIGNALS_MASK,
+};
 
 pub use futex::{futex_call, FutexStep};
 pub use sched::yield_now;
@@ -265,6 +271,19 @@ pub struct ProcStatSnapshot {
     pub rss: usize,
 }
 
+/// 作业控制停止/继续状态与待向父进程上报的 wait 事件（一进程组一份）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JobControlState {
+    /// 当前是否处于作业控制停止态（Stopped，`/proc/<pid>/stat` 显示为 `T`）。
+    pub stopped: bool,
+    /// 最近一次进入停止态的信号号（SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU）。
+    pub stop_sig: u8,
+    /// 是否有尚未被父进程 `wait4(WUNTRACED)` / `waitid(WSTOPPED)` 消费的停止事件。
+    pub stop_pending: bool,
+    /// 是否有尚未被父进程 `wait4(WCONTINUED)` / `waitid(WCONTINUED)` 消费的继续事件。
+    pub cont_pending: bool,
+}
+
 /// 进程注册表条目：Task 之外的全部资源与终态。
 /// 生命周期：wait 成功收割即删除；孤儿过继 init，运行时间累归丢弃。
 /// 表内只存活跃进程与未被收割的僵尸。
@@ -329,6 +348,8 @@ pub struct ProcessRecord {
     pub pidfd_state: Option<Arc<PidFdState>>,
     /// 进程级密钥环槽（进程密钥环、会话密钥环与默认 reqkey 策略，零堆分配）。
     pub keyring: keyring::ProcessKeyrings,
+    /// 作业控制停止/继续状态机（fork 清零，退出清零）。
+    pub jobctl: JobControlState,
 }
 
 impl ProcessRecord {
@@ -411,8 +432,118 @@ pub struct ThreadRecord {
     pub thread_keyring: i32,
 }
 
+/// 子进程进入停止或恢复运行时向父进程投递 `SIGCHLD`（`CLD_STOPPED` / `CLD_CONTINUED`）；
+/// 若父进程设置了 `SA_NOCLDSTOP` 或 `SIG_IGN` 则抑制 `SIGCHLD`（但不影响 `wait4`/`waitid` 事件消费）。
+/// 调用方须已持 `REGISTRY` 锁。
+pub(super) fn notify_parent_jobctl(
+    reg: &mut Registry,
+    child_tgid: Pid,
+    parent_pid: Pid,
+    code: i32,
+    sig: u8,
+) {
+    let init = INIT_PID.load(core::sync::atomic::Ordering::Relaxed);
+    if parent_pid == 0 || parent_pid == init {
+        return;
+    }
+    let parent_tgid = reg.thread(parent_pid).map_or(parent_pid, |t| t.tgid);
+    let parent_blocked = reg.thread(parent_pid).map_or(0, |t| t.signal.blocked());
+    let Some(parent) = reg
+        .records
+        .iter_mut()
+        .find(|r| r.pid == parent_tgid && r.exit.is_none())
+    else {
+        return;
+    };
+    let d = parent.signal.disposition(SIGCHLD);
+    if d.handler == SIG_IGN || d.flags & SA_NOCLDSTOP != 0 {
+        return;
+    }
+    let slot = SigInfoSlot {
+        code,
+        pid: child_tgid as u32,
+        status: sig as i32,
+        ..Default::default()
+    };
+    parent.signal.generate(SIGCHLD, slot, parent_blocked);
+}
+
+/// 信号产生时的作业控制副作用（须已持 `REGISTRY` 锁，在 `generate`/`generate_thread` 之前调用）：
+/// - `SIGKILL`：清除全部待处理停止信号，若目标已停止则立即解除停止并唤醒；
+/// - `SIGCONT`：无论屏蔽/处置，均清除待处理停止信号；若目标正处于停止态则恢复运行、
+///   登记 `cont_pending`、按父进程 `SA_NOCLDSTOP` 通知 `CLD_CONTINUED` 并唤醒停止线程与等待父进程；
+/// - 停止信号（`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`）：清除待处理 `SIGCONT`。
+pub(super) fn deliver_jobctl_side_effects(reg: &mut Registry, group_index: usize, sig: u8) {
+    let tgid = reg.records[group_index].pid;
+    if sig == SIGKILL {
+        reg.records[group_index]
+            .signal
+            .clear_mask(STOP_SIGNALS_MASK);
+        for t in reg.threads.iter_mut().filter(|t| t.tgid == tgid) {
+            t.signal.clear_mask(STOP_SIGNALS_MASK);
+        }
+        if reg.records[group_index].jobctl.stopped {
+            reg.records[group_index].jobctl.stopped = false;
+            reg.records[group_index].jobctl.stop_pending = false;
+            proc_table_set_state(tgid, b'R');
+            sched::request_stopped_wake();
+        }
+    } else if sig == SIGCONT {
+        reg.records[group_index]
+            .signal
+            .clear_mask(STOP_SIGNALS_MASK);
+        for t in reg.threads.iter_mut().filter(|t| t.tgid == tgid) {
+            t.signal.clear_mask(STOP_SIGNALS_MASK);
+        }
+        if reg.records[group_index].jobctl.stopped {
+            reg.records[group_index].jobctl.stopped = false;
+            reg.records[group_index].jobctl.stop_pending = false;
+            reg.records[group_index].jobctl.cont_pending = true;
+            let parent_pid = reg.records[group_index].parent;
+            proc_table_set_state(tgid, b'R');
+            notify_parent_jobctl(reg, tgid, parent_pid, CLD_CONTINUED, SIGCONT);
+            sched::request_stopped_wake();
+            sched::request_children_wake();
+        }
+    } else if STOP_SIGNALS_MASK.has(sig) {
+        let cont_mask = 1u64 << (SIGCONT - 1);
+        reg.records[group_index].signal.clear_mask(cont_mask);
+        for t in reg.threads.iter_mut().filter(|t| t.tgid == tgid) {
+            t.signal.clear_mask(cont_mask);
+        }
+    }
+}
+
+/// 将 `pid` 所在线程组切入作业控制停止态并按需通知父进程；若已退出或有 `SIGKILL` 返回 false。
+/// 调用方须已持 `REGISTRY` 锁。
+pub(super) fn mark_group_stopped(reg: &mut Registry, pid: Pid, sig: u8) -> bool {
+    let Some(idx) = reg.group_index(pid) else {
+        return false;
+    };
+    if reg.records[idx].exit.is_some()
+        || reg.records[idx].signal.pending().has(SIGKILL)
+        || reg
+            .thread(pid)
+            .is_some_and(|t| t.signal.pending().has(SIGKILL))
+    {
+        return false;
+    }
+    let tgid = reg.records[idx].pid;
+    let parent_pid = reg.records[idx].parent;
+    if !reg.records[idx].jobctl.stopped {
+        reg.records[idx].jobctl.stopped = true;
+        reg.records[idx].jobctl.stop_sig = sig;
+        reg.records[idx].jobctl.stop_pending = true;
+        reg.records[idx].jobctl.cont_pending = false;
+        proc_table_set_state(tgid, b'T');
+        notify_parent_jobctl(reg, tgid, parent_pid, CLD_STOPPED, sig);
+        sched::request_children_wake();
+    }
+    true
+}
+
 /// 注册表本体。pid 0 保留（"无任务"标识）。
-struct Registry {
+pub(super) struct Registry {
     next_pid: Pid,
     records: Vec<ProcessRecord>,
     threads: Vec<ThreadRecord>,
@@ -1104,6 +1235,7 @@ mod registry {
             personality: 0,
             pidfd_state: None,
             keyring: keyring::ProcessKeyrings::default(),
+            jobctl: JobControlState::default(),
             user_ns: 0,
             system_ns: 0,
             max_rss_kib: 0,
@@ -1193,6 +1325,7 @@ mod registry {
             let mut reg = REGISTRY.lock();
             let rec = reg.group_mut(pid).expect("exiting task is not registered");
             rec.exit = Some(exit);
+            rec.jobctl = JobControlState::default();
             if let Some(ref state) = rec.pidfd_state {
                 state.mark_exited();
                 sched::request_pipe_wake();

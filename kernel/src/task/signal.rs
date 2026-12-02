@@ -31,12 +31,18 @@ pub const SIGPIPE: u8 = 13;
 pub const SIGALRM: u8 = 14;
 /// SIGKILL：不可捕获、不可屏蔽的终止信号。
 pub const SIGKILL: u8 = 9;
-/// SIGCHLD：子进程终止。
+/// SIGCHLD：子进程终止或作业控制状态变化。
 pub const SIGCHLD: u8 = 17;
+/// SIGCONT：恢复已停止的进程继续执行。
+pub const SIGCONT: u8 = 18;
 /// SIGSTOP：不可捕获、不可屏蔽的停止信号。
 pub const SIGSTOP: u8 = 19;
 /// SIGSYS：非法系统调用（同步信号）。
 pub const SIGSYS: u8 = 31;
+
+/// 作业控制停止信号掩码：SIGSTOP(19) | SIGTSTP(20) | SIGTTIN(21) | SIGTTOU(22)。
+pub const STOP_SIGNALS_MASK: SignalSet =
+    (1u64 << (19 - 1)) | (1u64 << (20 - 1)) | (1u64 << (21 - 1)) | (1u64 << (22 - 1));
 
 /// 同步异常信号掩码（SYNCHRONOUS_MASK）。
 const SYNCHRONOUS_MASK: SignalSet = (1u64 << (SIGILL - 1))
@@ -155,6 +161,10 @@ pub struct SignalDisposition {
 pub const CLD_EXITED: i32 = 1;
 /// siginfo si_code：子进程死于信号。
 pub const CLD_KILLED: i32 = 2;
+/// siginfo si_code：CLD_STOPPED，子进程因作业控制信号停止。
+pub const CLD_STOPPED: i32 = 5;
+/// siginfo si_code：CLD_CONTINUED，已停止的子进程因 SIGCONT 恢复运行。
+pub const CLD_CONTINUED: i32 = 6;
 /// siginfo si_code：SI_QUEUE，sigqueue 类发送。
 pub const SI_QUEUE: i32 = -1;
 /// siginfo si_code：SI_TIMER，POSIX 定时器到期发送。
@@ -320,6 +330,11 @@ impl SignalGroup {
         self.queue(sig, slot);
         super::sched::request_signal_wake();
         super::sched::request_pipe_wake();
+    }
+
+    /// 清除挂起位图中掩码覆盖的信号位（供 SIGCONT/SIGSTOP 互斥冲刷使用）。
+    pub fn clear_mask(&mut self, mask: SignalSet) {
+        self.pending &= !mask;
     }
 
     /// 设置信号 sig 的处置；sig 不在 1..=64 时不修改任何状态。
@@ -490,6 +505,11 @@ impl ThreadSig {
         self.blocked
     }
 
+    /// 清除线程定向挂起位图中掩码覆盖的信号位。
+    pub fn clear_mask(&mut self, mask: SignalSet) {
+        self.pending &= !mask;
+    }
+
     /// 当前线程的备用栈登记。
     pub fn alt_stack(&self) -> AltStack {
         self.alt_stack
@@ -619,12 +639,13 @@ pub fn generate_thread(group: &SignalGroup, thread: &mut ThreadSig, sig: u8, slo
 /// 目标不存在或已退出返回 ESRCH；已持锁调用方须改用 generate。
 pub fn send_signal(target: Pid, sig: u8, slot: SigInfoSlot) -> Result<(), Errno> {
     let mut reg = REGISTRY.lock();
-    let blocked = reg.thread(target).map_or(0, |t| t.signal.blocked());
-    let rec = reg
-        .group_mut(target)
-        .filter(|r| r.exit.is_none())
+    let index = reg
+        .group_index(target)
+        .filter(|i| reg.records[*i].exit.is_none())
         .ok_or(Errno::NoProcess)?;
-    rec.signal.generate(sig, slot, blocked);
+    super::deliver_jobctl_side_effects(&mut reg, index, sig);
+    let blocked = reg.thread(target).map_or(0, |t| t.signal.blocked());
+    reg.records[index].signal.generate(sig, slot, blocked);
     Ok(())
 }
 
@@ -634,9 +655,13 @@ pub fn send_signal(target: Pid, sig: u8, slot: SigInfoSlot) -> Result<(), Errno>
 pub fn force_signal(target: Pid, sig: u8, slot: SigInfoSlot) {
     let mut locked = REGISTRY.lock();
     let reg = &mut *locked;
-    if reg.group(target).is_none_or(|r| r.exit.is_some()) {
+    let Some(index) = reg
+        .group_index(target)
+        .filter(|i| reg.records[*i].exit.is_none())
+    else {
         return;
-    }
+    };
+    super::deliver_jobctl_side_effects(reg, index, sig);
     let mut one: SignalSet = 0;
     one.add(sig);
     let blocked = match reg.threads.iter_mut().find(|t| t.tid == target) {
@@ -646,13 +671,12 @@ pub fn force_signal(target: Pid, sig: u8, slot: SigInfoSlot) {
         }
         None => 0,
     };
-    if let Some(rec) = reg.group_mut(target) {
-        if rec.signal.disposition(sig).handler == SIG_IGN {
-            rec.signal
-                .set_disposition(sig, SignalDisposition::default());
-        }
-        rec.signal.generate(sig, slot, blocked);
+    let rec = &mut reg.records[index];
+    if rec.signal.disposition(sig).handler == SIG_IGN {
+        rec.signal
+            .set_disposition(sig, SignalDisposition::default());
     }
+    rec.signal.generate(sig, slot, blocked);
 }
 
 impl Default for SignalGroup {

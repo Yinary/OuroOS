@@ -43,6 +43,7 @@ pub fn current_tgid() -> Option<u32> {
 static WAKE_CHILDREN: AtomicBool = AtomicBool::new(false);
 static WAKE_PIPES: AtomicBool = AtomicBool::new(false);
 static WAKE_SIGNALS: AtomicBool = AtomicBool::new(false);
+static WAKE_STOPPED: AtomicBool = AtomicBool::new(false);
 
 /// 定向管道/套接字唤醒槽位容量；槽满时退回全局 WAKE_PIPES 广播，保证不丢唤醒。
 const PIPE_WAKE_SLOTS: usize = 64;
@@ -112,6 +113,7 @@ fn has_pending_wake() -> bool {
     WAKE_CHILDREN.load(Ordering::Acquire)
         || WAKE_PIPES.load(Ordering::Acquire)
         || WAKE_SIGNALS.load(Ordering::Acquire)
+        || WAKE_STOPPED.load(Ordering::Acquire)
         || WAKE_IPC_ALL.load(Ordering::Acquire)
         || WAKE_PIPE_IDS
             .iter()
@@ -124,6 +126,11 @@ fn has_pending_wake() -> bool {
 /// 请求唤醒有可投递信号的等待任务（信号实际入队后调用）。
 pub fn request_signal_wake() {
     WAKE_SIGNALS.store(true, Ordering::Release);
+}
+
+/// 请求唤醒处于作业控制停止态（`WaitReason::Stopped`）的任务（SIGCONT / SIGKILL 时调用）。
+pub fn request_stopped_wake() {
+    WAKE_STOPPED.store(true, Ordering::Release);
 }
 
 /// 读取当前任务指针（调用方保证处于任务上下文）。
@@ -390,8 +397,12 @@ impl Scheduler {
             // 信号唤醒：持 REGISTRY 锁按可投递性搬回等待者（锁序
             // SCHED→REGISTRY，见 docs/ostd-contracts.md §5）。
             // rt_sigtimedwait 允许消费等待集内的已屏蔽信号，唤醒条件同步放宽到等待集。
+            // 作业控制停止态（WaitReason::Stopped）不受普通信号唤醒，仅由 WAKE_STOPPED 通道处理。
             let reg = super::REGISTRY.lock();
             self.move_waiting(|task, reason| {
+                if matches!(reason, WaitReason::Stopped) {
+                    return false;
+                }
                 let extra = match reason {
                     WaitReason::SigTimedWait { set, .. } => *set,
                     _ => 0,
@@ -403,6 +414,23 @@ impl Scheduler {
                                 & (!t.signal.blocked() | extra)
                                 != 0
                         })
+                })
+            });
+        }
+        if WAKE_STOPPED.swap(false, Ordering::AcqRel) {
+            use super::signal::{SignalSetExt, SIGKILL};
+            let reg = super::REGISTRY.lock();
+            self.move_waiting(|task, reason| {
+                if !matches!(reason, WaitReason::Stopped) {
+                    return false;
+                }
+                reg.group(task.pid).is_none_or(|r| {
+                    r.exit.is_some()
+                        || !r.jobctl.stopped
+                        || r.signal.pending().has(SIGKILL)
+                        || reg
+                            .thread(task.pid)
+                            .is_some_and(|t| t.signal.pending().has(SIGKILL))
                 })
             });
         }
@@ -716,7 +744,12 @@ pub(super) fn park(reason: WaitReason) -> Option<FutexEnd> {
         if s.waiting.len() < s.waiting.capacity() {
             cur.state = TaskState::Waiting;
             if cur.pid == cur.tgid {
-                super::proc_table_set_state(cur.tgid, b'S');
+                let state_ch = if matches!(reason, WaitReason::Stopped) {
+                    b'T'
+                } else {
+                    b'S'
+                };
+                super::proc_table_set_state(cur.tgid, state_ch);
             }
             s.waiting.push((cur, reason));
         } else {
