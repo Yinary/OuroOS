@@ -129,7 +129,7 @@ impl Ext4FileSystem {
                  (delta=-{count})"
             );
 
-            let mut blocks = Vec::with_capacity(count as usize);
+            let mut blocks = crate::error::try_vec_with_capacity(count as usize)?;
             for off in 0..count {
                 blocks.push(alloc.global_block.checked_add(off)?);
             }
@@ -187,7 +187,8 @@ impl Ext4FileSystem {
 
         for (group_idx, bitmap_block, inode_uninit, desc) in group_meta {
             let cache_key = CacheKey::new_inode(group_idx);
-            let mut inodes: Vec<InodeNumber> = Vec::with_capacity(count as usize);
+            let mut inodes: Vec<InodeNumber> =
+                crate::error::try_vec_with_capacity(count as usize)?;
             let mut alloc_error: Option<Ext4Error> = None;
 
             if ext4_superblock_has_metadata_csum(&self.superblock) && !inode_uninit {

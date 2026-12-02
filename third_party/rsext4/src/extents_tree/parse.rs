@@ -50,17 +50,21 @@ impl<'a> ExtentTree<'a> {
 
         if header.eh_depth == 0 {
             // Leaf nodes store extents directly.
-            let mut vec = Vec::with_capacity(entries);
             let et_size = Ext4Extent::disk_size();
+            let need = entries
+                .checked_mul(et_size)
+                .and_then(|n| offset.checked_add(n))?;
+            if need > bytes.len() {
+                error!(
+                    "Extent leaf truncated: need {} bytes, have {}",
+                    need,
+                    bytes.len()
+                );
+                return None;
+            }
+            let mut vec = Vec::new();
+            vec.try_reserve_exact(entries).ok()?;
             for _ in 0..entries {
-                if offset + et_size > bytes.len() {
-                    error!(
-                        "Extent leaf truncated: need {} bytes, have {}",
-                        offset + et_size,
-                        bytes.len()
-                    );
-                    return None;
-                }
                 let et = Ext4Extent::from_disk_bytes(&bytes[offset..offset + et_size]);
                 vec.push(et);
                 offset += et_size;
@@ -72,17 +76,21 @@ impl<'a> ExtentTree<'a> {
             })
         } else {
             // Internal nodes store child indexes.
-            let mut vec = Vec::with_capacity(entries);
             let idx_size = Ext4ExtentIdx::disk_size();
+            let need = entries
+                .checked_mul(idx_size)
+                .and_then(|n| offset.checked_add(n))?;
+            if need > bytes.len() {
+                error!(
+                    "Extent index truncated: need {} bytes, have {}",
+                    need,
+                    bytes.len()
+                );
+                return None;
+            }
+            let mut vec = Vec::new();
+            vec.try_reserve_exact(entries).ok()?;
             for _ in 0..entries {
-                if offset + idx_size > bytes.len() {
-                    error!(
-                        "Extent index truncated: need {} bytes, have {}",
-                        offset + idx_size,
-                        bytes.len()
-                    );
-                    return None;
-                }
                 let idx = Ext4ExtentIdx::from_disk_bytes(&bytes[offset..offset + idx_size]);
                 vec.push(idx);
                 offset += idx_size;

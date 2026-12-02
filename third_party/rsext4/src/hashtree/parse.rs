@@ -44,7 +44,10 @@ impl HashTreeManager {
         if count == 0 || count > limit || limit > index.len() / 8 {
             return Err(HashTreeError::CorruptedHashTree);
         }
-        let mut entries = Vec::with_capacity(count);
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(count)
+            .map_err(|_| HashTreeError::CorruptedHashTree)?;
         for (i, entry) in index[..count * 8].chunks_exact(8).enumerate() {
             let hash = if i == 0 { 0 } else { read_u32_le(&entry[..4]) };
             entries.push(Ext4DxEntry {

@@ -133,7 +133,7 @@ pub fn read_at<B: BlockDevice>(
     let start_lbn = start_off / block_bytes;
     let end_lbn = (end_off - 1) / block_bytes;
 
-    let mut out = Vec::with_capacity(to_read as usize);
+    let mut out = crate::error::try_vec_with_capacity(to_read as usize)?;
     for lbn in start_lbn..=end_lbn {
         let lbn_start = lbn * block_bytes;
         let lbn_end = lbn_start + block_bytes;

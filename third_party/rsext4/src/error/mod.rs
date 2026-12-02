@@ -17,6 +17,20 @@ pub struct Ext4Error {
 pub type EXT4ER = Ext4Error;
 pub type Ext4Result<T> = Result<T, Ext4Error>;
 
+// OuroOS patch: 统一可失败堆分配辅助，避免内部路径在 OOM 或畸形镜像下触发 panic。
+pub(crate) fn try_vec_zeroed(len: usize) -> Ext4Result<alloc::vec::Vec<u8>> {
+    let mut buf = alloc::vec::Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| Ext4Error::no_mem())?;
+    buf.resize(len, 0);
+    Ok(buf)
+}
+
+pub(crate) fn try_vec_with_capacity<T>(cap: usize) -> Ext4Result<alloc::vec::Vec<T>> {
+    let mut buf = alloc::vec::Vec::new();
+    buf.try_reserve_exact(cap).map_err(|_| Ext4Error::no_mem())?;
+    Ok(buf)
+}
+
 impl Ext4Error {
     pub const fn new(code: Errno) -> Self {
         Self {
@@ -72,6 +86,10 @@ impl Ext4Error {
 
     pub const fn no_space() -> Self {
         Self::new(Errno::ENOSPC)
+    }
+
+    pub const fn no_mem() -> Self {
+        Self::new(Errno::ENOMEM)
     }
 
     pub const fn read_only() -> Self {

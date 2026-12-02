@@ -1,7 +1,5 @@
 //! Small utility helpers shared across the filesystem implementation.
 
-use alloc::{vec, vec::*};
-
 use log::debug;
 
 use crate::{ext4::*, superblock::*};
@@ -55,9 +53,8 @@ pub fn need_redundant_backup(gid: u32) -> bool {
         return true;
     }
     let tmp_number = gid as usize;
-    let count: Vec<usize> = vec![3, 5, 7];
-    for gid in count {
-        if is_numbers_power(tmp_number, gid) {
+    for base in [3usize, 5, 7] {
+        if is_numbers_power(tmp_number, base) {
             return true;
         }
     }

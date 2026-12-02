@@ -69,7 +69,10 @@ fn mkdir_internal<B: BlockDevice>(
         ensure_directory(device, fs, &cur_path, uid, gid)?;
     }
 
-    let child = parts.last().unwrap().to_string();
+    let child = parts
+        .last()
+        .ok_or_else(Ext4Error::invalid_input)?
+        .to_string();
     let parent = if parts.len() == 1 {
         "/".to_string()
     } else {

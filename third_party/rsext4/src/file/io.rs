@@ -158,12 +158,14 @@ fn read_symlink_target<B: BlockDevice>(
         for (i, word) in inode.i_block.iter().take(15).enumerate() {
             raw[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
         }
-        return Ok(raw[..size].to_vec());
+        let mut out = try_vec_with_capacity(size)?;
+        out.extend_from_slice(&raw[..size]);
+        return Ok(out);
     }
 
     let block_bytes = BLOCK_SIZE;
     let total_blocks = size.div_ceil(block_bytes);
-    let mut buf = Vec::with_capacity(size);
+    let mut buf = try_vec_with_capacity(size)?;
 
     if inode.have_extend_header_and_use_extend() {
         let blocks = resolve_inode_blocks(fs, device, inode)?;
@@ -256,17 +258,19 @@ fn read_file_follow<B: BlockDevice>(
     let block_bytes = BLOCK_SIZE;
     let total_blocks = size.div_ceil(block_bytes);
 
-    let mut buf = Vec::with_capacity(size);
+    let mut buf = try_vec_with_capacity(size)?;
 
     if inode.have_extend_header_and_use_extend() {
         let blocks = resolve_inode_blocks(fs, device, &mut inode)?;
         for &phys in blocks.values() {
             let cached = fs.datablock_cache.get_or_load(device, phys)?;
             let data = &cached.data[..block_bytes];
-            buf.extend_from_slice(data);
-            if buf.len() >= size {
+            let remain = size.saturating_sub(buf.len());
+            if remain == 0 {
                 break;
             }
+            let take = remain.min(data.len());
+            buf.extend_from_slice(&data[..take]);
         }
     } else {
         for lbn in 0..total_blocks {
@@ -277,7 +281,12 @@ fn read_file_follow<B: BlockDevice>(
 
             let cached = fs.datablock_cache.get_or_load(device, phys)?;
             let data = &cached.data[..block_bytes];
-            buf.extend_from_slice(data);
+            let remain = size.saturating_sub(buf.len());
+            if remain == 0 {
+                break;
+            }
+            let take = remain.min(data.len());
+            buf.extend_from_slice(&data[..take]);
         }
     }
 

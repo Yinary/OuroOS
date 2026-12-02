@@ -59,3 +59,7 @@ Cargo 清单移除了随上游测试程序提供的目标。内核默认启用�
   1. `hashtree/lookup.rs` 与 `loopfile.rs` 在有效单层哈希树目录（`EXT4_INDEX_FL`、`indirect_levels == 0` 且受支持哈希版本）下直接处理 `"."`/`".."` 与哈希冲突续链块（`hash & 1 != 0`），把权威未命中（`HashTreeError::EntryNotFound`）直接返回 `Ok(None)`，消除每次 `ENOENT` 的两次全目录线性扫描、冗余 CRC32C 校验与 `warn!` 刷屏；
   2. `bmalloc/block.rs` 与 `ext4/alloc.rs` 新增字节级快跳只读探查 `find_contiguous_in_slice`，连续块分配先只读探查再修改位图，避免碎片探测把未修改位图块标脏并仅在单块分配失败时记 `warn!`；
   3. `file/io.rs` 与 `cache/data_block.rs` 将连续块读写暂存缓冲上限收紧至 64 KiB（16 块）并改用可失败 `try_reserve_exact`（返回 `ENOMEM`），块对齐整段读取直接经 `read_run` 写入调用方缓冲免去临时分配、清零与二次拷贝，并修复 `write_dirty_runs` 块数上限单位误用问题。
+- 后端审计与容错加固（`fs/rsext4-audit`）：
+  1. 目录完整性：`loopfile.rs` 线性目录扫描与 `dir/read.rs`（`getdents64`）在目录块校验和失败时统一返回 `EUCLEAN` 而非继续解析；`entries/iterator.rs` 校验 `rec_len` 4 字节对齐且不小于 `8 + name_len`；
+  2. 消除用户可达路径的 `unwrap`/`expect`/`unreachable!`：`dir/mkdir.rs`、`extents_tree/insert.rs`、`jbd2/jbd2.rs` 与 `jbd2/jbdstruct.rs` 改用受控错误返回与边界安全解码；
+  3. 统一可失败堆分配：`error/mod.rs` 提供 `try_vec_zeroed`/`try_vec_with_capacity`，收口 `cache/{data_block,bitmap,inode_table}.rs`、`blockdev/traits.rs`、`file/io.rs`、`api/io.rs`、`ext4/alloc.rs`、`extents_tree/parse.rs`、`hashtree/parse.rs` 及 `jbd2/jbd2.rs` 重放连续块缓冲（上限 16 块）的不可失败分配。

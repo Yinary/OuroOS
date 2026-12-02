@@ -27,7 +27,7 @@ pub trait BlockDevice {
         if end > bs {
             return Err(crate::error::Ext4Error::invalid_input());
         }
-        let mut buf = alloc::vec![0u8; bs];
+        let mut buf = crate::error::try_vec_zeroed(bs)?;
         self.read(&mut buf, block_id, 1)?;
         dst.copy_from_slice(&buf[offset..end]);
         Ok(())
@@ -54,7 +54,7 @@ pub trait BlockDevice {
         if offset == 0 && src.len() == bs {
             return self.write(src, block_id, 1);
         }
-        let mut buf = alloc::vec![0u8; bs];
+        let mut buf = crate::error::try_vec_zeroed(bs)?;
         if !zero_rest {
             self.read(&mut buf, block_id, 1)?;
         }
