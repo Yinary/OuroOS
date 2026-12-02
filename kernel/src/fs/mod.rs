@@ -178,12 +178,16 @@ pub fn init() -> Result<(), Errno> {
     ext4::init()
 }
 
-/// 写回 inode 的共享页和 Ext4 卷缓存。
+/// 写回 inode 的共享页和对应卷缓存。
 #[cfg(not(feature = "rsext4-readonly"))]
 pub(crate) fn sync_inode(ino: u32) -> Result<(), Errno> {
     match vfs::classify(ino) {
         vfs::BackendKind::Memfd => cache::sync_inode(ino),
-        vfs::BackendKind::Fat | vfs::BackendKind::ProcFs => Err(Errno::NotSupported),
+        vfs::BackendKind::ProcFs => Err(Errno::NotSupported),
+        vfs::BackendKind::Fat => {
+            cache::sync_inode(ino)?;
+            fat::sync(Some(ino))
+        }
         vfs::BackendKind::Ext2 => {
             cache::sync_inode(ino)?;
             ext2_mount::sync(Some(ino))
@@ -201,6 +205,7 @@ pub(crate) fn sync() -> Result<(), Errno> {
     {
         ext4::sync()?;
         ext2_mount::sync(None)?;
+        fat::sync(None)?;
     }
     Ok(())
 }
@@ -208,6 +213,7 @@ pub(crate) fn sync() -> Result<(), Errno> {
 /// 在任务退出后同步并卸载可写 Ext4 根卷。
 #[cfg(not(feature = "rsext4-readonly"))]
 pub fn shutdown() -> Result<(), Errno> {
+    let _ = fat::sync(None);
     ext2_mount::shutdown()?;
     ext4::unmount()
 }
@@ -250,7 +256,7 @@ pub(crate) fn mount(source: &str, target: &str, kind: &str, flags: usize) -> Res
             ext2_mount::mount(source, &target, disk, start, len, readonly)
         }
         "fat" | "vfat" => {
-            if flags != 0 {
+            if flags & !MS_RDONLY != 0 {
                 return Err(Errno::NotSupported);
             }
             let ino = lookup(target)?;
@@ -261,7 +267,8 @@ pub(crate) fn mount(source: &str, target: &str, kind: &str, flags: usize) -> Res
             if vfs::is_ext2(ino) || contains_mount(target) || vfs::uses_disk(disk) {
                 return Err(Errno::Busy);
             }
-            fat::mount(source, target)
+            let readonly = flags & MS_RDONLY != 0 || cfg!(feature = "rsext4-readonly");
+            fat::mount(source, target, readonly)
         }
         _ => Err(Errno::NoDevice),
     }
@@ -942,16 +949,19 @@ pub(crate) fn check_write_open(ino: u32) -> Result<(), Errno> {
     if ext2_mount::is_handle(ino) && ext2_mount::readonly(ino)? {
         return Err(Errno::ReadOnly);
     }
+    if vfs::is_fat(ino) && fat::readonly(ino)? {
+        return Err(Errno::ReadOnly);
+    }
     Ok(())
 }
 
 /// 查询普通文件、目录或链接的写访问是否受只读卷限制。
 pub(crate) fn check_write_access(ino: u32) -> Result<(), Errno> {
     match vfs::classify(ino) {
-        vfs::BackendKind::Ext2 => check_write_open(ino),
+        vfs::BackendKind::Ext2 | vfs::BackendKind::Fat => check_write_open(ino),
         vfs::BackendKind::ProcFs => Err(Errno::ReadOnly),
         vfs::BackendKind::Ext4 if ext4::is_readonly() => Err(Errno::ReadOnly),
-        vfs::BackendKind::Ext4 | vfs::BackendKind::Fat | vfs::BackendKind::Memfd => Ok(()),
+        vfs::BackendKind::Ext4 | vfs::BackendKind::Memfd => Ok(()),
     }
 }
 
@@ -1043,6 +1053,13 @@ pub(crate) fn rename(
     if metadata::metadata(old)?.dev != metadata::metadata(new)?.dev {
         return Err(Errno::CrossDevice);
     }
+    if vfs::is_fat(old) && vfs::is_fat(new) {
+        if flags & (RENAME_EXCHANGE | RENAME_WHITEOUT) != 0 {
+            return Err(Errno::NotSupported);
+        }
+        fat::rename(old, name, new, target, flags & RENAME_NOREPLACE != 0)?;
+        return Ok(None);
+    }
     if !vfs::is_ext4(old) || !vfs::is_ext4(new) {
         return Err(Errno::NotSupported);
     }
@@ -1129,7 +1146,7 @@ pub(crate) fn read_dir(
     }
     match vfs::classify(ino) {
         vfs::BackendKind::Ext2 => ext2_mount::read_dir(ino, offset, visit),
-        vfs::BackendKind::Fat => Err(Errno::NotSupported),
+        vfs::BackendKind::Fat => fat::read_dir(ino, offset, visit),
         vfs::BackendKind::Ext4 => ext4::read_dir(ino, offset, visit),
         vfs::BackendKind::Memfd | vfs::BackendKind::ProcFs => Err(Errno::NotDir),
     }
@@ -1178,13 +1195,7 @@ pub fn truncate(ino: u32, length: u64) -> Result<(), Errno> {
     }
     let result = match vfs::classify(ino) {
         vfs::BackendKind::Memfd => memfd::truncate(ino, length),
-        vfs::BackendKind::Fat => {
-            if length == 0 {
-                fat::truncate(ino)
-            } else {
-                Err(Errno::NotSupported)
-            }
-        }
+        vfs::BackendKind::Fat => fat::truncate(ino, length),
         vfs::BackendKind::Ext4 => ext4::truncate(ino, length),
         vfs::BackendKind::Ext2 | vfs::BackendKind::ProcFs => Err(Errno::NotSupported),
     };
@@ -1203,7 +1214,11 @@ pub fn truncate(ino: u32, length: u64) -> Result<(), Errno> {
 pub fn sync_mapping(ino: u32, offset: usize, length: usize) -> Result<(), Errno> {
     match vfs::classify(ino) {
         vfs::BackendKind::Memfd => cache::sync_span(ino, offset, length),
-        vfs::BackendKind::Fat | vfs::BackendKind::ProcFs => Err(Errno::NotSupported),
+        vfs::BackendKind::ProcFs => Err(Errno::NotSupported),
+        vfs::BackendKind::Fat => {
+            cache::sync_span(ino, offset, length)?;
+            fat::sync(Some(ino))
+        }
         vfs::BackendKind::Ext2 => {
             cache::sync_span(ino, offset, length)?;
             ext2_mount::sync(Some(ino))
@@ -1472,8 +1487,17 @@ pub fn chmod_by_ino(ino: u32, path: &str, mode: u16) -> Result<(), Errno> {
     Ok(())
 }
 
-/// 删除空目录（rmdir 语义）；FAT/Ext2 未接入目录删除，返回 ENOTSUP。
+/// 删除空目录（rmdir 语义）；Ext2 暂未接入目录删除，返回 ENOTSUP。
 pub fn rmdir(parent: u32, ino: u32, name: &str) -> Result<(), Errno> {
+    if vfs::is_fat(parent) && vfs::is_fat(ino) {
+        fat::rmdir(ino)?;
+        context::detach_directory(ino);
+        if inotify::has_watches() {
+            inotify::notify_dir_child(parent, name, true, inotify::IN_DELETE);
+            inotify::notify_delete_self(ino);
+        }
+        return Ok(());
+    }
     if !vfs::is_ext4(parent) || !vfs::is_ext4(ino) {
         return Err(Errno::NotSupported);
     }
