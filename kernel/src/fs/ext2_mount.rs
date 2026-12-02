@@ -90,6 +90,7 @@ fn error(err: Error) -> Errno {
         Error::Exists => Errno::Exists,
         Error::NotDir => Errno::NotDir,
         Error::IsDir => Errno::IsDir,
+        Error::NotEmpty => Errno::NotEmpty,
         Error::NoSpace => Errno::NoSpace,
         Error::TooManyLinks => Errno::TooManyLinks,
         Error::Range => Errno::Range,
@@ -432,7 +433,7 @@ fn now() -> u32 {
     crate::time::realtime().as_secs().min(i32::MAX as u64) as u32
 }
 
-/// 创建常规文件并返回已分配的 inode 句柄。
+/// 创建常规文件或子目录并返回已分配的 inode 句柄。
 pub(super) fn create(parent: u32, name: &str, mode: u16, owner: (u32, u32)) -> Result<u32, Errno> {
     let mut mounts = MOUNTS.lock();
     let Mounts {
@@ -445,11 +446,146 @@ pub(super) fn create(parent: u32, name: &str, mode: u16, owner: (u32, u32)) -> R
         .find_map(|mount| node_index(mount, parent).ok().map(|index| (mount, index)))
         .ok_or(Errno::NoEntry)?;
     reserve_handle(mount, *next_handle)?;
-    let ino = mount
-        .volume
-        .create(mount.nodes[index].ino, name.as_bytes(), mode, owner, now())
-        .map_err(error)?;
+    let parent_ino = mount.nodes[index].ino;
+    let ino = if mode & 0xf000 == 0x4000 {
+        mount
+            .volume
+            .mkdir(parent_ino, name.as_bytes(), mode, owner, now())
+            .map_err(error)?
+    } else {
+        mount
+            .volume
+            .create(parent_ino, name.as_bytes(), mode, owner, now())
+            .map_err(error)?
+    };
     Ok(insert_node(mount, next_handle, ino))
+}
+
+/// 删除空目录，若目录仍有活跃打开引用则返回 EBUSY。
+pub(super) fn rmdir(parent: u32, ino: u32, name: &str) -> Result<(), Errno> {
+    access(parent, |mount, index| {
+        if mount.volume.readonly() {
+            return Err(Errno::ReadOnly);
+        }
+        let parent_ino = mount.nodes[index].ino;
+        let target_idx = node_index(mount, ino).map_err(|_| Errno::CrossDevice)?;
+        if mount.nodes[target_idx].refs != 0 {
+            return Err(Errno::Busy);
+        }
+        let disk_ino = mount.nodes[target_idx].ino;
+        if mount
+            .volume
+            .lookup(parent_ino, name.as_bytes())
+            .map_err(error)?
+            != disk_ino
+        {
+            return Err(Errno::NoEntry);
+        }
+        mount
+            .volume
+            .rmdir(parent_ino, name.as_bytes(), now())
+            .map_err(error)?;
+        mount.nodes.swap_remove(target_idx);
+        Ok(())
+    })
+}
+
+/// 调整 Ext2 普通文件长度。
+pub(super) fn truncate(ino: u32, length: u64) -> Result<(), Errno> {
+    access(ino, |mount, index| {
+        mount
+            .volume
+            .truncate(mount.nodes[index].ino, length, now())
+            .map_err(error)
+    })
+}
+
+/// 同卷重命名或移动文件/目录（支持 `no_replace`）；若回收了被覆盖的句柄则返回其句柄。
+pub(super) fn rename(
+    old_parent: u32,
+    old_name: &str,
+    new_parent: u32,
+    new_name: &str,
+    no_replace: bool,
+) -> Result<Option<u32>, Errno> {
+    access(old_parent, |mount, old_idx| {
+        if mount.volume.readonly() {
+            return Err(Errno::ReadOnly);
+        }
+        let old_p = mount.nodes[old_idx].ino;
+        let new_idx = node_index(mount, new_parent).map_err(|_| Errno::CrossDevice)?;
+        let new_p = mount.nodes[new_idx].ino;
+        // 若将被覆盖且是末次链接，检查无活跃引用（避免释放正在打开的 inode）。
+        if !no_replace {
+            if let Ok(dst_ino) = mount.volume.lookup(new_p, new_name.as_bytes()) {
+                let is_last = mount
+                    .volume
+                    .metadata(dst_ino)
+                    .map_err(error)
+                    .map(|m| m.mode & 0xf000 == 0x4000 || m.links <= 1)?;
+                if is_last && mount.nodes.iter().any(|n| n.ino == dst_ino && n.refs != 0) {
+                    return Err(Errno::Busy);
+                }
+            }
+        }
+        let reclaimed_disk = mount
+            .volume
+            .rename(
+                old_p,
+                old_name.as_bytes(),
+                new_p,
+                new_name.as_bytes(),
+                no_replace,
+                now(),
+            )
+            .map_err(error)?;
+        let mut reclaimed_handle = None;
+        if let Some(disk_ino) = reclaimed_disk {
+            if let Some(pos) = mount.nodes.iter().position(|n| n.ino == disk_ino) {
+                reclaimed_handle = Some(mount.nodes[pos].handle);
+                mount.nodes.swap_remove(pos);
+            }
+        }
+        Ok(reclaimed_handle)
+    })
+}
+
+/// 修改 Ext2 inode 的权限位。
+pub(super) fn chmod(ino: u32, mode: u16) -> Result<(), Errno> {
+    access(ino, |mount, index| {
+        mount
+            .volume
+            .chmod(mount.nodes[index].ino, mode, now())
+            .map_err(error)
+    })
+}
+
+/// 修改 Ext2 inode 的属主与属组。
+pub(super) fn set_owner(ino: u32, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
+    access(ino, |mount, index| {
+        mount
+            .volume
+            .chown(mount.nodes[index].ino, uid, gid, now())
+            .map_err(error)
+    })
+}
+
+/// 更新 Ext2 inode 的访问与修改时间。
+pub(super) fn update_times(ino: u32, times: [super::TimeUpdate; 2]) -> Result<(), Errno> {
+    let ts_now = now();
+    let convert = |t: super::TimeUpdate| match t {
+        super::TimeUpdate::Set(ts) => Some(ts.sec.clamp(0, i32::MAX as i64) as u32),
+        super::TimeUpdate::Now => Some(ts_now),
+        super::TimeUpdate::Omit => None,
+    };
+    let atime = convert(times[0]);
+    let mtime = convert(times[1]);
+    access(ino, |mount, index| {
+        mount
+            .volume
+            .utimens(mount.nodes[index].ino, atime, mtime, ts_now)
+            .map_err(error)
+    })
 }
 
 /// 从指定偏移写入文件，返回实际写入量。
