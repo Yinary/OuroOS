@@ -124,6 +124,19 @@ enum Action {
     ExitGroup(ExitInfo),
 }
 
+/// 线程级 `restart_syscall(128)` 精确重启上下文（零堆分配，驻留内核栈）。
+#[derive(Clone, Copy)]
+enum RestartBlock {
+    /// 被 `SA_RESTART` 信号打断的 `futex(FUTEX_WAIT / FUTEX_WAIT_BITSET)`，保留原绝对截止时间。
+    FutexWait {
+        uaddr: usize,
+        expected: u32,
+        key: crate::mm::address_space::FutexKey,
+        deadline: Option<core::time::Duration>,
+        bitset: u32,
+    },
+}
+
 /// 用户任务入口：在自己（任务）的内核栈上运行，直到 exit/被杀。
 pub fn user_task_entry() -> ! {
     sched::reap_switched();
@@ -134,6 +147,7 @@ pub fn user_task_entry() -> ! {
     let mut sleep_deadline = None;
     let mut vfork_child: Option<Pid> = None;
     let mut ipc_wait: Option<crate::ipc::IpcWaitState> = None;
+    let mut restart_block: Option<RestartBlock> = None;
     // 循环局部等待状态：sigsuspend 的旧屏蔽集合、sigtimedwait 的等待集与截止。
     let mut sigsuspend_saved: Option<SignalSet> = None;
     let mut timedwait: Option<(SignalSet, core::time::Duration)> = None;
@@ -251,16 +265,15 @@ pub fn user_task_entry() -> ! {
             let user_start = crate::time::monotonic();
             let trap_type = run_user_task(&mut frame);
             kernel_start = crate::time::monotonic();
-            {
+            let user_itimer_refresh = {
+                let user_delta = kernel_start
+                    .saturating_sub(user_start)
+                    .as_nanos()
+                    .min(u64::MAX as u128) as u64;
                 let mut reg = REGISTRY.lock();
                 let sync_ticks = if let Some(rec) = reg.group_mut(pid) {
                     let old_ticks = rec.user_ns / 10_000_000;
-                    rec.user_ns = rec.user_ns.saturating_add(
-                        kernel_start
-                            .saturating_sub(user_start)
-                            .as_nanos()
-                            .min(u64::MAX as u128) as u64,
-                    );
+                    rec.user_ns = rec.user_ns.saturating_add(user_delta);
                     rec.user_ns / 10_000_000 != old_ticks
                 } else {
                     false
@@ -268,6 +281,10 @@ pub fn user_task_entry() -> ! {
                 if sync_ticks {
                     super::proc_sync_stats_holding(&reg, pid);
                 }
+                super::account_cpu_itimers(&mut reg, pid, user_delta, 0)
+            };
+            if user_itimer_refresh {
+                sched::refresh_timer_deadline();
             }
             match trap_type {
                 TrapType::SysCall => {
@@ -276,6 +293,10 @@ pub fn user_task_entry() -> ! {
                         // 文件/磁盘/网络/内存映射类调用经 ProcessLease 在 REGISTRY 锁外执行；
                         // 仅纯内存信号/元信息与 read(signalfd) 在短 REGISTRY 锁内分发。
                         let syscall_nr = frame[TrapFrameArgs::SYSCALL];
+                        if syscall_nr != sysnr::RESTART_SYSCALL && syscall_nr != sysnr::RT_SIGRETURN
+                        {
+                            restart_block = None;
+                        }
                         let sync_stats = matches!(
                             syscall_nr,
                             sysnr::BRK
@@ -358,12 +379,16 @@ pub fn user_task_entry() -> ! {
                                     &mut timedwait,
                                     &mut vfork_child,
                                     &mut ipc_wait,
+                                    &mut restart_block,
                                     &mut wait_uncompleted,
                                 ),
                                 Flow::Wait(reason) => ProcessResult::Wait(reason),
                                 Flow::SigReturn => ProcessResult::Restored,
                                 _ => ProcessResult::Done,
                             };
+                            if matches!(outcome, ProcessResult::Replaced) {
+                                restart_block = None;
+                            }
                             if matches!(outcome, ProcessResult::Done) {
                                 frame.syscall_ok();
                             }
@@ -546,7 +571,7 @@ pub fn user_task_entry() -> ! {
                 }
         };
 
-        {
+        let sys_itimer_refresh = {
             let spent = crate::time::monotonic()
                 .saturating_sub(kernel_start)
                 .as_nanos()
@@ -562,6 +587,10 @@ pub fn user_task_entry() -> ! {
             if sync_ticks {
                 super::proc_sync_stats_holding(&reg, pid);
             }
+            super::account_cpu_itimers(&mut reg, pid, 0, spent)
+        };
+        if sys_itimer_refresh {
+            sched::refresh_timer_deadline();
         }
         // 借用已结束，在此做调度决策
         match action {
@@ -579,10 +608,17 @@ pub fn user_task_entry() -> ! {
                         &mut sleep_deadline,
                         &mut timedwait,
                         &mut ipc_wait,
+                        &mut restart_block,
                         allow_park,
                     );
                     match outcome {
                         ParkOutcome::Parked => allow_park = false,
+                        ParkOutcome::Restart => {
+                            // 已装入 restart_block 并把 SYSCALL 改写为 RESTART_SYSCALL(128)，
+                            // 保留 syscall PC，待信号 handler 执行完 rt_sigreturn 后精确重启。
+                            wait_uncompleted = false;
+                            break;
+                        }
                         ParkOutcome::Incomplete if matches!(reason, WaitReason::Futex { .. }) => {
                             if allow_park {
                                 // 入队前丢弃了默认忽略的信号，沿用原截止时间。
@@ -672,6 +708,8 @@ enum ParkOutcome {
     Parked,
     /// 未挂起，syscall 未完成（快路径丢弃/重启臂，PC 停在 ecall）。
     Incomplete,
+    /// 已装入 `RestartBlock` 并将 syscall 号改写为 `RESTART_SYSCALL(128)`，PC 停在 ecall。
+    Restart,
     /// syscall 已完成（EINTR/TwHit 等完成臂，PC 已推进）。
     Completed,
 }
@@ -695,6 +733,7 @@ enum ParkPeek {
 /// park 信号决策：等待集内信号直接完成，用户 handler 不消费并留给
 /// 循环顶检查点，DFL/IGN 消费后终止或丢弃。
 /// `allow_park` 控制是否落睡；返回 [`ParkOutcome`] 供调用方维护完成状态。
+#[allow(clippy::too_many_arguments)]
 fn park_check_signals(
     pid: Pid,
     reason: WaitReason,
@@ -702,6 +741,7 @@ fn park_check_signals(
     sleep_deadline: &mut Option<core::time::Duration>,
     timedwait: &mut Option<(SignalSet, core::time::Duration)>,
     ipc_wait: &mut Option<crate::ipc::IpcWaitState>,
+    restart_block: &mut Option<RestartBlock>,
     allow_park: bool,
 ) -> ParkOutcome {
     // sigtimedwait 的等待集；Some 即本次挂起属于 rt_sigtimedwait。
@@ -851,9 +891,30 @@ fn park_check_signals(
             {
                 ParkOutcome::Incomplete
             }
+            // SA_RESTART 下的 futex 等待走 ERESTART_RESTARTBLOCK：保存原绝对截止时间并改写为
+            // restart_syscall(128)，待 handler 执行 rt_sigreturn 后精确续等。
+            WaitReason::Futex {
+                key,
+                deadline,
+                bitset,
+            } if d.flags & SA_RESTART != 0 => {
+                if restart_block.is_none() {
+                    let args = frame.args();
+                    *restart_block = Some(RestartBlock::FutexWait {
+                        uaddr: args[0],
+                        expected: args[2] as u32,
+                        key,
+                        deadline,
+                        bitset,
+                    });
+                }
+                frame[TrapFrameArgs::SYSCALL] = sysnr::RESTART_SYSCALL;
+                ParkOutcome::Restart
+            }
             // 其余：完成 syscall 返回 -EINTR；信号留给循环顶检查点。
             _ => {
                 *sleep_deadline = None;
+                *restart_block = None;
                 if let Some(w) = ipc_wait.take() {
                     if w.is_sem {
                         crate::ipc::sem::clear_waiter(pid);
@@ -898,11 +959,56 @@ fn process_call(
     timedwait: &mut Option<(SignalSet, core::time::Duration)>,
     vfork_child: &mut Option<Pid>,
     ipc_wait: &mut Option<crate::ipc::IpcWaitState>,
+    restart_block: &mut Option<RestartBlock>,
     wait_uncompleted: &mut bool,
 ) -> ProcessResult {
     let args = frame.args();
     let nr = frame[TrapFrameArgs::SYSCALL];
     let result: Result<usize, Errno> = match nr {
+        sysnr::RESTART_SYSCALL => {
+            // restart_syscall(128)：消费已装入的 RestartBlock 精确重启；
+            // 无活动重启块（用户直接调用）按 Linux do_no_restart_syscall 返回 -EINTR。
+            match restart_block.take() {
+                None => Err(Errno::Interrupted),
+                Some(
+                    block @ RestartBlock::FutexWait {
+                        uaddr,
+                        expected,
+                        key,
+                        deadline,
+                        bitset,
+                    },
+                ) => {
+                    let word = {
+                        let reg = REGISTRY.lock();
+                        reg.group(parent)
+                            .and_then(|r| r.space.as_ref())
+                            .ok_or(Errno::NoProcess)
+                            .and_then(|s| {
+                                let mut bytes = [0u8; 4];
+                                user_access::copy_from_user(s.as_space(), uaddr, &mut bytes)
+                                    .map_err(|_| Errno::Fault)?;
+                                Ok(u32::from_ne_bytes(bytes))
+                            })
+                    };
+                    match word {
+                        Err(e) => Err(e),
+                        Ok(cur) if cur != expected => Err(Errno::Again),
+                        Ok(_) if deadline.is_some_and(|d| crate::time::monotonic() >= d) => {
+                            Err(Errno::TimedOut)
+                        }
+                        Ok(_) => {
+                            *restart_block = Some(block);
+                            return ProcessResult::Wait(WaitReason::Futex {
+                                key,
+                                deadline,
+                                bitset,
+                            });
+                        }
+                    }
+                }
+            }
+        }
         sysnr::RT_SIGSUSPEND => {
             // rt_sigsuspend(2)：换入新屏蔽集合，睡到出现有后果的信号；
             // handler/DFL-Term/Core 以 -EINTR 完成并留给检查点处置。
@@ -1203,12 +1309,10 @@ fn process_call(
             }
         }
         sysnr::GETITIMER => {
-            // getitimer(2)：查询 ITIMER_REAL 当前剩余时间与周期。
+            // getitimer(2)：查询 ITIMER_REAL(0) / ITIMER_VIRTUAL(1) / ITIMER_PROF(2) 剩余时间与周期。
             let which = args[0] as u32 as i32;
             if !(0..=2).contains(&which) {
                 Err(Errno::Invalid)
-            } else if which != 0 {
-                Err(Errno::NotSupported)
             } else if args[1] == 0 {
                 Err(Errno::Fault)
             } else {
@@ -1217,15 +1321,7 @@ fn process_call(
                 rec.and_then(|r| {
                     let space = r.space.as_ref().ok_or(Errno::Invalid)?.as_space();
                     let now = crate::time::monotonic();
-                    let mut raw = [0u8; 32];
-                    if let Some((deadline, interval)) = r.itimer_real {
-                        let rem = deadline.saturating_sub(now);
-                        raw[0..8].copy_from_slice(&(interval.as_secs() as i64).to_ne_bytes());
-                        raw[8..16]
-                            .copy_from_slice(&(interval.subsec_micros() as i64).to_ne_bytes());
-                        raw[16..24].copy_from_slice(&(rem.as_secs() as i64).to_ne_bytes());
-                        raw[24..32].copy_from_slice(&(rem.subsec_micros() as i64).to_ne_bytes());
-                    }
+                    let raw = encode_itimer_slot(r, which, now);
                     crate::mm::user_access::copy_to_user(space, args[1], &raw)
                         .map(|()| 0)
                         .map_err(|_| Errno::Fault)
@@ -1233,12 +1329,11 @@ fn process_call(
             }
         }
         sysnr::SETITIMER => {
-            // setitimer(2)：设置或关闭 ITIMER_REAL，到期产生 SIGALRM。
+            // setitimer(2)：设置或关闭 ITIMER_REAL(0) / ITIMER_VIRTUAL(1) / ITIMER_PROF(2)，
+            // 到期分别产生 SIGALRM / SIGVTALRM / SIGPROF。
             let which = args[0] as u32 as i32;
             let res = if !(0..=2).contains(&which) {
                 Err(Errno::Invalid)
-            } else if which != 0 {
-                Err(Errno::NotSupported)
             } else if args[1] == 0 {
                 Err(Errno::Fault)
             } else {
@@ -1273,21 +1368,7 @@ fn process_call(
                             }
                             let now = crate::time::monotonic();
                             if args[2] != 0 {
-                                let mut old_raw = [0u8; 32];
-                                if let Some((deadline, interval)) = reg.records[idx].itimer_real {
-                                    let rem = deadline.saturating_sub(now);
-                                    old_raw[0..8].copy_from_slice(
-                                        &(interval.as_secs() as i64).to_ne_bytes(),
-                                    );
-                                    old_raw[8..16].copy_from_slice(
-                                        &(interval.subsec_micros() as i64).to_ne_bytes(),
-                                    );
-                                    old_raw[16..24]
-                                        .copy_from_slice(&(rem.as_secs() as i64).to_ne_bytes());
-                                    old_raw[24..32].copy_from_slice(
-                                        &(rem.subsec_micros() as i64).to_ne_bytes(),
-                                    );
-                                }
+                                let old_raw = encode_itimer_slot(&reg.records[idx], which, now);
                                 crate::mm::user_access::copy_to_user(space, args[2], &old_raw)
                                     .map_err(|_| Errno::Fault)?;
                             }
@@ -1295,11 +1376,35 @@ fn process_call(
                                 core::time::Duration::new(val_sec as u64, (val_usec as u32) * 1000);
                             let interval =
                                 core::time::Duration::new(int_sec as u64, (int_usec as u32) * 1000);
-                            reg.records[idx].itimer_real = if val.is_zero() {
-                                None
-                            } else {
-                                Some((now.saturating_add(val), interval))
-                            };
+                            match which {
+                                0 => {
+                                    reg.records[idx].itimer_real = if val.is_zero() {
+                                        None
+                                    } else {
+                                        Some((now.saturating_add(val), interval))
+                                    };
+                                }
+                                1 => {
+                                    reg.records[idx].itimer_virtual = if val.is_zero() {
+                                        None
+                                    } else {
+                                        Some((
+                                            val.as_nanos().min(u64::MAX as u128) as u64,
+                                            interval.as_nanos().min(u64::MAX as u128) as u64,
+                                        ))
+                                    };
+                                }
+                                _ => {
+                                    reg.records[idx].itimer_prof = if val.is_zero() {
+                                        None
+                                    } else {
+                                        Some((
+                                            val.as_nanos().min(u64::MAX as u128) as u64,
+                                            interval.as_nanos().min(u64::MAX as u128) as u64,
+                                        ))
+                                    };
+                                }
+                            }
                             super::recompute_next_itimer(&reg);
                             Ok(0)
                         })();
@@ -2433,6 +2538,37 @@ fn write_uinfo(parent: Pid, uinfo: usize, sig: u8, slot: &SigInfoSlot) -> Result
 
 /// 解析 rt_sigtimedwait 的相对超时（timespec 16 字节；NULL 表示永等）。
 /// 校验规则同 nanosleep。
+/// 按 `struct itimerval` 布局（32 字节小端：`it_interval` + `it_value`）编码三类间隔定时器。
+/// 非零不足 1 µs 的剩余时间向上取整为 1 µs，避免已装表定时器被误报为 `{0, 0}`。
+fn encode_itimer_slot(
+    rec: &super::ProcessRecord,
+    which: i32,
+    now: core::time::Duration,
+) -> [u8; 32] {
+    let mut raw = [0u8; 32];
+    let pair = match which {
+        0 => rec.itimer_real.map(|(deadline, interval)| {
+            let rem_ns = deadline
+                .saturating_sub(now)
+                .as_nanos()
+                .min(u64::MAX as u128) as u64;
+            let int_ns = interval.as_nanos().min(u64::MAX as u128) as u64;
+            (rem_ns, int_ns)
+        }),
+        1 => rec.itimer_virtual,
+        _ => rec.itimer_prof,
+    };
+    if let Some((rem_ns, int_ns)) = pair {
+        let int_us = int_ns / 1000;
+        let rem_us = if rem_ns > 0 { rem_ns.div_ceil(1000) } else { 0 };
+        raw[0..8].copy_from_slice(&((int_us / 1_000_000) as i64).to_ne_bytes());
+        raw[8..16].copy_from_slice(&((int_us % 1_000_000) as i64).to_ne_bytes());
+        raw[16..24].copy_from_slice(&((rem_us / 1_000_000) as i64).to_ne_bytes());
+        raw[24..32].copy_from_slice(&((rem_us % 1_000_000) as i64).to_ne_bytes());
+    }
+    raw
+}
+
 fn timedwait_deadline(parent: Pid, ts_ptr: usize) -> Result<core::time::Duration, Errno> {
     if ts_ptr == 0 {
         return Ok(core::time::Duration::MAX);
