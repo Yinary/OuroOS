@@ -535,6 +535,7 @@ IGN 或 DFL 且默认动作属 Ign/Cont 静默丢弃。同步（硬件）信号�
 | 任意长度截断 | truncate/ftruncate 与 O_TRUNC 共用 inode 接口；Ext4 稀疏扩展不按逻辑长度分配块，缩短处理尾块及预分配回收；映射、后端及权限边界见 §4 |
 | 定位与向量 I/O | 普通与定位读写共用搬运流程，iovec 先复制到内核；已有进展时返回短传输，支持范围见 §4 |
 | 共享页初始化失败处理 | 分配或填页失败不触发未初始化数据写回，已登记的 inode 引用由页生命周期持有 |
+| Ext4 落盘扩展属性 | Ext4 inode 扩展属性持久化至标准外部 xattr 块（`i_file_acl`、`EXT4_XATTR_MAGIC`、条目/块哈希与 crc32c 元数据校验和、共享块写时复制、日志提交），截断/重命名替换/删除回收正确维护 `i_blocks` 并释放 xattr 块；`FS_IMMUTABLE_FL`/`FS_APPEND_FL` 持久化至盘上 `i_flags`；非 Ext4 节点（如 memfd）沿用内存索引 |
 | Ext4 日志同步 | 接入有日志卷的正常挂载、显式同步与卸载；JBD2 提交按盘上特性写 v3 tag（16 字节、64bit 块号、逐块 crc32c(uuid_seed + be32(seq) + 载荷)，首 tag 后 journal UUID、后续 SAME_UUID），描述符块尾与 commit 块整体校验；目录块修改统一经 `modify_via_journal`/`flush_via_journal` 入
   同一 JBD2 事务（插入/删除/重命名/新目录块全覆盖，cache 只持干净副本，
   提交所有权单一化）；commit 块落盘前先

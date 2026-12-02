@@ -369,6 +369,8 @@ fn error(err: Ext4Error) -> Errno {
         Ext4Errno::ENAMETOOLONG => Errno::NameTooLong,
         Ext4Errno::EFBIG => Errno::FileTooBig,
         Ext4Errno::EROFS => Errno::ReadOnly,
+        Ext4Errno::ERANGE => Errno::Range,
+        Ext4Errno::ENODATA => Errno::NoData,
         Ext4Errno::EOPNOTSUPP => Errno::NotSupported,
         _ => Errno::Io,
     }
@@ -1016,6 +1018,58 @@ fn reclaim_unlinked(v: &mut Volume, ino: u32) -> Ext4Result<()> {
         v.failed = true;
     }
     result
+}
+
+/// 读取 Ext4 inode 的落盘扩展属性值。
+pub(super) fn xattr_get(ino: u32, name: &str) -> Result<Vec<u8>, Errno> {
+    access(|v| rsext4::xattr::get_xattr(&mut v.device, &mut v.fs, InodeNumber::new(ino)?, name))
+}
+
+/// 写入或替换 Ext4 inode 的落盘扩展属性。
+pub(super) fn xattr_set(ino: u32, name: &str, value: &[u8], flags: u32) -> Result<(), Errno> {
+    if !is_writable() {
+        return Err(Errno::ReadOnly);
+    }
+    access(|v| {
+        rsext4::xattr::set_xattr(
+            &mut v.device,
+            &mut v.fs,
+            InodeNumber::new(ino)?,
+            name,
+            value,
+            flags,
+        )
+    })
+}
+
+/// 列出 Ext4 inode 的全部落盘扩展属性名。
+pub(super) fn xattr_list(ino: u32) -> Result<Vec<String>, Errno> {
+    access(|v| rsext4::xattr::list_xattr(&mut v.device, &mut v.fs, InodeNumber::new(ino)?))
+}
+
+/// 删除 Ext4 inode 的指定落盘扩展属性。
+pub(super) fn xattr_remove(ino: u32, name: &str) -> Result<(), Errno> {
+    if !is_writable() {
+        return Err(Errno::ReadOnly);
+    }
+    access(|v| rsext4::xattr::remove_xattr(&mut v.device, &mut v.fs, InodeNumber::new(ino)?, name))
+}
+
+/// 读取 Ext4 inode 落盘的用户标志位（`FS_IMMUTABLE_FL | FS_APPEND_FL`）。
+pub(super) fn get_inode_user_flags(ino: u32) -> Result<u32, Errno> {
+    access(|v| {
+        rsext4::xattr::get_inode_user_flags(&mut v.device, &mut v.fs, InodeNumber::new(ino)?)
+    })
+}
+
+/// 持久化更新 Ext4 inode 的用户标志位（`FS_IMMUTABLE_FL | FS_APPEND_FL`）。
+pub(super) fn set_inode_user_flags(ino: u32, flags: u32) -> Result<(), Errno> {
+    if !is_writable() {
+        return Err(Errno::ReadOnly);
+    }
+    access(|v| {
+        rsext4::xattr::set_inode_user_flags(&mut v.device, &mut v.fs, InodeNumber::new(ino)?, flags)
+    })
 }
 
 /// 持有打开文件或共享映射的 inode 引用。

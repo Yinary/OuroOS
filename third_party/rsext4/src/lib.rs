@@ -64,3 +64,4 @@ pub mod loopfile;
 pub mod metadata;
 pub mod superblock;
 pub mod tool;
+pub mod xattr;

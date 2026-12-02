@@ -37,27 +37,48 @@ static XATTRS: Mutex<BTreeMap<u32, BTreeMap<String, Vec<u8>>>> = Mutex::new(BTre
 /// 全局 inode 文件标志表（FS_IOC_GETFLAGS / FS_IOC_SETFLAGS）。
 static INODE_FLAGS: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
 
-/// 读取指定 inode 的 FS_IOC_GETFLAGS 标志位；未设置时零锁返回 0。
+/// 判断 inode 是否属于已挂载的 Ext4 根卷（使用落盘外部 xattr 块与 `i_flags`）。
+#[inline]
+fn is_ext4_ino(ino: u32) -> bool {
+    ino != 0
+        && ino & super::FAT_INODE == 0
+        && !super::ext2_mount::is_handle(ino)
+        && !super::memfd::is_memfd_ino(ino)
+        && !super::procfs::is_virtual_ino(ino)
+        && super::ext4::mounted()
+}
+
+/// 读取指定 inode 的 FS_IOC_GETFLAGS 标志位；Ext4 inode 优先读取落盘 `i_flags`。
 #[inline]
 pub fn get_inode_flags(ino: u32) -> u32 {
+    if is_ext4_ino(ino) {
+        if let Ok(flags) = super::ext4::get_inode_user_flags(ino) {
+            return flags;
+        }
+    }
     if !HAS_INODE_FLAGS.load(Ordering::Acquire) {
         return 0;
     }
     INODE_FLAGS.lock().get(&ino).copied().unwrap_or(0)
 }
 
-/// 更新指定 inode 的 FS_IOC_SETFLAGS 标志位（仅保留常见有效位）。
-pub fn set_inode_flags(ino: u32, flags: u32) {
+/// 更新指定 inode 的 FS_IOC_SETFLAGS 标志位；Ext4 inode 持久化写入 `i_flags`。
+pub fn set_inode_flags(ino: u32, flags: u32) -> Result<(), Errno> {
+    let masked = flags & (FS_IMMUTABLE_FL | FS_APPEND_FL);
+    if is_ext4_ino(ino) {
+        return super::ext4::set_inode_user_flags(ino, masked);
+    }
     let mut table = INODE_FLAGS.lock();
-    if flags == 0 {
+    if masked == 0 {
         table.remove(&ino);
         if table.is_empty() {
             HAS_INODE_FLAGS.store(false, Ordering::Release);
         }
     } else {
-        table.insert(ino, flags);
+        table.insert(ino, masked);
         HAS_INODE_FLAGS.store(true, Ordering::Release);
     }
+    Ok(())
 }
 
 /// 扩展属性命名空间分类。
@@ -121,10 +142,13 @@ pub fn purge_inode(ino: u32) {
     }
 }
 
-/// 设置或替换指定 inode 的扩展属性。
+/// 设置或替换指定 inode 的扩展属性（Ext4 走落盘 xattr 块，其余走内存表）。
 pub fn set(ino: u32, name: &str, value: &[u8], flags: u32) -> Result<(), Errno> {
     if flags & !(XATTR_CREATE | XATTR_REPLACE) != 0 {
         return Err(Errno::Invalid);
+    }
+    if is_ext4_ino(ino) {
+        return super::ext4::xattr_set(ino, name, value, flags);
     }
     let mut table = XATTRS.lock();
     let exists = table
@@ -164,6 +188,18 @@ pub fn get(
     size: usize,
     deliver: impl FnOnce(&[u8]) -> Result<(), Errno>,
 ) -> Result<usize, Errno> {
+    if is_ext4_ino(ino) {
+        let val = super::ext4::xattr_get(ino, name)?;
+        let len = val.len();
+        if size == 0 {
+            return Ok(len);
+        }
+        if size < len {
+            return Err(Errno::Range);
+        }
+        deliver(&val)?;
+        return Ok(len);
+    }
     if !HAS_XATTR.load(Ordering::Acquire) {
         return Err(Errno::NoData);
     }
@@ -207,6 +243,34 @@ pub fn list(
     show_trusted: bool,
     deliver: impl FnOnce(&[u8]) -> Result<(), Errno>,
 ) -> Result<usize, Errno> {
+    if is_ext4_ino(ino) {
+        let names = super::ext4::xattr_list(ino)?;
+        let mut total = 0usize;
+        for name in &names {
+            if !show_trusted && name.starts_with("trusted.") {
+                continue;
+            }
+            total = total.saturating_add(name.len() + 1);
+        }
+        if size == 0 || total == 0 {
+            return Ok(total);
+        }
+        let cap = size.min(XATTR_LIST_MAX);
+        if cap < total {
+            return Err(Errno::Range);
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(total).map_err(|_| Errno::NoMem)?;
+        for name in &names {
+            if !show_trusted && name.starts_with("trusted.") {
+                continue;
+            }
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+        }
+        deliver(&out)?;
+        return Ok(total);
+    }
     if !HAS_XATTR.load(Ordering::Acquire) {
         return Ok(0);
     }
@@ -266,6 +330,9 @@ pub fn list(
 
 /// 删除指定 inode 的扩展属性；不存在返回 ENODATA。
 pub fn remove(ino: u32, name: &str) -> Result<(), Errno> {
+    if is_ext4_ino(ino) {
+        return super::ext4::xattr_remove(ino, name);
+    }
     if !HAS_XATTR.load(Ordering::Acquire) {
         return Err(Errno::NoData);
     }

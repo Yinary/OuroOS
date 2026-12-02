@@ -51,6 +51,10 @@ pub fn free_inode<B: BlockDevice>(
         fs.free_block(block_dev, blk)?;
     }
 
+    // OuroOS patch: release external xattr block (refcount decrement / free).
+    let mut updated_inode = updated_inode;
+    crate::xattr::release_inode_xattr_block(fs, block_dev, &mut updated_inode)?;
+
     *inode = updated_inode;
     inode.i_links_count = 0;
     inode.i_block = [0; 15];
@@ -58,6 +62,8 @@ pub fn free_inode<B: BlockDevice>(
     inode.l_i_blocks_high = 0;
     inode.i_size_lo = 0;
     inode.i_size_high = 0;
+    inode.i_file_acl_lo = 0;
+    inode.l_i_file_acl_high = 0;
     fs.finalize_inode_update(
         block_dev,
         inode_num,
@@ -108,9 +114,14 @@ pub fn unlink_file_entry<B: BlockDevice>(
         .i_links_count
         .checked_sub(1)
         .ok_or_else(Ext4Error::corrupted)?;
+    let xattr_sectors = if inode.file_acl() == 0 {
+        0
+    } else {
+        (BLOCK_SIZE / 512) as u64
+    };
     if links == 0
-        && (inode.file_acl() != 0
-            || (inode.blocks_count() != 0 && !inode.have_extend_header_and_use_extend()))
+        && inode.blocks_count() > xattr_sectors
+        && !inode.have_extend_header_and_use_extend()
     {
         return Err(Ext4Error::unsupported());
     }
