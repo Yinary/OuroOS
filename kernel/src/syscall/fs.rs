@@ -137,7 +137,7 @@ pub fn dispatch(
         sysnr::FCHMODAT => fchmodat(ctx, space, a, credentials),
         sysnr::MKNODAT => mknodat(ctx, space, a, credentials),
         sysnr::FACCESSAT2 => access_check_common(ctx, space, a, a[3] as u32, credentials),
-        sysnr::IOCTL => ioctl(ctx, space, a),
+        sysnr::IOCTL => ioctl(ctx, space, a, tgid),
 
         sysnr::UMOUNT2 => {
             if a[1] != 0 {
@@ -2305,9 +2305,14 @@ fn mknodat(
         Err(e) => Err(e),
     }
 }
-/// ioctl(2)：转发到 FD 层按设备类型分派（见 Context::ioctl）。
-fn ioctl(ctx: &Context, space: &UserAddressSpace, a: [usize; 6]) -> Result<usize, Errno> {
-    ctx.ioctl(a[0], a[1], a[2], space)
+/// ioctl(2)：转发到 FD 层按通用/终端/设备类型分派（见 Context::ioctl）。
+fn ioctl(
+    ctx: &mut Context,
+    space: &UserAddressSpace,
+    a: [usize; 6],
+    tgid: u32,
+) -> Result<usize, Errno> {
+    ctx.ioctl(a[0] as u32 as usize, a[1], a[2], tgid, space)
 }
 
 /// Linux sendfile(2)：在两个文件描述符间直接搬运字节，支持可选 offset 指针与阻塞写端。

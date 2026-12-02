@@ -144,6 +144,117 @@ struct FifoEntry {
 /// 锁序约定：始终先锁 FIFOS 再锁单条 Pipe，严禁反向加锁。
 static FIFOS: Mutex<Vec<FifoEntry>> = Mutex::new(Vec::new());
 
+/// 控制台终端（fd 0/1/2）共享状态：按 asm-generic termios/termios2/winsize
+/// 布局保存行规程参数、窗口尺寸与前台进程组号。
+struct ConsoleTty {
+    c_iflag: u32,
+    c_oflag: u32,
+    c_cflag: u32,
+    c_lflag: u32,
+    c_line: u8,
+    c_cc: [u8; 19],
+    c_ispeed: u32,
+    c_ospeed: u32,
+    ws_row: u16,
+    ws_col: u16,
+    ws_xpixel: u16,
+    ws_ypixel: u16,
+    fg_pgrp: i32,
+}
+
+impl ConsoleTty {
+    const fn new() -> Self {
+        let mut c_cc = [0u8; 19];
+        c_cc[0] = 3; // VINTR: ^C
+        c_cc[1] = 28; // VQUIT: ^\
+        c_cc[2] = 127; // VERASE: DEL
+        c_cc[3] = 21; // VKILL: ^U
+        c_cc[4] = 4; // VEOF: ^D
+        c_cc[5] = 0; // VTIME
+        c_cc[6] = 1; // VMIN
+        c_cc[8] = 17; // VSTART: ^Q
+        c_cc[9] = 19; // VSTOP: ^S
+        c_cc[10] = 26; // VSUSP: ^Z
+        c_cc[12] = 18; // VREPRINT: ^R
+        c_cc[13] = 15; // VDISCARD: ^O
+        c_cc[14] = 23; // VWERASE: ^W
+        c_cc[15] = 22; // VLNEXT: ^V
+        Self {
+            // ICRNL | IXON
+            c_iflag: 0x0100 | 0x0400,
+            // OPOST | ONLCR
+            c_oflag: 0x0001 | 0x0004,
+            // B38400 | CS8 | CREAD
+            c_cflag: 0x000f | 0x0030 | 0x0080,
+            // ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN
+            c_lflag: 0x0001 | 0x0002 | 0x0008 | 0x0010 | 0x0020 | 0x0200 | 0x0800 | 0x8000,
+            c_line: 0,
+            c_cc,
+            c_ispeed: 38400,
+            c_ospeed: 38400,
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+            fg_pgrp: 0,
+        }
+    }
+
+    fn encode_termios(&self) -> [u8; 36] {
+        let mut out = [0u8; 36];
+        out[0..4].copy_from_slice(&self.c_iflag.to_ne_bytes());
+        out[4..8].copy_from_slice(&self.c_oflag.to_ne_bytes());
+        out[8..12].copy_from_slice(&self.c_cflag.to_ne_bytes());
+        out[12..16].copy_from_slice(&self.c_lflag.to_ne_bytes());
+        out[16] = self.c_line;
+        out[17..36].copy_from_slice(&self.c_cc);
+        out
+    }
+
+    fn apply_termios(&mut self, raw: &[u8; 36]) {
+        self.c_iflag = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        self.c_oflag = u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        self.c_cflag = u32::from_ne_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        self.c_lflag = u32::from_ne_bytes([raw[12], raw[13], raw[14], raw[15]]);
+        self.c_line = raw[16];
+        self.c_cc.copy_from_slice(&raw[17..36]);
+    }
+
+    fn encode_termios2(&self) -> [u8; 44] {
+        let mut out = [0u8; 44];
+        out[0..36].copy_from_slice(&self.encode_termios());
+        out[36..40].copy_from_slice(&self.c_ispeed.to_ne_bytes());
+        out[40..44].copy_from_slice(&self.c_ospeed.to_ne_bytes());
+        out
+    }
+
+    fn apply_termios2(&mut self, raw: &[u8; 44]) {
+        let mut base = [0u8; 36];
+        base.copy_from_slice(&raw[0..36]);
+        self.apply_termios(&base);
+        self.c_ispeed = u32::from_ne_bytes([raw[36], raw[37], raw[38], raw[39]]);
+        self.c_ospeed = u32::from_ne_bytes([raw[40], raw[41], raw[42], raw[43]]);
+    }
+
+    fn encode_winsize(&self) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        out[0..2].copy_from_slice(&self.ws_row.to_ne_bytes());
+        out[2..4].copy_from_slice(&self.ws_col.to_ne_bytes());
+        out[4..6].copy_from_slice(&self.ws_xpixel.to_ne_bytes());
+        out[6..8].copy_from_slice(&self.ws_ypixel.to_ne_bytes());
+        out
+    }
+
+    fn apply_winsize(&mut self, raw: &[u8; 8]) {
+        self.ws_row = u16::from_ne_bytes([raw[0], raw[1]]);
+        self.ws_col = u16::from_ne_bytes([raw[2], raw[3]]);
+        self.ws_xpixel = u16::from_ne_bytes([raw[4], raw[5]]);
+        self.ws_ypixel = u16::from_ne_bytes([raw[6], raw[7]]);
+    }
+}
+
+static CONSOLE_TTY: Mutex<ConsoleTty> = Mutex::new(ConsoleTty::new());
+
 const PIPE_MAX_SIZE: usize = 1024 * 1024;
 enum Kind {
     Input,
@@ -1513,34 +1624,162 @@ impl Context {
         super::chmod_apply(path.as_str(), ino, mode, credentials)
     }
 
-    /// ioctl(2) 的设备分派：当前仅 RTC 设备支持 RTC_RD_TIME（读硬件
-    /// 墙上时钟，按 linux/rtc.h 的 struct rtc_time 九个 int 拷贝到用户
-    /// 缓冲）；其余命令与设备一律 ENOTTY，不假装成功。
+    /// ioctl(2) 的设备与通用文件描述符分派：
+    /// - 通用 VFS 命令：`FIOCLEX`/`FIONCLEX`、`FIONBIO`、`FIONREAD`
+    /// - 控制台终端（`Kind::Input | Kind::Output`）：`TCGETS`/`TCSETS*`/`TCGETS2`/`TCSETS*2`、
+    ///   `TIOCGWINSZ`/`TIOCSWINSZ`、`TIOCGPGRP`/`TIOCSPGRP`、`TCSBRK`/`TCFLSH`
+    /// - 设备/文件系统命令：`RTC_RD_TIME`、`BLKGETSIZE64`、`FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS`
+    ///
+    /// 其余命令与设备一律返回 ENOTTY（O_PATH 一律返回 EBADF），不假装成功。
     pub(crate) fn ioctl(
-        &self,
+        &mut self,
         fd: usize,
         cmd: usize,
         arg: usize,
+        tgid: u32,
         space: &crate::mm::address_space::UserAddressSpace,
     ) -> Result<usize, Errno> {
+        // asm-generic 通用/终端 ioctl 编码（截断为 32 位 unsigned int 后比较）
+        const TCGETS: usize = 0x5401;
+        const TCSETS: usize = 0x5402;
+        const TCSETSW: usize = 0x5403;
+        const TCSETSF: usize = 0x5404;
+        const TCSBRK: usize = 0x5409;
+        const TCFLSH: usize = 0x540B;
+        const TIOCGPGRP: usize = 0x540F;
+        const TIOCSPGRP: usize = 0x5410;
+        const TIOCGWINSZ: usize = 0x5413;
+        const TIOCSWINSZ: usize = 0x5414;
+        const FIONREAD: usize = 0x541B;
+        const FIONBIO: usize = 0x5421;
+        const FIONCLEX: usize = 0x5450;
+        const FIOCLEX: usize = 0x5451;
+        const TCGETS2: usize = 0x802C_542A;
+        const TCSETS2: usize = 0x402C_542B;
+        const TCSETSW2: usize = 0x402C_542C;
+        const TCSETSF2: usize = 0x402C_542D;
         // _IOR('p', 0x09, struct rtc_time)：32 位方向/大小/类型/序号编码
         const RTC_RD_TIME: usize = 0x8024_7009;
         // _IOR(0x12, 114, size_t)：返回块设备视图的字节数。
         const BLKGETSIZE64: usize = 0x8008_1272;
-        // FIONREAD：返回管道或普通文件当前可读字节数（i32）
-        const FIONREAD: usize = 0x541B;
         // FS_IOC_GETFLAGS / FS_IOC_SETFLAGS：Ext4 inode 标志位（u32，如 FS_IMMUTABLE_FL/FS_APPEND_FL）
         const FS_IOC_GETFLAGS: usize = 0x8008_6601;
         const FS_IOC_SETFLAGS: usize = 0x4008_6602;
+
         let file = self.get(fd)?;
-        let f = file.lock();
         // ioctl(2) 的 cmd 是 unsigned int：部分 libc（如 musl）把负的 int
         // 常量符号扩展到 64 位寄存器，比较前统一截断为 32 位
         let cmd = (cmd as u32) as usize;
-        if let (BLKGETSIZE64, Kind::DevBlk { len, .. }) = (cmd, &f.kind) {
+        // 与 ksys_ioctl(fdget) 一致：O_PATH 描述符拒绝一切 ioctl（返回 EBADF）
+        {
+            let f = file.lock();
             if f.flags & 0x200000 != 0 {
                 return Err(Errno::BadF);
             }
+        }
+
+        // 1. 通用 VFS 描述符命令（适用于所有非 O_PATH 描述符）
+        match cmd {
+            FIOCLEX => return self.set_descriptor_flags(fd, 1),
+            FIONCLEX => return self.set_descriptor_flags(fd, 0),
+            FIONBIO => {
+                let mut raw = [0u8; 4];
+                crate::mm::user_access::copy_from_user(space, arg, &mut raw)
+                    .map_err(|_| Errno::Fault)?;
+                let nonblock = i32::from_ne_bytes(raw) != 0;
+                let mut f = file.lock();
+                if nonblock {
+                    f.flags |= 0x800;
+                } else {
+                    f.flags &= !0x800;
+                }
+                return Ok(0);
+            }
+            _ => {}
+        }
+
+        // 2. 控制台终端命令（严格限定于 Kind::Input | Kind::Output，确保非终端 isatty() 返回 ENOTTY）
+        let is_console_tty = {
+            let f = file.lock();
+            matches!(f.kind, Kind::Input | Kind::Output)
+        };
+        if is_console_tty {
+            match cmd {
+                TCGETS => {
+                    let bytes = CONSOLE_TTY.lock().encode_termios();
+                    crate::mm::user_access::copy_to_user(space, arg, &bytes)
+                        .map_err(|_| Errno::Fault)?;
+                    return Ok(0);
+                }
+                TCSETS | TCSETSW | TCSETSF => {
+                    let mut raw = [0u8; 36];
+                    crate::mm::user_access::copy_from_user(space, arg, &mut raw)
+                        .map_err(|_| Errno::Fault)?;
+                    CONSOLE_TTY.lock().apply_termios(&raw);
+                    return Ok(0);
+                }
+                TCGETS2 => {
+                    let bytes = CONSOLE_TTY.lock().encode_termios2();
+                    crate::mm::user_access::copy_to_user(space, arg, &bytes)
+                        .map_err(|_| Errno::Fault)?;
+                    return Ok(0);
+                }
+                TCSETS2 | TCSETSW2 | TCSETSF2 => {
+                    let mut raw = [0u8; 44];
+                    crate::mm::user_access::copy_from_user(space, arg, &mut raw)
+                        .map_err(|_| Errno::Fault)?;
+                    CONSOLE_TTY.lock().apply_termios2(&raw);
+                    return Ok(0);
+                }
+                TIOCGWINSZ => {
+                    let bytes = CONSOLE_TTY.lock().encode_winsize();
+                    crate::mm::user_access::copy_to_user(space, arg, &bytes)
+                        .map_err(|_| Errno::Fault)?;
+                    return Ok(0);
+                }
+                TIOCSWINSZ => {
+                    let mut raw = [0u8; 8];
+                    crate::mm::user_access::copy_from_user(space, arg, &mut raw)
+                        .map_err(|_| Errno::Fault)?;
+                    CONSOLE_TTY.lock().apply_winsize(&raw);
+                    return Ok(0);
+                }
+                TIOCGPGRP => {
+                    let stored = CONSOLE_TTY.lock().fg_pgrp;
+                    let pgrp = if stored > 0 {
+                        stored
+                    } else {
+                        crate::task::proc_table_identity(tgid)
+                            .map_or(tgid as i32, |(pgid, _, _)| pgid as i32)
+                    };
+                    crate::mm::user_access::copy_to_user(space, arg, &pgrp.to_ne_bytes())
+                        .map_err(|_| Errno::Fault)?;
+                    return Ok(0);
+                }
+                TIOCSPGRP => {
+                    let mut raw = [0u8; 4];
+                    crate::mm::user_access::copy_from_user(space, arg, &mut raw)
+                        .map_err(|_| Errno::Fault)?;
+                    let pgrp = i32::from_ne_bytes(raw);
+                    if pgrp <= 0 {
+                        return Err(Errno::Invalid);
+                    }
+                    CONSOLE_TTY.lock().fg_pgrp = pgrp;
+                    return Ok(0);
+                }
+                TCSBRK => return Ok(0),
+                TCFLSH => {
+                    if arg > 2 {
+                        return Err(Errno::Invalid);
+                    }
+                    return Ok(0);
+                }
+                _ => {}
+            }
+        }
+
+        let f = file.lock();
+        if let (BLKGETSIZE64, Kind::DevBlk { len, .. }) = (cmd, &f.kind) {
             crate::mm::user_access::copy_to_user(space, arg, &len.to_ne_bytes())
                 .map_err(|_| Errno::Fault)?;
             return Ok(0);
@@ -1567,6 +1806,7 @@ impl Context {
         }
         if cmd == FIONREAD {
             let avail: i32 = match &f.kind {
+                Kind::Input | Kind::Output => 0,
                 Kind::Pipe { pipe, .. } => pipe.lock().data.len().min(i32::MAX as usize) as i32,
                 Kind::Inotify { inotify, .. } => {
                     inotify.lock().queued_bytes().min(i32::MAX as usize) as i32
