@@ -37,9 +37,20 @@ struct RecordLock {
     end: u64,
 }
 
+#[derive(Clone, Copy)]
+struct RecordWaiter {
+    tid: u32,
+    tgid: u32,
+    key: u64,
+    exclusive: bool,
+    start: u64,
+    end: u64,
+}
+
 struct LockTable {
     flocks: Vec<FlockEntry>,
     records: Vec<RecordLock>,
+    waiters: Vec<RecordWaiter>,
 }
 
 impl LockTable {
@@ -47,7 +58,76 @@ impl LockTable {
         Self {
             flocks: Vec::new(),
             records: Vec::new(),
+            waiters: Vec::new(),
         }
+    }
+
+    /// 检查 `requester_tgid` 阻塞等待 `(key, [start, end], exclusive)` 时是否会在
+    /// POSIX 记录锁等待图中形成环（BFS，栈上固定容量，零堆分配）。
+    fn would_deadlock(
+        &self,
+        requester_tgid: u32,
+        key: u64,
+        start: u64,
+        end: u64,
+        exclusive: bool,
+    ) -> bool {
+        const MAX_QUEUE: usize = 64;
+        let mut queue = [0u32; MAX_QUEUE];
+        let mut q_head = 0usize;
+        let mut q_tail = 0usize;
+        let mut visited = [0u32; MAX_QUEUE];
+        let mut v_len = 0usize;
+
+        for l in &self.records {
+            if l.key == key && overlaps(l.start, l.end, start, end) && (exclusive || l.exclusive) {
+                if let LockOwner::Process(holder) = l.owner {
+                    if holder != requester_tgid
+                        && !visited[..v_len].contains(&holder)
+                        && v_len < MAX_QUEUE
+                        && q_tail < MAX_QUEUE
+                    {
+                        visited[v_len] = holder;
+                        v_len += 1;
+                        queue[q_tail] = holder;
+                        q_tail += 1;
+                    }
+                }
+            }
+        }
+
+        while q_head < q_tail {
+            let cur = queue[q_head];
+            q_head += 1;
+            for w in &self.waiters {
+                if w.tgid != cur {
+                    continue;
+                }
+                for l in &self.records {
+                    if l.key == w.key
+                        && overlaps(l.start, l.end, w.start, w.end)
+                        && (w.exclusive || l.exclusive)
+                    {
+                        if let LockOwner::Process(next_holder) = l.owner {
+                            if next_holder == requester_tgid {
+                                return true;
+                            }
+                            if next_holder != cur
+                                && !visited[..v_len].contains(&next_holder)
+                                && v_len < MAX_QUEUE
+                                && q_tail < MAX_QUEUE
+                            {
+                                visited[v_len] = next_holder;
+                                v_len += 1;
+                                queue[q_tail] = next_holder;
+                                q_tail += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 }
 
@@ -246,16 +326,19 @@ fn coalesce(records: &mut Vec<RecordLock>, key: u64, owner: LockOwner, exclusive
 }
 
 /// 施加或解除字节区间记录锁（F_SETLK / F_SETLKW / F_OFD_SETLK / F_OFD_SETLKW）。
-/// `exclusive = None` 表示 `F_UNLCK`。
+/// `exclusive = None` 表示 `F_UNLCK`；POSIX 阻塞锁（`F_SETLKW`）在落睡前执行等待图死锁环检测，
+/// 成环立即返回 `Errno::Deadlock`（`EDEADLK`）。
 pub(crate) fn set_record_lock(
     key: u64,
     owner: LockOwner,
+    waiter_tid: u32,
     exclusive: Option<bool>,
     start: u64,
     end: u64,
     blocking: bool,
 ) -> Result<(), Errno> {
     let mut tbl = LOCKS.lock();
+    tbl.waiters.retain(|w| w.tid != waiter_tid);
     let Some(excl) = exclusive else {
         let changed = subtract_range(&mut tbl.records, key, owner, start, end)?;
         drop(tbl);
@@ -272,11 +355,24 @@ pub(crate) fn set_record_lock(
             && (excl || l.exclusive)
     });
     if conflict {
-        return Err(if blocking {
-            Errno::WouldBlock
-        } else {
-            Errno::Again
-        });
+        if blocking {
+            if let LockOwner::Process(tgid) = owner {
+                if tbl.would_deadlock(tgid, key, start, end, excl) {
+                    return Err(Errno::Deadlock);
+                }
+                tbl.waiters.try_reserve(1).map_err(|_| Errno::NoMem)?;
+                tbl.waiters.push(RecordWaiter {
+                    tid: waiter_tid,
+                    tgid,
+                    key,
+                    exclusive: excl,
+                    start,
+                    end,
+                });
+            }
+            return Err(Errno::WouldBlock);
+        }
+        return Err(Errno::Again);
     }
 
     // 预留插入槽位（最多 1 个拆分尾段 + 1 个新锁），保证修改阶段不因 OOM 半途失败。
@@ -295,6 +391,12 @@ pub(crate) fn set_record_lock(
         wake_waiters();
     }
     Ok(())
+}
+
+/// 唤醒、信号打断或重试结束后撤销线程的 POSIX 记录锁等待登记，防止残留假环。
+pub(crate) fn clear_waiter(tid: u32) {
+    let mut tbl = LOCKS.lock();
+    tbl.waiters.retain(|w| w.tid != tid);
 }
 
 /// 关闭打开文件描述的最后引用时，释放该 OFD 持有的全部 flock 与 OFD 记录锁。
@@ -324,14 +426,99 @@ pub(crate) fn release_posix_for_key(tgid: u32, key: u64) {
     }
 }
 
-/// 进程退出时释放该线程组持有的全部 POSIX 记录锁。
+/// 进程退出时释放该线程组持有的全部 POSIX 记录锁并清除等待登记。
 pub(crate) fn release_process_locks(tgid: u32) {
     let mut tbl = LOCKS.lock();
     let before = tbl.records.len();
     tbl.records.retain(|l| l.owner != LockOwner::Process(tgid));
+    tbl.waiters.retain(|w| w.tgid != tgid);
     let removed = tbl.records.len() != before;
     drop(tbl);
     if removed {
         wake_waiters();
     }
+}
+
+/// 调试构建自检：覆盖二元环、三元传递环、共享读锁多持有者死锁与撤销等待清理。
+#[cfg(debug_assertions)]
+pub(crate) fn self_test() {
+    let mut tbl = LockTable::new();
+    // A(10) 持 file 1 写锁，B(20) 持 file 2 写锁
+    tbl.records.push(RecordLock {
+        key: 1,
+        owner: LockOwner::Process(10),
+        exclusive: true,
+        start: 0,
+        end: 10,
+    });
+    tbl.records.push(RecordLock {
+        key: 2,
+        owner: LockOwner::Process(20),
+        exclusive: true,
+        start: 0,
+        end: 10,
+    });
+    // A 等 file 2 不成环
+    assert!(!tbl.would_deadlock(10, 2, 0, 10, true));
+    tbl.waiters.push(RecordWaiter {
+        tid: 10,
+        tgid: 10,
+        key: 2,
+        exclusive: true,
+        start: 0,
+        end: 10,
+    });
+    // B 再等 file 1：形成 20 -> 10 -> 20 二元环
+    assert!(tbl.would_deadlock(20, 1, 0, 10, true));
+
+    // 三元环：C(30) 持 file 3 写锁，B(20) 等 file 3，C(30) 再等 file 1 -> 30 -> 10 -> 20 -> 30
+    tbl.records.push(RecordLock {
+        key: 3,
+        owner: LockOwner::Process(30),
+        exclusive: true,
+        start: 0,
+        end: 10,
+    });
+    tbl.waiters.push(RecordWaiter {
+        tid: 20,
+        tgid: 20,
+        key: 3,
+        exclusive: true,
+        start: 0,
+        end: 10,
+    });
+    assert!(tbl.would_deadlock(30, 1, 0, 10, true));
+
+    // 共享读锁多持有者：D(40) 与 E(50) 共持 file 4 读锁，E(50) 等 file 1；A(10) 申请 file 4 写锁必成环
+    tbl.records.push(RecordLock {
+        key: 4,
+        owner: LockOwner::Process(40),
+        exclusive: false,
+        start: 0,
+        end: 10,
+    });
+    tbl.records.push(RecordLock {
+        key: 4,
+        owner: LockOwner::Process(50),
+        exclusive: false,
+        start: 0,
+        end: 10,
+    });
+    tbl.waiters.push(RecordWaiter {
+        tid: 50,
+        tgid: 50,
+        key: 1,
+        exclusive: true,
+        start: 0,
+        end: 10,
+    });
+    assert!(tbl.would_deadlock(10, 4, 0, 10, true));
+    // A(10) 若申请 file 4 读锁不与 D/E 冲突，不成环
+    assert!(!tbl.would_deadlock(10, 4, 0, 10, false));
+    // 清除 E 的等待登记后，A 申请 file 4 写锁不再成环
+    tbl.waiters.retain(|w| w.tid != 50);
+    assert!(!tbl.would_deadlock(10, 4, 0, 10, true));
+    log::info!(
+        "fs: POSIX record lock deadlock self-test passed (2/3-node cycles & shared-lock graph)"
+    );
 }

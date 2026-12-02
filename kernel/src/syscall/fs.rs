@@ -45,6 +45,7 @@ pub fn dispatch(
     space: &UserAddressSpace,
     ctx: &mut Context,
     credentials: &Credentials,
+    tid: u32,
     tgid: u32,
     pipe_write_done: &mut usize,
     sigpipe: &mut bool,
@@ -82,7 +83,15 @@ pub fn dispatch(
             Ok(cwd.len() + 1)
         }
         sysnr::DUP => ctx.install(ctx.get(a[0])?, false),
-        sysnr::FCNTL => fcntl(ctx, space, a[0] as u32 as usize, a[1] as u32, a[2], tgid),
+        sysnr::FCNTL => fcntl(
+            ctx,
+            space,
+            a[0] as u32 as usize,
+            a[1] as u32,
+            a[2],
+            tid,
+            tgid,
+        ),
         sysnr::FLOCK => flock_call(ctx, a[0] as u32 as usize, a[1] as u32),
         sysnr::STATFS | sysnr::FSTATFS => statfs(nr, ctx, space, a, credentials),
         sysnr::DUP3 => {
@@ -1428,6 +1437,7 @@ fn fcntl(
     fd: usize,
     command: u32,
     argument: usize,
+    tid: u32,
     tgid: u32,
 ) -> Result<usize, Errno> {
     const F_GETLK: u32 = 5;
@@ -1573,7 +1583,7 @@ fn fcntl(
                 _ => return Err(Errno::Invalid),
             };
             let blocking = matches!(command, F_SETLKW | F_OFD_SETLKW);
-            fs::locks::set_record_lock(key, owner, exclusive, start, end, blocking)?;
+            fs::locks::set_record_lock(key, owner, tid, exclusive, start, end, blocking)?;
             Ok(0)
         }
         _ => Err(Errno::Invalid),
