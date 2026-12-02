@@ -72,6 +72,7 @@ pub(super) fn rt_sigaction(
     oact: usize,
     sigsetsize: usize,
     state: &mut SignalGroup,
+    thread: &mut ThreadSig,
 ) -> Result<usize, Errno> {
     if sigsetsize != SIGSETSIZE || !(1..=64).contains(&sig) {
         return Err(Errno::Invalid);
@@ -107,6 +108,7 @@ pub(super) fn rt_sigaction(
                 ));
         if ignored {
             state.flush(sig);
+            thread.flush(sig);
         }
         if let Some(old) = old {
             let old = KernelSigAction {

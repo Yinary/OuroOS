@@ -47,14 +47,11 @@ pub(super) fn fill_siginfo(out: &mut [u8], sig: u8, slot: &SigInfoSlot) {
     match slot.code {
         c if c > 0 && sig == SIGCHLD => {
             out[16..20].copy_from_slice(&slot.pid.to_ne_bytes());
+            out[20..24].copy_from_slice(&slot.uid.to_ne_bytes());
             out[24..28].copy_from_slice(&slot.status.to_ne_bytes());
         }
         c if c > 0 => {
             out[16..24].copy_from_slice(&slot.addr.to_ne_bytes());
-        }
-        crate::task::signal::SI_QUEUE | crate::task::signal::SI_MESGQ => {
-            out[16..20].copy_from_slice(&slot.pid.to_ne_bytes());
-            out[24..32].copy_from_slice(&slot.addr.to_ne_bytes());
         }
         crate::task::signal::SI_TIMER => {
             out[16..20].copy_from_slice(&slot.timer_id.to_ne_bytes());
@@ -63,6 +60,8 @@ pub(super) fn fill_siginfo(out: &mut [u8], sig: u8, slot: &SigInfoSlot) {
         }
         _ => {
             out[16..20].copy_from_slice(&slot.pid.to_ne_bytes());
+            out[20..24].copy_from_slice(&slot.uid.to_ne_bytes());
+            out[24..32].copy_from_slice(&slot.addr.to_ne_bytes());
         }
     }
 }

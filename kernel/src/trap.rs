@@ -63,6 +63,8 @@ pub enum UserFaultKind {
     /// 文件后端 I/O 失败，信号模块接收 BUS_OBJERR。
     #[allow(dead_code)]
     FileIoError,
+    /// 已映射地址权限不足（如写入只读页或访问 PROT_NONE），信号模块接收 SEGV_ACCERR。
+    PagePermissionFault,
     StorePageFault,
     LoadPageFault,
     InstructionPageFault,

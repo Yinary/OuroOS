@@ -844,7 +844,7 @@ pub fn dispatch(
         sysnr::EXIT_GROUP => Flow::ExitedGroup(a0 as i32),
         sysnr::RT_SIGACTION => {
             // rt_sigaction(2)：单信号处置读改写
-            let ret = signal::rt_sigaction(space, a0, a1, a2, args[3], signal);
+            let ret = signal::rt_sigaction(space, a0, a1, a2, args[3], signal, &mut thread.signal);
             cx[TrapFrameArgs::RET] = to_abi(ret);
             Flow::Continue
         }
@@ -874,7 +874,8 @@ pub fn dispatch(
             match crate::sigframe::restore(cx, space) {
                 // 成功：换回帧内保存的屏蔽集合（KILL/STOP 已剥除），
                 // 并以恢复后的用户 SP 尝试 restore_altstack（对齐 Linux 忽略非内存错误）。
-                Ok((old, uc_stack)) => {
+                // LoongArch 上若恢复后的 fcsr 含已使能挂起浮点异常，按 force 语义补投 SIGFPE。
+                Ok((old, uc_stack, fpe_code)) => {
                     thread.signal.setmask(old);
                     let _ = thread.signal.apply_alt_stack(
                         cx[TrapFrameArgs::SP],
@@ -882,6 +883,24 @@ pub fn dispatch(
                         uc_stack.flags,
                         uc_stack.size,
                     );
+                    if let Some(code) = fpe_code {
+                        use crate::task::signal::SIGFPE;
+                        if signal.disposition(SIGFPE).handler == crate::task::signal::SIG_IGN {
+                            signal.set_disposition(SIGFPE, Default::default());
+                        }
+                        let mut one: SignalSet = 0;
+                        one.add(SIGFPE);
+                        thread.signal.unblock(one);
+                        signal.generate(
+                            SIGFPE,
+                            SigInfoSlot {
+                                code,
+                                addr: cx[TrapFrameArgs::SEPC],
+                                ..Default::default()
+                            },
+                            thread.signal.blocked(),
+                        );
+                    }
                 }
                 Err(_) => {
                     signal.set_disposition(SIGSEGV, Default::default());
