@@ -385,14 +385,17 @@ impl UserAddressSpace {
     fn refresh_files(&self) {
         let version = file::truncations();
         if self.truncations.replace(version) != version {
-            for page in &self.pages {
-                if let Backing::File(f) = &*page.backing() {
-                    if f.stale() {
-                        self.pt.borrow_mut().unmap(page.va);
-                        f.discard();
+            self.pt
+                .borrow_mut()
+                .unmap_pages(self.pages.iter().filter_map(|page| {
+                    if let Backing::File(f) = &*page.backing() {
+                        if f.stale() {
+                            f.discard();
+                            return Some(page.va);
+                        }
                     }
-                }
-            }
+                    None
+                }));
         }
     }
 
@@ -522,14 +525,18 @@ impl UserAddressSpace {
             no_fork: false,
             wipe_on_fork: false,
         });
-        for p in &self.pages {
-            if start <= p.va && p.va < end {
-                self.pt.borrow_mut().unmap(p.va);
-                if let Backing::File(file) = &*p.backing() {
-                    file.discard();
+        self.pt
+            .borrow_mut()
+            .unmap_pages(self.pages.iter().filter_map(|p| {
+                if start <= p.va && p.va < end {
+                    if let Backing::File(file) = &*p.backing() {
+                        file.discard();
+                    }
+                    Some(p.va)
+                } else {
+                    None
                 }
-            }
-        }
+            }));
         self.pages.retain(|p| p.va < start || p.va >= end);
         self.areas = areas;
         self.coalesce();
@@ -977,14 +984,18 @@ impl UserAddressSpace {
         if !discard {
             return Ok(());
         }
-        for page in &self.pages {
-            if page.va >= start && page.va < end {
-                self.pt.borrow_mut().unmap(page.va);
-                if let Backing::File(file) = &*page.backing() {
-                    file.discard();
+        self.pt
+            .borrow_mut()
+            .unmap_pages(self.pages.iter().filter_map(|page| {
+                if page.va >= start && page.va < end {
+                    if let Backing::File(file) = &*page.backing() {
+                        file.discard();
+                    }
+                    Some(page.va)
+                } else {
+                    None
                 }
-            }
-        }
+            }));
         self.pages.retain(|p| {
             p.va < start || p.va >= end || !matches!(&*p.backing(), Backing::Private(_))
         });
@@ -1894,11 +1905,12 @@ impl UserAddressSpace {
         self.collect_pending()?;
         let end = end_of_unmap(start, count)?;
         let next = self.split(start, end, None)?;
-        for p in &self.pages {
-            if start <= p.va && p.va < end {
-                self.pt.borrow_mut().unmap(p.va);
-            }
-        }
+        self.pt.borrow_mut().unmap_pages(
+            self.pages
+                .iter()
+                .filter(|p| start <= p.va && p.va < end)
+                .map(|p| p.va),
+        );
         self.pages.retain(|p| p.va < start || p.va >= end);
         self.areas = next;
         self.coalesce();
@@ -1944,13 +1956,15 @@ impl UserAddressSpace {
         }
         let next = self.split(start, end, Some(flags))?;
         self.check_data_layout(&next)?;
-        for p in &self.pages {
-            if start <= p.va && p.va < end {
-                if let Some(pa) = p.addr() {
-                    self.pt.borrow_mut().protect(p.va, pa, p.leaf_flags(flags));
+        self.pt
+            .borrow_mut()
+            .protect_pages(self.pages.iter().filter_map(|p| {
+                if start <= p.va && p.va < end {
+                    p.addr().map(|pa| (p.va, pa, p.leaf_flags(flags)))
+                } else {
+                    None
                 }
-            }
-        }
+            }));
         self.areas = next;
         self.coalesce();
         Ok(())

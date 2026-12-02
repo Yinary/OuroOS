@@ -6,11 +6,7 @@ use super::{
     kstack::WINDOW_ROOT_INDEX,
 };
 use alloc::vec::Vec;
-use polyhal::{
-    consts::VIRT_ADDR_START,
-    pagetable::{MappingFlags, TLB},
-    PhysAddr, VirtAddr,
-};
+use polyhal::{consts::VIRT_ADDR_START, pagetable::MappingFlags, PhysAddr};
 
 pub(super) struct UserPageTable {
     root: OwnedFrame,
@@ -126,7 +122,7 @@ impl UserPageTable {
         }
         self.write_entry(pa, (va >> 12) & 511, arch::leaf(data, flags));
         if self.is_active() {
-            TLB::flush_vaddr(VirtAddr::new(va));
+            arch::flush_tlb_pages(&[va]);
         }
         Ok(())
     }
@@ -145,14 +141,41 @@ impl UserPageTable {
         if let Some((pa, i)) = self.path(va) {
             self.write_entry(pa, i, arch::leaf(data, flags));
             if self.is_active() {
-                TLB::flush_vaddr(VirtAddr::new(va));
+                arch::flush_tlb_pages(&[va]);
             }
         }
     }
-    /// 在返回用户态前撤销整批共享页的写权限。地址有序时可复用同一张末级表。
+    /// 批量更新一批已有驻留页的权限，按页数自适应执行选择性按页或整表 TLB 刷新。
+    pub(super) fn protect_pages(
+        &mut self,
+        pages: impl Iterator<Item = (usize, PhysAddr, MappingFlags)>,
+    ) {
+        let mut last = None;
+        let mut batch = arch::TlbFlushBatch::new();
+        for (va, data, flags) in pages {
+            let key = va >> 21;
+            let table = match last {
+                Some((prev, table)) if prev == key => table,
+                _ => {
+                    let Some((table, _)) = self.path(va) else {
+                        continue;
+                    };
+                    last = Some((key, table));
+                    table
+                }
+            };
+            self.write_entry(table, (va >> 12) & 511, arch::leaf(data, flags));
+            batch.push(va);
+        }
+        if self.is_active() {
+            batch.flush();
+        }
+    }
+    /// 在返回用户态前撤销整批共享页的写权限。地址有序时可复用同一张末级表，
+    /// 修改页数较少时仅按 VA 选择性刷 TLB，超过阈值再退回整表刷新。
     pub(super) fn write_protect_pages(&mut self, pages: impl Iterator<Item = usize>) {
         let mut last = None;
-        let mut changed = false;
+        let mut batch = arch::TlbFlushBatch::new();
         for va in pages {
             let key = va >> 21;
             let table = match last {
@@ -174,19 +197,37 @@ impl UserPageTable {
                     slot,
                     arch::leaf(arch::address(pte), flags - MappingFlags::W),
                 );
-                changed = true;
+                batch.push(va);
             }
         }
-        if changed && self.is_active() {
-            TLB::flush_all();
+        if self.is_active() {
+            batch.flush();
+        }
+    }
+    /// 批量解除页映射并延迟合并 TLB 刷新；若释放了中间页表页则提升为单次整表刷新。
+    pub(super) fn unmap_pages(&mut self, pages: impl Iterator<Item = usize>) {
+        let active = self.is_active();
+        let mut batch = arch::TlbFlushBatch::new();
+        for va in pages {
+            self.unmap_no_flush(va, &mut batch);
+        }
+        if active {
+            batch.flush();
         }
     }
     pub(super) fn unmap(&mut self, va: usize) {
         let active = self.is_active();
+        let mut batch = arch::TlbFlushBatch::new();
+        self.unmap_no_flush(va, &mut batch);
+        if active {
+            batch.flush();
+        }
+    }
+    fn unmap_no_flush(&mut self, va: usize, batch: &mut arch::TlbFlushBatch) {
         if let Some((pa, i)) = self.path(va) {
             self.write_entry(pa, i, 0);
+            batch.push(va);
         }
-        let mut released = false;
         let root = TablePa::from_frame(&self.root);
         let ri = (va >> 30) & 511;
         let r = root.read(ri);
@@ -198,20 +239,14 @@ impl UserPageTable {
                 let leaf = TablePa::from_child_pte(m);
                 if (0..512).all(|i| leaf.read(i) == 0) {
                     self.write_entry(middle, mi, 0);
-                    released = true;
+                    batch.mark_full();
                     self.release_table(leaf.0);
                 }
             }
             if (0..512).all(|i| middle.read(i) == 0) {
                 self.write_entry(root, ri, 0);
-                released = true;
+                batch.mark_full();
                 self.release_table(middle.0);
-            }
-        }
-        if active {
-            TLB::flush_vaddr(VirtAddr::new(va));
-            if released {
-                TLB::flush_all();
             }
         }
     }

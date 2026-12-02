@@ -2,9 +2,100 @@
 //! 与 TLB refill 集中于此。LoongArch NR/NX 位值（61/62）经 Linux
 //! pgtable-bits.h 核对。NX 决策与 refill 实现依据见 docs/ostd-contracts.md §1/§2。
 use polyhal::{
-    pagetable::{MappingFlags as F, PageTable, TLB},
+    pagetable::{MappingFlags as F, PageTable, PAGE_SIZE, TLB},
     PhysAddr,
 };
+
+/// 单次选择性按页刷新 TLB 的最大页数阈值；超过此值改为整表刷新以避免过多栅栏指令。
+pub(super) const TLB_FLUSH_BATCH: usize = 16;
+
+/// 无堆分配的批量 TLB 刷新收集器：
+/// - 0 页：无操作；
+/// - 1..=16 页且未请求整表刷新：按 VA 执行选择性刷新（RV64 `sfence.vma va, x0` / LA64 `invtlb 0x05`）；
+/// - 超过 16 页或释放了页表页：合并为单次 `TLB::flush_all()`。
+pub(super) struct TlbFlushBatch {
+    addrs: [usize; TLB_FLUSH_BATCH],
+    len: usize,
+    full: bool,
+}
+
+impl TlbFlushBatch {
+    pub(super) const fn new() -> Self {
+        Self {
+            addrs: [0; TLB_FLUSH_BATCH],
+            len: 0,
+            full: false,
+        }
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, va: usize) {
+        if self.full {
+            return;
+        }
+        if self.len < TLB_FLUSH_BATCH {
+            self.addrs[self.len] = va;
+            self.len += 1;
+        } else {
+            self.full = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn mark_full(&mut self) {
+        self.full = true;
+    }
+
+    pub(super) fn flush(self) {
+        if self.full {
+            TLB::flush_all();
+        } else if self.len > 0 {
+            flush_tlb_pages(&self.addrs[..self.len]);
+        }
+    }
+}
+
+/// 对少量已修改虚拟页执行选择性按 VA 刷新，保留其余无关 TLB 项。
+pub(super) fn flush_tlb_pages(vas: &[usize]) {
+    if vas.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "riscv64")]
+    for &va in vas {
+        // SAFETY: sfence.vma rs1=va, rs2=x0 按单页 VA 刷本核 TLB（含全局页），不访存。
+        unsafe { core::arch::asm!("sfence.vma {}, x0", in(reg) va, options(nostack)) };
+    }
+    #[cfg(target_arch = "loongarch64")]
+    {
+        // SAFETY: 单次 dbar 0 保证先前页表写入对页表遍历可见，随后按 ASID=0 + VA 失效目标项。
+        unsafe { core::arch::asm!("dbar 0", options(nostack)) };
+        for &va in vas {
+            unsafe {
+                core::arch::asm!(
+                    "invtlb 0x05, $r0, {va}",
+                    va = in(reg) va,
+                    options(nostack),
+                );
+            }
+        }
+    }
+}
+
+/// 刷新连续 `pages` 个 4 KiB 页对应的 TLB 项；超过阈值合并为整表刷新。
+pub(super) fn flush_tlb_range(start: usize, pages: usize) {
+    if pages == 0 {
+        return;
+    }
+    if pages > TLB_FLUSH_BATCH {
+        TLB::flush_all();
+        return;
+    }
+    let mut batch = TlbFlushBatch::new();
+    for i in 0..pages {
+        batch.push(start + i * PAGE_SIZE);
+    }
+    batch.flush();
+}
 
 pub(super) fn current() -> usize {
     PageTable::current().root().raw()

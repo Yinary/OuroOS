@@ -186,7 +186,7 @@ impl KernelStack {
             let pa = PhysAddr::new(base.raw() + i * PAGE_SIZE);
             set_leaf(slot + 1 + i, arch::kernel_leaf(pa));
         }
-        TLB::flush_all();
+        arch::flush_tlb_range(WINDOW_BASE + slot * PAGE_SIZE, count);
         debug_assert_eq!(read_leaf(slot), 0, "kernel stack guard must stay unmapped");
         Ok(Self { base, pages, slot })
     }
@@ -204,7 +204,7 @@ impl Drop for KernelStack {
         for page in self.slot..self.slot + self.pages + 1 {
             set_leaf(page, 0);
         }
-        TLB::flush_all();
+        arch::flush_tlb_range(WINDOW_BASE + self.slot * PAGE_SIZE, self.pages + 1);
         for i in 0..self.pages {
             // SAFETY: 构造时独占分配、类型不可复制，拥有者负责先让
             // 任何执行流离开该栈；窗口映射已撤销并刷 TLB。
