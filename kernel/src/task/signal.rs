@@ -2,6 +2,8 @@
 //! 契约见 docs/ostd-contracts.md §4.5。
 #![deny(unsafe_code)]
 
+use alloc::collections::VecDeque;
+
 use super::task::Pid;
 use super::REGISTRY;
 use crate::syscall::Errno;
@@ -39,6 +41,8 @@ pub const SIGCONT: u8 = 18;
 pub const SIGSTOP: u8 = 19;
 /// SIGSYS：非法系统调用（同步信号）。
 pub const SIGSYS: u8 = 31;
+/// SIGRTMIN：POSIX 实时信号起始编号（32..=64 按 FIFO 排队）。
+pub const SIGRTMIN: u8 = 32;
 
 /// 作业控制停止信号掩码：SIGSTOP(19) | SIGTSTP(20) | SIGTTIN(21) | SIGTTOU(22)。
 pub const STOP_SIGNALS_MASK: SignalSet =
@@ -54,25 +58,46 @@ const SYNCHRONOUS_MASK: SignalSet = (1u64 << (SIGILL - 1))
 
 /// siginfo si_code：SEGV_MAPERR，地址未映射（SIGSEGV）。
 pub const SEGV_MAPERR: i32 = 1;
+/// siginfo si_code：SEGV_ACCERR，已映射对象权限不足（SIGSEGV）。
+pub const SEGV_ACCERR: i32 = 2;
 /// siginfo si_code：ILL_ILLOPC，非法操作码（SIGILL）。
 pub const ILL_ILLOPC: i32 = 1;
 /// siginfo si_code：BUS_ADRALN，地址未对齐（SIGBUS）。
 pub const BUS_ADRALN: i32 = 1;
-/// siginfo si_code：BUS_ADRERR，访问不存在/损坏的映射对象（SIGBUS）。
+/// siginfo si_code：BUS_ADRERR，访问不存在的物理/映射对象（SIGBUS）。
 pub const BUS_ADRERR: i32 = 2;
+/// siginfo si_code：BUS_OBJERR，后端对象硬件/I/O 错误（SIGBUS）。
+pub const BUS_OBJERR: i32 = 3;
 /// siginfo si_code：TRAP_BRKPT，断点陷阱（SIGTRAP）。
 pub const TRAP_BRKPT: i32 = 1;
+/// siginfo si_code：FPE_FLTDIV，浮点除零（SIGFPE）。
+#[cfg_attr(target_arch = "riscv64", allow(dead_code))]
+pub const FPE_FLTDIV: i32 = 3;
+/// siginfo si_code：FPE_FLTOVF，浮点上溢（SIGFPE）。
+#[cfg_attr(target_arch = "riscv64", allow(dead_code))]
+pub const FPE_FLTOVF: i32 = 4;
+/// siginfo si_code：FPE_FLTUND，浮点下溢（SIGFPE）。
+#[cfg_attr(target_arch = "riscv64", allow(dead_code))]
+pub const FPE_FLTUND: i32 = 5;
+/// siginfo si_code：FPE_FLTRES，浮点不精确结果（SIGFPE）。
+#[cfg_attr(target_arch = "riscv64", allow(dead_code))]
+pub const FPE_FLTRES: i32 = 6;
+/// siginfo si_code：FPE_FLTINV，浮点非法运算（SIGFPE）。
+#[cfg_attr(target_arch = "riscv64", allow(dead_code))]
+pub const FPE_FLTINV: i32 = 7;
 
 /// 致命用户异常对应的 (信号号, si_code)。
 pub fn fault_siginfo(kind: UserFaultKind) -> (u8, i32) {
     match kind {
+        UserFaultKind::PagePermissionFault => (SIGSEGV, SEGV_ACCERR),
         UserFaultKind::StorePageFault
         | UserFaultKind::LoadPageFault
         | UserFaultKind::InstructionPageFault => (SIGSEGV, SEGV_MAPERR),
         UserFaultKind::IllegalInstruction | UserFaultKind::Unhandled => (SIGILL, ILL_ILLOPC),
         UserFaultKind::AddressNotAligned => (SIGBUS, BUS_ADRALN),
         UserFaultKind::Breakpoint => (SIGTRAP, TRAP_BRKPT),
-        UserFaultKind::FileBusError | UserFaultKind::FileIoError => (SIGBUS, BUS_ADRERR),
+        UserFaultKind::FileBusError => (SIGBUS, BUS_ADRERR),
+        UserFaultKind::FileIoError => (SIGBUS, BUS_OBJERR),
         UserFaultKind::UserFaultOom => (SIGKILL, 0),
     }
 }
@@ -166,6 +191,7 @@ pub const CLD_STOPPED: i32 = 5;
 /// siginfo si_code：CLD_CONTINUED，已停止的子进程因 SIGCONT 恢复运行。
 pub const CLD_CONTINUED: i32 = 6;
 /// siginfo si_code：SI_QUEUE，sigqueue 类发送。
+#[allow(dead_code)]
 pub const SI_QUEUE: i32 = -1;
 /// siginfo si_code：SI_TIMER，POSIX 定时器到期发送。
 pub const SI_TIMER: i32 = -2;
@@ -201,6 +227,8 @@ pub struct SigInfoSlot {
     pub addr: usize,
     /// 发送方 pid。
     pub pid: u32,
+    /// 发送方 uid。
+    pub uid: u32,
     /// 子进程退出状态（SIGCHLD 用）。
     pub status: i32,
     /// POSIX 定时器 ID（SI_TIMER 用）。
@@ -251,10 +279,12 @@ impl AltStack {
 pub struct SignalGroup {
     /// 每信号处置表，下标即信号号；[0] 恒为默认值。
     disposition: [SignalDisposition; 65],
-    /// 已到达未投递的信号位图。
+    /// 已到达未投递的信号位图（1..=31 标准信号位合并，32..=64 与 `rt_queue` 同步）。
     pending: SignalSet,
-    /// 与 pending 对应的信息槽，仅在对应 pending 位有效时解释。
-    info: [SigInfoSlot; 65],
+    /// 标准信号（1..=31）信息槽，仅在对应 pending 位有效时解释。
+    info: [SigInfoSlot; 32],
+    /// 实时信号（32..=64）FIFO 队列，按到达顺序保留多个独立实例。
+    rt_queue: VecDeque<(u8, SigInfoSlot)>,
 }
 
 impl Clone for SignalGroup {
@@ -263,6 +293,7 @@ impl Clone for SignalGroup {
             disposition: self.disposition,
             pending: self.pending,
             info: self.info,
+            rt_queue: self.rt_queue.clone(),
         }
     }
 
@@ -271,6 +302,7 @@ impl Clone for SignalGroup {
         self.disposition.copy_from_slice(&source.disposition);
         self.pending = source.pending;
         self.info.copy_from_slice(&source.info);
+        self.rt_queue.clone_from(&source.rt_queue);
     }
 }
 
@@ -280,12 +312,13 @@ impl SignalGroup {
         Self {
             disposition: [SignalDisposition::default(); 65],
             pending: 0,
-            info: [SigInfoSlot::default(); 65],
+            info: [SigInfoSlot::default(); 32],
+            rt_queue: VecDeque::new(),
         }
     }
 
     /// execve 后的状态重置：处置恢复 DFL（SIG_IGN 保持）、flags/mask
-    /// 清除；pending/info 保持不变。
+    /// 清除；pending/info/rt_queue 保持不变。
     pub fn reset_for_exec(&mut self) {
         // 下标 0 不是合法信号，不在重置范围。
         for d in &mut self.disposition[1..] {
@@ -300,21 +333,59 @@ impl SignalGroup {
 }
 
 impl SignalGroup {
-    /// 将信号 sig 置为 pending 并写入信息槽；sig 不在 1..=64 时
-    /// 不修改状态，标准信号已在 pending 时不更新信息槽。
-    pub fn queue(&mut self, sig: u8, slot: SigInfoSlot) {
-        if !(1..=64).contains(&sig) {
-            return;
-        }
-        if sig >= 32 || !self.pending.has(sig) {
-            self.info[sig as usize] = slot;
-        }
-        self.pending.add(sig);
+    /// 当前组级已排队信号实例总数（标准信号按位计 1，实时信号按队列项计）。
+    pub fn pending_count(&self) -> usize {
+        let std_mask = (1u64 << (SIGRTMIN - 1)) - 1;
+        (self.pending & std_mask).count_ones() as usize + self.rt_queue.len()
     }
 
-    /// 同锁信号产生入口：按屏蔽字与处置过滤后将 sig 入队并请求信号唤醒。
-    /// 调用方须已持 REGISTRY 锁；sig 须在 1..=64。
-    pub fn generate(&mut self, sig: u8, slot: SigInfoSlot, blocked: SignalSet) {
+    /// 检查信号 `sig` 上是否已有同一 POSIX 定时器 `timer_id` 的未消费信号。
+    pub fn has_pending_timer(&self, sig: u8, timer_id: i32) -> bool {
+        if !self.pending.has(sig) {
+            return false;
+        }
+        if sig < SIGRTMIN {
+            true
+        } else {
+            self.rt_queue
+                .iter()
+                .any(|(s, sl)| *s == sig && sl.code == SI_TIMER && sl.timer_id == timer_id)
+        }
+    }
+
+    /// 将信号 sig 入队；标准信号已在 pending 时不重复入队，实时信号按 FIFO 追加并可失败分配。
+    pub fn try_queue(&mut self, sig: u8, slot: SigInfoSlot) -> Result<(), Errno> {
+        if !(1..=64).contains(&sig) {
+            return Ok(());
+        }
+        if sig < SIGRTMIN {
+            if !self.pending.has(sig) {
+                self.info[sig as usize] = slot;
+                self.pending.add(sig);
+            }
+            return Ok(());
+        }
+        self.rt_queue.try_reserve(1).map_err(|_| Errno::Again)?;
+        self.rt_queue.push_back((sig, slot));
+        self.pending.add(sig);
+        Ok(())
+    }
+
+    /// 不可失败入队便捷封装（供内核同步异常等路径使用）。
+    #[allow(dead_code)]
+    pub fn queue(&mut self, sig: u8, slot: SigInfoSlot) {
+        let _ = self.try_queue(sig, slot);
+    }
+
+    /// 受 `RLIMIT_SIGPENDING` 约束的同锁信号产生入口；超限或内存不足返回 `EAGAIN`。
+    pub fn try_generate(
+        &mut self,
+        sig: u8,
+        slot: SigInfoSlot,
+        blocked: SignalSet,
+        current_total: usize,
+        limit: usize,
+    ) -> Result<(), Errno> {
         if !blocked.has(sig) {
             let d = self.disposition(sig);
             let ignored = d.handler == SIG_IGN
@@ -324,17 +395,30 @@ impl SignalGroup {
                         DefaultAction::Ign | DefaultAction::Cont
                     ));
             if ignored {
-                return;
+                return Ok(());
             }
         }
-        self.queue(sig, slot);
+        if sig >= SIGRTMIN && current_total >= limit {
+            return Err(Errno::Again);
+        }
+        self.try_queue(sig, slot)?;
         super::sched::request_signal_wake();
         super::sched::request_pipe_wake();
+        Ok(())
     }
 
-    /// 清除挂起位图中掩码覆盖的信号位（供 SIGCONT/SIGSTOP 互斥冲刷使用）。
+    /// 同锁信号产生入口：按屏蔽字与处置过滤后将 sig 入队并请求信号唤醒。
+    /// 调用方须已持 REGISTRY 锁；sig 须在 1..=64。
+    pub fn generate(&mut self, sig: u8, slot: SigInfoSlot, blocked: SignalSet) {
+        let _ = self.try_generate(sig, slot, blocked, 0, usize::MAX);
+    }
+
+    /// 清除挂起位图中掩码覆盖的信号位与对应实时队列项（供 SIGCONT/SIGSTOP 互斥冲刷使用）。
     pub fn clear_mask(&mut self, mask: SignalSet) {
         self.pending &= !mask;
+        if mask >> (SIGRTMIN - 1) != 0 {
+            self.rt_queue.retain(|(s, _)| !mask.has(*s));
+        }
     }
 
     /// 设置信号 sig 的处置；sig 不在 1..=64 时不修改任何状态。
@@ -359,20 +443,61 @@ impl SignalGroup {
     }
 
     /// fork(2) 后子进程的信号组状态：处置继承自父进程，
-    /// pending/info 清零。
+    /// pending/info/rt_queue 清零。
     pub fn fork_from(&mut self, parent: &SignalGroup) {
-        self.clone_from(parent);
+        self.disposition.copy_from_slice(&parent.disposition);
         self.pending = 0;
         for slot in &mut self.info {
             *slot = SigInfoSlot::default();
         }
+        self.rt_queue.clear();
     }
 
-    /// 清除信号 sig 的 pending 位与信息槽；域外信号不修改状态。
+    /// 清除信号 sig 的 pending 位与所有已排队实例；域外信号不修改状态。
     pub fn flush(&mut self, sig: u8) {
-        if (1..=64).contains(&sig) {
-            self.pending.del(sig);
+        if !(1..=64).contains(&sig) {
+            return;
+        }
+        self.pending.del(sig);
+        if sig < SIGRTMIN {
             self.info[sig as usize] = SigInfoSlot::default();
+        } else {
+            self.rt_queue.retain(|(s, _)| *s != sig);
+        }
+    }
+
+    /// 查看信号 `sig` 的队首信息槽（不移除）。
+    fn peek_slot(&self, sig: u8) -> SigInfoSlot {
+        if sig < SIGRTMIN {
+            self.info[sig as usize]
+        } else {
+            self.rt_queue
+                .iter()
+                .find(|(s, _)| *s == sig)
+                .map(|(_, slot)| *slot)
+                .unwrap_or_default()
+        }
+    }
+
+    /// 弹出信号 `sig` 的队首实例；仅当该实时信号队列再无剩余实例时清除 pending 位。
+    fn pop_sig(&mut self, sig: u8) -> SigInfoSlot {
+        if sig < SIGRTMIN {
+            self.pending.del(sig);
+            let slot = self.info[sig as usize];
+            self.info[sig as usize] = SigInfoSlot::default();
+            slot
+        } else {
+            let slot = self
+                .rt_queue
+                .iter()
+                .position(|(s, _)| *s == sig)
+                .and_then(|pos| self.rt_queue.remove(pos))
+                .map(|(_, slot)| slot)
+                .unwrap_or_default();
+            if !self.rt_queue.iter().any(|(s, _)| *s == sig) {
+                self.pending.del(sig);
+            }
+            slot
         }
     }
 
@@ -381,16 +506,15 @@ impl SignalGroup {
     #[allow(dead_code)]
     pub fn peek_deliverable(&self, blocked: SignalSet) -> Option<(u8, SigInfoSlot)> {
         let sig = (self.pending & !blocked).lowest()?;
-        Some((sig, self.info[sig as usize]))
+        Some((sig, self.peek_slot(sig)))
     }
 
-    /// 取出最低的可投递信号：清除 pending 位并返回信号号与信息槽；
+    /// 取出最低的可投递信号：弹出队首实例并返回信号号与信息槽；
     /// 无信号返回 None。
     #[allow(dead_code)]
     pub fn take_deliverable(&mut self, blocked: SignalSet) -> Option<(u8, SigInfoSlot)> {
         let sig = (self.pending & !blocked).lowest()?;
-        let slot = self.info[sig as usize];
-        self.pending.del(sig);
+        let slot = self.pop_sig(sig);
         Some((sig, slot))
     }
 }
@@ -400,8 +524,10 @@ impl SignalGroup {
 pub struct ThreadSig {
     /// 线程定向的已到达未投递信号位图。
     pending: SignalSet,
-    /// 与 pending 对应的信息槽。
-    info: [SigInfoSlot; 65],
+    /// 标准信号（1..=31）信息槽。
+    info: [SigInfoSlot; 32],
+    /// 线程定向实时信号（32..=64）FIFO 队列。
+    rt_queue: VecDeque<(u8, SigInfoSlot)>,
     /// 屏蔽位图。
     blocked: SignalSet,
     /// 信号备用栈（sigaltstack），默认禁用。
@@ -413,6 +539,7 @@ impl Clone for ThreadSig {
         Self {
             pending: self.pending,
             info: self.info,
+            rt_queue: self.rt_queue.clone(),
             blocked: self.blocked,
             alt_stack: self.alt_stack,
         }
@@ -421,6 +548,7 @@ impl Clone for ThreadSig {
     fn clone_from(&mut self, source: &Self) {
         self.pending = source.pending;
         self.info.copy_from_slice(&source.info);
+        self.rt_queue.clone_from(&source.rt_queue);
         self.blocked = source.blocked;
         self.alt_stack = source.alt_stack;
     }
@@ -431,7 +559,8 @@ impl ThreadSig {
     pub fn new() -> Self {
         Self {
             pending: 0,
-            info: [SigInfoSlot::default(); 65],
+            info: [SigInfoSlot::default(); 32],
+            rt_queue: VecDeque::new(),
             blocked: 0,
             alt_stack: AltStack::default(),
         }
@@ -440,27 +569,100 @@ impl ThreadSig {
     /// execve 后的状态重置：挂起与备用栈登记恢复默认。
     pub fn reset_for_exec(&mut self) {
         self.pending = 0;
-        self.info = [SigInfoSlot::default(); 65];
+        self.info = [SigInfoSlot::default(); 32];
+        self.rt_queue.clear();
         self.alt_stack = AltStack::default();
     }
 
-    /// 把信号 sig 置为挂起并写入信息槽；标准信号已在挂起时不更新信息槽。
+    /// 当前线程级已排队信号实例总数。
+    pub fn pending_count(&self) -> usize {
+        let std_mask = (1u64 << (SIGRTMIN - 1)) - 1;
+        (self.pending & std_mask).count_ones() as usize + self.rt_queue.len()
+    }
+
+    /// 检查线程挂起集中信号 `sig` 上是否已有同一 POSIX 定时器 `timer_id` 的未消费信号。
+    pub fn has_pending_timer(&self, sig: u8, timer_id: i32) -> bool {
+        if !self.pending.has(sig) {
+            return false;
+        }
+        if sig < SIGRTMIN {
+            true
+        } else {
+            self.rt_queue
+                .iter()
+                .any(|(s, sl)| *s == sig && sl.code == SI_TIMER && sl.timer_id == timer_id)
+        }
+    }
+
+    /// 把信号 sig 入队；标准信号已在挂起时不更新信息槽，实时信号按 FIFO 追加并可失败分配。
+    pub fn try_queue(&mut self, sig: u8, slot: SigInfoSlot) -> Result<(), Errno> {
+        if !(1..=64).contains(&sig) {
+            return Ok(());
+        }
+        if sig < SIGRTMIN {
+            if !self.pending.has(sig) {
+                self.info[sig as usize] = slot;
+                self.pending.add(sig);
+            }
+            return Ok(());
+        }
+        self.rt_queue.try_reserve(1).map_err(|_| Errno::Again)?;
+        self.rt_queue.push_back((sig, slot));
+        self.pending.add(sig);
+        Ok(())
+    }
+
+    /// 不可失败入队便捷封装。
+    #[allow(dead_code)]
     pub fn queue(&mut self, sig: u8, slot: SigInfoSlot) {
+        let _ = self.try_queue(sig, slot);
+    }
+
+    /// 清除信号 sig 的挂起位与所有已排队实例。
+    pub fn flush(&mut self, sig: u8) {
         if !(1..=64).contains(&sig) {
             return;
         }
-        if sig >= 32 || !self.pending.has(sig) {
-            self.info[sig as usize] = slot;
+        self.pending.del(sig);
+        if sig < SIGRTMIN {
+            self.info[sig as usize] = SigInfoSlot::default();
+        } else {
+            self.rt_queue.retain(|(s, _)| *s != sig);
         }
-        self.pending.add(sig);
     }
 
-    /// 清除信号 sig 的挂起位与信息槽。
-    #[allow(dead_code)]
-    pub fn flush(&mut self, sig: u8) {
-        if (1..=64).contains(&sig) {
+    /// 查看信号 `sig` 的队首信息槽（不移除）。
+    fn peek_slot(&self, sig: u8) -> SigInfoSlot {
+        if sig < SIGRTMIN {
+            self.info[sig as usize]
+        } else {
+            self.rt_queue
+                .iter()
+                .find(|(s, _)| *s == sig)
+                .map(|(_, slot)| *slot)
+                .unwrap_or_default()
+        }
+    }
+
+    /// 弹出信号 `sig` 的队首实例。
+    fn pop_sig(&mut self, sig: u8) -> SigInfoSlot {
+        if sig < SIGRTMIN {
             self.pending.del(sig);
+            let slot = self.info[sig as usize];
             self.info[sig as usize] = SigInfoSlot::default();
+            slot
+        } else {
+            let slot = self
+                .rt_queue
+                .iter()
+                .position(|(s, _)| *s == sig)
+                .and_then(|pos| self.rt_queue.remove(pos))
+                .map(|(_, slot)| slot)
+                .unwrap_or_default();
+            if !self.rt_queue.iter().any(|(s, _)| *s == sig) {
+                self.pending.del(sig);
+            }
+            slot
         }
     }
 
@@ -473,15 +675,14 @@ impl ThreadSig {
     #[allow(dead_code)]
     pub fn peek_deliverable(&self, mask: SignalSet) -> Option<(u8, SigInfoSlot)> {
         let sig = (self.pending & !mask).lowest()?;
-        Some((sig, self.info[sig as usize]))
+        Some((sig, self.peek_slot(sig)))
     }
 
-    /// 取出最低的可投递信号并清除挂起位。
+    /// 取出最低的可投递信号并弹出队首实例。
     #[allow(dead_code)]
     pub fn take_deliverable(&mut self, mask: SignalSet) -> Option<(u8, SigInfoSlot)> {
         let sig = (self.pending & !mask).lowest()?;
-        let slot = self.info[sig as usize];
-        self.pending.del(sig);
+        let slot = self.pop_sig(sig);
         Some((sig, slot))
     }
 
@@ -505,9 +706,12 @@ impl ThreadSig {
         self.blocked
     }
 
-    /// 清除线程定向挂起位图中掩码覆盖的信号位。
+    /// 清除线程定向挂起位图中掩码覆盖的信号位与对应实时队列项。
     pub fn clear_mask(&mut self, mask: SignalSet) {
         self.pending &= !mask;
+        if mask >> (SIGRTMIN - 1) != 0 {
+            self.rt_queue.retain(|(s, _)| !mask.has(*s));
+        }
     }
 
     /// 当前线程的备用栈登记。
@@ -569,7 +773,8 @@ impl ThreadSig {
         self.blocked = parent.blocked;
         self.alt_stack = parent.alt_stack;
         self.pending = 0;
-        self.info = [SigInfoSlot::default(); 65];
+        self.info = [SigInfoSlot::default(); 32];
+        self.rt_queue.clear();
     }
 
     /// clone(CLONE_THREAD|CLONE_VM) 新线程的信号状态：继承屏蔽字，挂起清零，备用栈重置为禁用
@@ -578,7 +783,8 @@ impl ThreadSig {
         self.blocked = parent.blocked;
         self.alt_stack = AltStack::default();
         self.pending = 0;
-        self.info = [SigInfoSlot::default(); 65];
+        self.info = [SigInfoSlot::default(); 32];
+        self.rt_queue.clear();
     }
 }
 
@@ -594,9 +800,9 @@ pub fn peek_any(
 
 fn slot_of(group: &SignalGroup, thread: &ThreadSig, sig: u8) -> SigInfoSlot {
     if thread.pending().has(sig) {
-        thread.info[sig as usize]
+        thread.peek_slot(sig)
     } else {
-        group.info[sig as usize]
+        group.peek_slot(sig)
     }
 }
 
@@ -607,17 +813,23 @@ pub fn take_any(
     mask: SignalSet,
 ) -> Option<(u8, SigInfoSlot)> {
     let sig = ((group.pending() | thread.pending()) & !mask).lowest()?;
-    let slot = slot_of(group, thread, sig);
-    if thread.pending().has(sig) {
-        thread.pending.del(sig);
+    let slot = if thread.pending().has(sig) {
+        thread.pop_sig(sig)
     } else {
-        group.flush(sig);
-    }
+        group.pop_sig(sig)
+    };
     Some((sig, slot))
 }
 
-/// 线程定向入队：按线程屏蔽字与组处置过滤后写入线程挂起集合。
-pub fn generate_thread(group: &SignalGroup, thread: &mut ThreadSig, sig: u8, slot: SigInfoSlot) {
+/// 受 `RLIMIT_SIGPENDING` 约束的线程定向信号产生入口；超限或内存不足返回 `EAGAIN`。
+pub fn try_generate_thread(
+    group: &SignalGroup,
+    thread: &mut ThreadSig,
+    sig: u8,
+    slot: SigInfoSlot,
+    current_total: usize,
+    limit: usize,
+) -> Result<(), Errno> {
     if !thread.blocked().has(sig) {
         let d = group.disposition(sig);
         let ignored = d.handler == SIG_IGN
@@ -627,12 +839,21 @@ pub fn generate_thread(group: &SignalGroup, thread: &mut ThreadSig, sig: u8, slo
                     DefaultAction::Ign | DefaultAction::Cont
                 ));
         if ignored {
-            return;
+            return Ok(());
         }
     }
-    thread.queue(sig, slot);
+    if sig >= SIGRTMIN && current_total >= limit {
+        return Err(Errno::Again);
+    }
+    thread.try_queue(sig, slot)?;
     super::sched::request_signal_wake();
     super::sched::request_pipe_wake();
+    Ok(())
+}
+
+/// 线程定向入队：按线程屏蔽字与组处置过滤后写入线程挂起集合。
+pub fn generate_thread(group: &SignalGroup, thread: &mut ThreadSig, sig: u8, slot: SigInfoSlot) {
+    let _ = try_generate_thread(group, thread, sig, slot, 0, usize::MAX);
 }
 
 /// 锁外信号产生入口（kill/tgkill）：取 REGISTRY 锁并调用 generate。

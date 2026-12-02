@@ -399,7 +399,7 @@ FS 通过 `fs::mapping` 注册 MM 映射钩子：注册后，长度改变先由 
 | 类别 | 缺口 |
 |---|---|
 | 基础调用 | 伪终端（PTY）、完整 TTY 行规程与 `SIGWINCH` 尚未实现；文件锁强制锁与异步通知未实现 |
-| 信号残余 | RT 排队、core 位与控制终端作业控制信号等偏差与欠账集中登记 §4.5 |
+| 信号残余 | core 位与控制终端作业控制信号等偏差与欠账集中登记 §4.5 |
 | ELF（动态库） | 内核不加载 DT_NEEDED 库（由用户态解释器完成）；`dlopen` 复杂场景待进一步覆盖 |
 | mm | 用户可捕获的 `SIGBUS` 文件后备故障信号处理器；用户页执行禁止（NX）；通用读写页缓存与换出 |
 | fs | FAT `getdents`/重命名/符号链接；Ext4 外部 xattr 持久化与异常断电后自动日志重放 |
@@ -453,14 +453,14 @@ IGN 或 DFL 且默认动作属 Ign/Cont 静默丢弃。同步（硬件）信号�
 | sigaltstack | 备用栈按线程独立维护（`fork` 继承、`clone(CLONE_THREAD|CLONE_VM)` 新线程重置为 `SS_DISABLE`、`execve` 重置）；启用时按架构校验 `MINSIGSTKSZ`（rv64 2048、la64 4096，不足返 `ENOMEM`）；支持 `SS_DISABLE`、`SS_ONSTACK` 状态回写与 `SS_AUTODISARM`（投递自动解除、`rt_sigreturn` 从 `uc_stack` 恢复）；在备用栈上调用修改返 `EPERM`；非法 `ss_flags` 返 `EINVAL`；区间上界不可表达返 `EFAULT`；`SA_ONSTACK` 建帧校验不越出备用栈下界 | 与 Linux 一致（原缺陷 12 已修复）；`SA_ONSTACK` handler 期间的运行期栈溢出防护依赖常规页保护 |
 | IGN 冲刷 | rt_sigaction 转 IGN/DFL-Ign 时无条件清除该信号的待处理位，被屏蔽的信号也清除 | 与 Linux 一致：Linux 6.12 `do_sigaction` 同样无条件冲刷，POSIX 3.3.1.3 要求被屏蔽的信号也丢弃 |
 | sigtimedwait | 等待集命中时直接消费等待集内信号（含已屏蔽信号），调度器信号唤醒通道同步放宽到等待集 | 与 Linux 一致（原缺陷 10 已修复） |
-| sigqueueinfo | RT 信号无排队（位图合并语义）；保留码 si_value 经 addr 槽落位 | 未实现：实时信号排队，见欠账 |
+| sigqueueinfo | 实时信号（`32..=64`）按 FIFO 队列独立保留多个待处理实例（`siginfo` 完整保留 `si_code`/`si_errno`/`si_pid`/`si_uid`/`si_value`，`take_any` 按最低编号加同编号 FIFO 投递，队空时清除 `pending` 位），受目标线程组 `RLIMIT_SIGPENDING` 限额约束（`rt_sigqueueinfo`/`rt_tgsigqueueinfo` 超限或内存不足返 `EAGAIN`），标准信号（`1..=31`）维持位图合并；`rt_sigaction` 转忽略同步冲刷组级与线程级队列 | 与 Linux 一致 |
 | 终止与 core | 无 core dump：Core 类信号死亡恒 CLD_KILLED，wait status 无 0x80 位（Linux CLD_DUMPED + WCOREDUMP） | 未实现 |
-| 同步信号 si_code | 固定 SEGV_MAPERR/ILL_ILLOPC/BUS_ADRALN/TRAP_BRKPT，未细分 ACCERR/ADRERR；la handler 期间 FPU 异常回投 SIGFPE（fcsr_pending）未实现 | 未实现 |
+| 同步信号 si_code | 区分 `SEGV_MAPERR`（未映射）与 `SEGV_ACCERR`（已映射但权限不足，如 `PROT_NONE` 或只读页写违例）、`BUS_ADRALN`（非对齐）、`BUS_ADRERR`（文件映射整页越过 EOF）与 `BUS_OBJERR`（后端文件 I/O 失败）、`ILL_ILLOPC` 与 `TRAP_BRKPT`；LoongArch `rt_sigreturn` 校验 `fcsr` 已使能挂起异常位并按 `FPE_FLTINV`/`FPE_FLTDIV`/`FPE_FLTOVF`/`FPE_FLTUND`/`FPE_FLTRES` 回投 `SIGFPE` | 与 Linux 一致 |
 | stub | 无 vDSO，stub 内嵌帧内，无 icache flush（QEMU 语义一致）；rt_sigreturn badframe 按 force_sigsegv 式收敛（处置复位、不重试投递；Linux force_sig 在装 SIGSEGV handler 时可循环） | 设计：无 icache flush，QEMU 语义一致；取舍，理由待补：badframe 时收敛不重试 |
 | kill 族 | 按调用方与目标凭证（ruid/euid 对目标 ruid/suid）、CAP_KILL 及同会话 SIGCONT 例外鉴权，无权返回 EPERM（覆盖 kill/tkill/tgkill/rt_sigqueueinfo/rt_tgsigqueueinfo/pidfd_send_signal）；kill 的 pid 为正时发往目标线程组，pid<0 发往进程组 -pid，pid==0 发往调用者进程组，pid==-1 发往除 init 与调用者外的全部进程（任一目标获准即返 0，全部无权返 EPERM）；tgkill 要求 tid 存在且属于给定 tgid，不匹配返回 ESRCH | 与 Linux 一致（原缺陷 3 已修复） |
 | sigpending/sigsetsize | rt_sigpending 接受 sigsetsize ≤ 8 并仅回写前 sigsetsize 字节，大于 8 返回 EINVAL | 与 Linux 一致（原缺陷 9 已修复） |
 
-**欠账**（下一里程碑）：控制终端作业控制信号与孤儿进程组 SIGHUP/SIGCONT；RT 信号排队；ITIMER_VIRTUAL/ITIMER_PROF；
+**欠账**（下一里程碑）：控制终端作业控制信号与孤儿进程组 SIGHUP/SIGCONT；ITIMER_VIRTUAL/ITIMER_PROF；
 restart_syscall(219) 精确重启。
 
 ## 5. sync 锁模型

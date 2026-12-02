@@ -224,8 +224,9 @@ pub fn user_task_entry() -> ! {
                                             thread.signal.reset_alt_stack();
                                         }
                                         if d.flags & crate::syscall::signal::SA_RESETHAND != 0 {
-                                            rec.signal
-                                                .set_disposition(sig, SignalDisposition::default());
+                                            let mut reset = d;
+                                            reset.handler = SIG_DFL;
+                                            rec.signal.set_disposition(sig, reset);
                                         }
                                         SignalCheckpoint::Continue
                                     }
@@ -485,6 +486,9 @@ pub fn user_task_entry() -> ! {
                         if result.is_ok() { Action::Continue } else {
                             use crate::mm::address_space::MapError;
                             let kind = match result {
+                                Err(MapError::PermissionDenied) => {
+                                    trap::UserFaultKind::PagePermissionFault
+                                }
                                 Err(MapError::FileFault) => trap::UserFaultKind::FileBusError,
                                 Err(MapError::FileIo) => trap::UserFaultKind::FileIoError,
                                 Err(MapError::OutOfMemory) => trap::UserFaultKind::UserFaultOom,
@@ -2476,7 +2480,7 @@ fn can_send_signal(
 
 /// rt_sigqueueinfo(2)：向目标进程发送携带 siginfo 的信号。
 /// 校验保留 si_code、sig 范围、发送权限与目标存在性；siginfo 按 _rt 布局解析。
-/// 标准信号与实时信号统一位图登记（偏差登记 docs/ostd-contracts.md §4.5）。
+/// 标准信号（1..=31）位图合并，实时信号（32..=64）按 FIFO 排队并受 `RLIMIT_SIGPENDING` 约束。
 fn queue_info(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     // pid_t 32 位：截断后按符号解释。
     let pid = args[0] as u32 as i32;
@@ -2517,10 +2521,10 @@ fn queue_info(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     let mut locked = REGISTRY.lock();
     let reg = &mut *locked;
     let index = reg
-        .records
-        .iter()
-        .position(|r| r.pid == target && r.exit.is_none())
+        .group_index(target)
+        .filter(|i| reg.records[*i].exit.is_none())
         .ok_or(Errno::NoProcess)?;
+    let target_tgid = reg.records[index].pid;
     if !can_send_signal(
         sender_tgid,
         sender_sid,
@@ -2539,16 +2543,21 @@ fn queue_info(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
         code,
         errno: i32::from_ne_bytes(raw[4..8].try_into().unwrap_or([0; 4])),
         pid: u32::from_ne_bytes(raw[16..20].try_into().unwrap_or([0; 4])),
+        uid: u32::from_ne_bytes(raw[20..24].try_into().unwrap_or([0; 4])),
         addr: usize::from_ne_bytes(raw[24..32].try_into().unwrap_or([0; 8])),
         ..Default::default()
     };
-    super::deliver_jobctl_side_effects(reg, index, sig as u8);
+    let current_total = reg.group_pending_count(target_tgid);
+    let limit = reg.records[index].rlimits[11][0].min(usize::MAX as u64) as usize;
     let blocked = reg
         .threads
         .iter()
-        .find(|t| t.tgid == target)
+        .find(|t| t.tgid == target_tgid)
         .map_or(0, |t| t.signal.blocked());
-    reg.records[index].signal.generate(sig as u8, slot, blocked);
+    super::deliver_jobctl_side_effects(reg, index, sig as u8);
+    reg.records[index]
+        .signal
+        .try_generate(sig as u8, slot, blocked, current_total, limit)?;
     sched::request_signal_wake();
     Ok(0)
 }
@@ -2583,6 +2592,7 @@ fn kill_or_tgkill(parent: Pid, nr: usize, args: [usize; 6]) -> Result<usize, Err
         // kill(2) 恒 SI_USER(=0)；tkill/tgkill 发内核保留码 SI_TKILL，si_pid 为发送者线程组号。
         code: if nr == sysnr::KILL { 0 } else { SI_TKILL },
         pid: sender_tgid as u32,
+        uid: sender_ruid,
         ..Default::default()
     };
     if nr == sysnr::TKILL {
@@ -2613,9 +2623,19 @@ fn kill_or_tgkill(parent: Pid, nr: usize, args: [usize; 6]) -> Result<usize, Err
             return Ok(0);
         }
         super::deliver_jobctl_side_effects(reg, index, sig as u8);
+        let target_tgid = reg.records[index].pid;
+        let current_total = reg.group_pending_count(target_tgid);
+        let limit = reg.records[index].rlimits[11][0].min(usize::MAX as u64) as usize;
         let group = &reg.records[index];
         let thread = &mut reg.threads[tid_index];
-        super::signal::generate_thread(&group.signal, &mut thread.signal, sig as u8, slot);
+        let _ = super::signal::try_generate_thread(
+            &group.signal,
+            &mut thread.signal,
+            sig as u8,
+            slot,
+            current_total,
+            limit,
+        );
         return Ok(0);
     }
     if nr == sysnr::TGKILL {
@@ -2647,13 +2667,23 @@ fn kill_or_tgkill(parent: Pid, nr: usize, args: [usize; 6]) -> Result<usize, Err
             return Ok(0);
         }
         super::deliver_jobctl_side_effects(reg, index, sig as u8);
+        let target_tgid = reg.records[index].pid;
+        let current_total = reg.group_pending_count(target_tgid);
+        let limit = reg.records[index].rlimits[11][0].min(usize::MAX as u64) as usize;
         let group = &reg.records[index];
         let thread = reg
             .threads
             .iter_mut()
             .find(|t| t.tid == tid)
             .ok_or(Errno::NoProcess)?;
-        super::signal::generate_thread(&group.signal, &mut thread.signal, sig as u8, slot);
+        let _ = super::signal::try_generate_thread(
+            &group.signal,
+            &mut thread.signal,
+            sig as u8,
+            slot,
+            current_total,
+            limit,
+        );
         return Ok(0);
     }
     // pid_t 为 32 位：截断后再按符号解释，兼容寄存器零扩展/符号扩展。
@@ -2683,13 +2713,19 @@ fn kill_or_tgkill(parent: Pid, nr: usize, args: [usize; 6]) -> Result<usize, Err
             return Ok(0);
         }
         super::deliver_jobctl_side_effects(reg, index, sig as u8);
+        let target_tgid = reg.records[index].pid;
+        let current_total = reg.group_pending_count(target_tgid);
+        let limit = reg.records[index].rlimits[11][0].min(usize::MAX as u64) as usize;
         // 进程定向：排入线程组的待处理集合，任一未屏蔽它的线程都可取走。
         let blocked = reg
             .threads
             .iter()
             .find(|t| t.tgid == target)
             .map_or(0, |t| t.signal.blocked());
-        reg.records[index].signal.generate(sig as u8, slot, blocked);
+        let _ =
+            reg.records[index]
+                .signal
+                .try_generate(sig as u8, slot, blocked, current_total, limit);
         return Ok(0);
     }
     let mut permitted = false;
@@ -2723,12 +2759,20 @@ fn kill_or_tgkill(parent: Pid, nr: usize, args: [usize; 6]) -> Result<usize, Err
             permitted = true;
             if sig != 0 {
                 super::deliver_jobctl_side_effects(reg, idx, sig as u8);
+                let current_total = reg.group_pending_count(r_pid);
+                let limit = reg.records[idx].rlimits[11][0].min(usize::MAX as u64) as usize;
                 let blocked = reg
                     .threads
                     .iter()
                     .find(|t| t.tgid == r_pid)
                     .map_or(0, |t| t.signal.blocked());
-                reg.records[idx].signal.generate(sig as u8, slot, blocked);
+                let _ = reg.records[idx].signal.try_generate(
+                    sig as u8,
+                    slot,
+                    blocked,
+                    current_total,
+                    limit,
+                );
             }
         }
     }
@@ -3125,6 +3169,7 @@ fn pidfd_send_signal(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
             code,
             errno: i32::from_ne_bytes(raw[4..8].try_into().unwrap_or([0; 4])),
             pid: u32::from_ne_bytes(raw[16..20].try_into().unwrap_or([0; 4])),
+            uid: u32::from_ne_bytes(raw[20..24].try_into().unwrap_or([0; 4])),
             addr: usize::from_ne_bytes(raw[24..32].try_into().unwrap_or([0; 8])),
             ..Default::default()
         }
@@ -3132,21 +3177,38 @@ fn pidfd_send_signal(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
         SigInfoSlot {
             code: 0,
             pid: caller_tgid as u32,
+            uid: caller_ruid,
             ..Default::default()
         }
     };
     if sig == 0 || reg.records[target_idx].exit.is_some() {
         return Ok(0);
     }
+    let current_total = reg.group_pending_count(target_pid);
+    let limit = reg.records[target_idx].rlimits[11][0].min(usize::MAX as u64) as usize;
     super::deliver_jobctl_side_effects(reg, target_idx, sig as u8);
     let blocked = reg
         .threads
         .iter()
         .find(|t| t.tgid == target_pid)
         .map_or(0, |t| t.signal.blocked());
-    reg.records[target_idx]
-        .signal
-        .generate(sig as u8, slot, blocked);
+    if user_info.is_some() {
+        reg.records[target_idx].signal.try_generate(
+            sig as u8,
+            slot,
+            blocked,
+            current_total,
+            limit,
+        )?;
+    } else {
+        let _ = reg.records[target_idx].signal.try_generate(
+            sig as u8,
+            slot,
+            blocked,
+            current_total,
+            limit,
+        );
+    }
     sched::request_signal_wake();
     Ok(0)
 }
@@ -5461,13 +5523,23 @@ fn tgsigqueueinfo(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
         code,
         errno: i32::from_ne_bytes(raw[4..8].try_into().unwrap_or([0; 4])),
         pid: u32::from_ne_bytes(raw[16..20].try_into().unwrap_or([0; 4])),
+        uid: u32::from_ne_bytes(raw[20..24].try_into().unwrap_or([0; 4])),
         addr: usize::from_ne_bytes(raw[24..32].try_into().unwrap_or([0; 8])),
         ..Default::default()
     };
+    let current_total = reg.group_pending_count(tgid as usize);
+    let limit = reg.records[g_idx].rlimits[11][0].min(usize::MAX as u64) as usize;
     super::deliver_jobctl_side_effects(reg, g_idx, sig as u8);
     let group = &reg.records[g_idx];
     let thread = &mut reg.threads[t_idx];
-    super::signal::generate_thread(&group.signal, &mut thread.signal, sig as u8, slot);
+    super::signal::try_generate_thread(
+        &group.signal,
+        &mut thread.signal,
+        sig as u8,
+        slot,
+        current_total,
+        limit,
+    )?;
     Ok(0)
 }
 

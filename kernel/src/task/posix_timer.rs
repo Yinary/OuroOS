@@ -8,7 +8,7 @@ use core::time::Duration;
 use crate::mm::user_access;
 use crate::syscall::Errno;
 
-use super::signal::{SigInfoSlot, SignalSet, SignalSetExt, SIGALRM, SI_TIMER};
+use super::signal::{SigInfoSlot, SignalSet, SIGALRM, SI_TIMER};
 use super::task::Pid;
 use super::{recompute_next_itimer, sched, ProcessRecord, Registry, REGISTRY};
 
@@ -266,7 +266,7 @@ pub(super) fn fire_process_timers(
             }
             TimerNotify::Signal { sig } => {
                 let sig_bit: SignalSet = 1u64 << (sig - 1);
-                let already_pending = reg.records[idx].signal.pending().has(sig);
+                let already_pending = reg.records[idx].signal.has_pending_timer(sig, timer_id);
                 if already_pending {
                     let t = &mut reg.records[idx].posix_timers[t_idx];
                     t.overrun_pending = t
@@ -302,7 +302,8 @@ pub(super) fn fire_process_timers(
                     .iter()
                     .position(|th| th.tid == tid && th.tgid == tgid)
                 {
-                    let already_pending = reg.threads[th_idx].signal.pending().has(sig);
+                    let already_pending =
+                        reg.threads[th_idx].signal.has_pending_timer(sig, timer_id);
                     if already_pending {
                         let t = &mut reg.records[idx].posix_timers[t_idx];
                         t.overrun_pending = t
