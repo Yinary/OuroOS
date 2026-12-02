@@ -517,7 +517,7 @@ IGN 或 DFL 且默认动作属 Ign/Cont 静默丢弃。同步（硬件）信号�
 | Ext4 可写准入 | incompat/ro_compat 使用适配器白名单；有日志卷允许 `EXT4_FEATURE_INCOMPAT_RECOVER` 与未干净卸载状态并在挂载前自动执行 JBD2 两阶段重放（要求日志 inode 为 8、无外部日志、卷块数不超过 2^32 且非 `EXT4_ERROR_FS`）；JBD2 日志允许无特性 classic 与 64bit+checksum_v3（crc32c 类型强制），其余组合精确拒绝；可写准入不满足或日志恢复失败时自动降级为只读挂载（`noload`），启动入口不再因根卷失败 `expect` panic |
 | 只读与恢复 | `rsext4-readonly` 或运行期降级只读禁止 Ext4 适配层写入（`/proc/mounts` 报告 `ro`，`statfs` 置 `ST_RDONLY`）；可写有日志卷默认开启 `replay_journal` 并在重放后重新持久化恢复位 |
 | Ext4 元数据布局 | rsext4 按超级块的 `s_desc_size`、`s_inode_size` 读取布局，不固定为 64 字节描述符或 128 字节 inode；4 KiB 限制来自后端 `BLOCK_SIZE` |
-| inode 标识 | 最高位区分 FAT 与 Ext4；Ext4 拒绝该位已置位的 inode，FAT 从 `0x8000_0000` 分配虚拟编号 |
+| inode 标识 | 统一由 `fs/vfs.rs` 静态划分互不相交的内核句柄区间（Ext4 `1..0x2000_0000`、Ext2 `0x2000_0000..0x3000_0000`、memfd `0x3000_0000..0x4000_0000`、procfs `<pid>` `0x4000_0000..0x7FFF_0000`、FAT `0x8000_0000..0xFFFF_F000`、procfs 静态节点 `0xFFFF_F000..=0xFFFF_FFFF`），经 `vfs::classify` 零锁分发并由 `VfsInodeId(dev, ino)` 表达跨挂载身份；集中式 `vfs::MOUNTS` 统一登记挂载记录与 `/proc/mounts` 快照 |
 | 共享页与普通读写 | read 叠加已有共享页，write 更新后端后同步已有共享页；truncate 改变长度前检查存活共享页，当前单核非抢占路径中检查后直接进入截断，不允许中途调度；成功初始化的共享页在最后释放时尝试写回，长度限于当前 EOF 内；失败限制见 §6.5 |
 | 显式同步 | Ext4 fsync 先写回该 inode 的驻留共享页，再同步后端缓存、日志、`BlockCache` 全部脏块与底层块设备 `flush`；关机时同步并卸载可写根卷，释放块缓存物理页帧；FAT fsync 返回 ENOTSUP |
 | 块缓存与帧记账 | `BlockCache` 数据存放于独占 `OwnedFrame`（上限 4096 块 = 16 MiB），按需分配，OOM 时淘汰既有槽或直通底层；持有帧数计入 `fs::retained_frames()`（任务退出帧守恒自检）与 `/proc/meminfo` 的 `Buffers`/`MemAvailable` 字段 |
@@ -548,7 +548,7 @@ IGN 或 DFL 且默认动作属 Ign/Cont 静默丢弃。同步（硬件）信号�
 
 | 项 | 现状 / 计划 |
 |---|---|
-| inode 与挂载身份 | 最高位分流；FAT 依赖 `(mount, path)` 登记序号，cwd/目录 FD 保存路径字符串。需统一挂载与对象身份 |
+| inode 与挂载身份 | 已收口基础架构（`vfs/inode-identity`）：`fs/vfs.rs` 静态划分互不相交句柄区间（修复 ext2/memfd 重叠与 FAT/procfs 高位碰撞）、统一 `VfsInodeId(dev, ino)` 与集中式挂载表；FAT 卸载先刷盘再移除挂载记录以支持失败重试 |
 | 路径与文件操作 | 状态查询已有链接与尾斜杠处理，open/exec 尚未统一；rename 目前保护在用目录并仅支持普通移动与 NOREPLACE；link/symlink、已删目录的相对路径及完整身份权限检查等缺口见 §4 |
 | FAT 接口 | 无目录遍历与时间字段，每次 read/write/stat 按路径重开，打开后 unlink 返回 EBUSY；需补齐统一接口 |
 | 共享页修改跟踪与写回 | 无脏状态，未修改页与只读映射也会尝试写回；只读 Ext4 根卷写回被拒绝并记日志。需 MM 提供修改跟踪，FS 保留失败数据并支持重试 |
@@ -556,7 +556,7 @@ IGN 或 DFL 且默认动作属 Ign/Cont 静默丢弃。同步（硬件）信号�
 | 堆与栈预算 | exec 整镜像读入 Vec，rsext4 单次 extent run 可分配 1 MiB；I/O 和目录临时缓冲区虽可失败分配，仍有分配开销，部分路径保留页大小栈缓冲区。需测量内存与性能成本 |
 | 分配失败覆盖 | 内核堆已改为按需动态扩展，管道 `VecDeque` 扩容与第三方 `rsext4` 运行期缓存/块读写/目录/extent/重放缓冲均已收口为可失败 `try_reserve_exact`（返回 `ENOMEM`） |
 | 脏卷启动与恢复 | 已收口（`fs/jbd2-recovery`）：可写有日志卷挂载时自动执行两阶段 JBD2 重放（含跨事务 revoke 与 v3 校验和验证）；恢复失败、带 `EXT4_ERROR_FS` 或无日志脏卷自动降级为只读挂载，启动入口记录错误日志不再 `expect` panic |
-| FAT 卸载失败 | 先移除挂载记录，再调用消费式 unmount；失败时记录已丢失。需确定可重试的同步与卸载流程 |
+| FAT 卸载失败 | 已收口（`vfs/inode-identity`）：卸载前先刷新底层块设备，失败时保留挂载记录供重试，刷盘成功后再注销挂载并调用消费式 unmount |
 | 目录完整性与后端审计 | 已收口（`fs/rsext4-audit`）：目录线性查找与 `read_dir_at` 校验和失败返回 `EUCLEAN`，目录项迭代强校验对齐与长度，第三方运行期路径的 `unwrap`/`expect`/`unreachable!` 与不可失败分配均已清除 |
 | 块设备框架边界 | 同步轮询，无中断驱动或请求队列；DMA 页仍走受限的裸 `frame_alloc`，初始化分配失败返回物理 0。需完善失败处理与请求生命周期 |
 

@@ -1,6 +1,6 @@
 //! 与后端无关的文件属性与路径解析。
 #![deny(unsafe_code)]
-use super::{ext2_mount, ext4, fat, lookup, FAT_INODE};
+use super::{ext2_mount, ext4, fat, lookup, vfs};
 use crate::syscall::Errno;
 use alloc::string::String;
 
@@ -146,15 +146,22 @@ pub(super) fn metadata(ino: u32) -> Result<Metadata, Errno> {
             ..Default::default()
         });
     }
-    if super::memfd::is_memfd_ino(ino) {
-        return super::memfd::metadata(ino);
-    }
-    if ext2_mount::is_handle(ino) {
-        ext2_mount::metadata(ino)
-    } else if ino & FAT_INODE != 0 {
-        fat::metadata(ino)
-    } else {
-        ext4::metadata(ino)
+    match vfs::classify(ino) {
+        vfs::BackendKind::Memfd => super::memfd::metadata(ino),
+        vfs::BackendKind::Ext2 => ext2_mount::metadata(ino),
+        vfs::BackendKind::Fat => fat::metadata(ino),
+        vfs::BackendKind::Ext4 => ext4::metadata(ino),
+        vfs::BackendKind::ProcFs => {
+            let (mode, size, links, _) = super::stat(ino)?;
+            Ok(Metadata {
+                ino: ino as u64,
+                mode,
+                links: u32::from(links),
+                size,
+                block_size: 4096,
+                ..Default::default()
+            })
+        }
     }
 }
 

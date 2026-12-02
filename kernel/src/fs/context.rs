@@ -826,7 +826,7 @@ impl Context {
 
     /// 持有调用方已验证的工作目录。根目录无需额外保留。
     pub(crate) fn set_cwd(&mut self, path: String, ino: u32) -> Result<(), Errno> {
-        let retained = (path != "/" && ino & fs::FAT_INODE == 0).then_some(ino);
+        let retained = (path != "/" && !fs::vfs::is_fat(ino)).then_some(ino);
         self.cwd = directory_path(path, retained)?;
         Ok(())
     }
@@ -1837,7 +1837,7 @@ impl Context {
             let Kind::Inode { ino, .. } = &f.kind else {
                 return Err(Errno::InappropriateIoctl);
             };
-            if (*ino & 0x8000_0000 != 0) || fs::procfs::is_virtual_ino(*ino) {
+            if fs::vfs::is_fat(*ino) || fs::vfs::is_procfs(*ino) {
                 return Err(Errno::InappropriateIoctl);
             }
             if cmd == FS_IOC_GETFLAGS {

@@ -40,12 +40,7 @@ static INODE_FLAGS: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
 /// 判断 inode 是否属于已挂载的 Ext4 根卷（使用落盘外部 xattr 块与 `i_flags`）。
 #[inline]
 fn is_ext4_ino(ino: u32) -> bool {
-    ino != 0
-        && ino & super::FAT_INODE == 0
-        && !super::ext2_mount::is_handle(ino)
-        && !super::memfd::is_memfd_ino(ino)
-        && !super::procfs::is_virtual_ino(ino)
-        && super::ext4::mounted()
+    super::vfs::is_ext4(ino) && super::ext4::mounted()
 }
 
 /// 读取指定 inode 的 FS_IOC_GETFLAGS 标志位；Ext4 inode 优先读取落盘 `i_flags`。

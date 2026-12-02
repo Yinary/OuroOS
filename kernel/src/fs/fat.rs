@@ -8,38 +8,11 @@ use fatfs::{FileSystem, FsOptions, IoBase, IoError, Read, Seek, SeekFrom, Write}
 static MOUNTS: DebugMutex<Vec<Mount>> = DebugMutex::new("FAT_MOUNTS", Vec::new());
 static MOUNT_COUNT: AtomicUsize = AtomicUsize::new(0);
 static NEXT_DEVICE: AtomicU32 = AtomicU32::new(2);
-static NEXT: AtomicU32 = AtomicU32::new(0x8000_0000);
+static NEXT: AtomicU32 = AtomicU32::new(super::vfs::FAT_HANDLE_START);
 
 /// 当前是否存在已挂载的 FAT 卷，用于无挂载时的无锁快路径。
 pub(super) fn has_mounts() -> bool {
     MOUNT_COUNT.load(Ordering::Acquire) != 0
-}
-
-/// 判断路径本身或其子目录是否有挂载点。
-/// 挂载记录快照（/proc/mounts 用）：(设备名, 挂载点)
-pub(super) fn mount_list() -> Vec<(String, String)> {
-    MOUNTS
-        .lock()
-        .iter()
-        .map(|m| {
-            (
-                alloc::format!("/dev/vd{}{}", (b'a' + m.device as u8) as char, ""),
-                m.path.clone(),
-            )
-        })
-        .collect()
-}
-
-pub(super) fn contains_mount(path: &str) -> bool {
-    if !has_mounts() {
-        return false;
-    }
-    MOUNTS.lock().iter().any(|m| {
-        m.path == path
-            || m.path
-                .strip_prefix(path)
-                .is_some_and(|s| s.starts_with('/'))
-    })
 }
 struct Node {
     ino: u32,
@@ -145,6 +118,7 @@ pub fn mount(source: &str, target: &str) -> Result<(), Errno> {
         entry.map_err(error)?;
     }
     mounts.try_reserve(1).map_err(|_| Errno::NoMem)?;
+    super::vfs::register_mount(super::vfs::MountKind::Fat, source, target, id, false)?;
     mounts.push(Mount {
         device: NEXT_DEVICE.fetch_add(1, Ordering::Relaxed) as u64,
         disk: id,
@@ -183,7 +157,7 @@ pub(super) fn resolve_source(source: &str) -> Result<(usize, usize), Errno> {
     crate::fs::lookup_blk_node(source).ok_or(Errno::NoDevice)
 }
 
-/// 无打开引用时卸载并刷回 FAT 元数据。
+/// 无打开引用时先刷盘再卸载，避免刷盘失败时丢失挂载记录（可重试）。
 pub fn unmount(target: &str) -> Result<(), Errno> {
     let mut mounts = MOUNTS.lock();
     let i = mounts
@@ -193,9 +167,14 @@ pub fn unmount(target: &str) -> Result<(), Errno> {
     if mounts[i].nodes.iter().any(|n| n.opens != 0) {
         return Err(Errno::Busy);
     }
+    // 在移除挂载记录前先行强制刷新底层块设备；若失败保留记录以允许调用方重试。
+    drivers::flush(mounts[i].disk).map_err(|_| Errno::Io)?;
     let m = mounts.remove(i);
     MOUNT_COUNT.store(mounts.len(), Ordering::Release);
-    m.fs.unmount().map_err(error)
+    super::vfs::unregister_mount(target);
+    let res = m.fs.unmount().map_err(error);
+    let _ = drivers::flush(m.disk);
+    res
 }
 fn node(m: &mut Mount, path: &str) -> Result<u32, Errno> {
     if let Some(n) = m.nodes.iter().find(|n| n.path == path) {
@@ -203,6 +182,9 @@ fn node(m: &mut Mount, path: &str) -> Result<u32, Errno> {
     }
     m.nodes.try_reserve(1).map_err(|_| Errno::NoMem)?;
     let ino = NEXT.fetch_add(1, Ordering::Relaxed);
+    if ino >= super::vfs::FAT_HANDLE_END {
+        return Err(Errno::TooManyFiles);
+    }
     m.nodes.push(Node {
         ino,
         path: string(path)?,

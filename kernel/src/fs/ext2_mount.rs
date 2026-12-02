@@ -8,8 +8,8 @@ use super::{
 use crate::{drivers, sync::DebugMutex, syscall::Errno};
 use alloc::{string::String, vec::Vec};
 
-pub(super) const FIRST_HANDLE: u32 = 0x2000_0000;
-const END_HANDLE: u32 = 0x4000_0000;
+pub(super) const FIRST_HANDLE: u32 = super::vfs::EXT2_HANDLE_START;
+const END_HANDLE: u32 = super::vfs::EXT2_HANDLE_END;
 
 static MOUNTS: DebugMutex<Mounts> = DebugMutex::new(
     "EXT2_MOUNTS",
@@ -29,7 +29,6 @@ struct Mounts {
 struct Mount {
     volume: Volume<Partition>,
     disk: usize,
-    source: String,
     target: String,
     dev: u64,
     nodes: Vec<Node>,
@@ -191,15 +190,14 @@ pub(super) fn mount(
         return Err(Errno::Busy);
     }
     mounts.volumes.try_reserve(1).map_err(|_| Errno::NoMem)?;
-    let source = string(source)?;
     let target = string(target)?;
     let dev = mounts.next_dev;
     let next_dev = dev.checked_add(1).ok_or(Errno::TooManyFiles)?;
     let volume = Volume::open(Partition { disk, start, len }, readonly).map_err(error)?;
+    super::vfs::register_mount(super::vfs::MountKind::Ext2, source, &target, disk, readonly)?;
     mounts.volumes.push(Mount {
         volume,
         disk,
-        source,
         target,
         dev,
         nodes: Vec::new(),
@@ -218,34 +216,9 @@ pub(super) fn is_mountpoint(path: &str) -> bool {
     MOUNTS.lock().volumes.iter().any(|m| m.target == path)
 }
 
-/// 判断路径或其子目录是否包含 Ext2 挂载点。
-pub(super) fn contains_mount(path: &str) -> bool {
-    MOUNTS
-        .lock()
-        .volumes
-        .iter()
-        .any(|m| within(&m.target, path))
-}
-
 /// 判断磁盘是否有挂载中的 Ext2 分区。
 pub(super) fn uses_disk(disk: usize) -> bool {
     MOUNTS.lock().volumes.iter().any(|m| m.disk == disk)
-}
-
-/// 复制挂载源、挂载点和只读状态供 /proc/mounts 使用。
-pub(super) fn mount_list() -> Result<Vec<(String, String, bool)>, Errno> {
-    let mounts = MOUNTS.lock();
-    let mut list = Vec::new();
-    list.try_reserve_exact(mounts.volumes.len())
-        .map_err(|_| Errno::NoMem)?;
-    for mount in &mounts.volumes {
-        list.push((
-            string(&mount.source)?,
-            string(&mount.target)?,
-            mount.volume.readonly(),
-        ));
-    }
-    Ok(list)
 }
 
 /// 解析 Ext2 卷内路径。命中挂载点后的查找错误直接返回。
@@ -293,7 +266,9 @@ pub(super) fn remount_readonly(target: &str) -> Result<(), Errno> {
         return Ok(());
     }
     require_idle(mount)?;
-    mount.volume.set_readonly().map_err(error)
+    mount.volume.set_readonly().map_err(error)?;
+    super::vfs::set_mount_readonly(target, true);
+    Ok(())
 }
 
 /// 若卷无存活引用，刷写成功后移除其挂载记录。
@@ -308,6 +283,7 @@ pub(super) fn unmount(target: &str) -> Result<(), Errno> {
     require_idle(mount)?;
     mount.volume.sync().map_err(error)?;
     mounts.volumes.remove(index);
+    super::vfs::unregister_mount(target);
     Ok(())
 }
 
