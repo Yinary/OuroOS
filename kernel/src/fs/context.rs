@@ -177,116 +177,8 @@ struct FifoEntry {
 /// 锁序约定：始终先锁 FIFOS 再锁单条 Pipe，严禁反向加锁。
 static FIFOS: Mutex<Vec<FifoEntry>> = Mutex::new(Vec::new());
 
-/// 控制台终端（fd 0/1/2）共享状态：按 asm-generic termios/termios2/winsize
-/// 布局保存行规程参数、窗口尺寸与前台进程组号。
-struct ConsoleTty {
-    c_iflag: u32,
-    c_oflag: u32,
-    c_cflag: u32,
-    c_lflag: u32,
-    c_line: u8,
-    c_cc: [u8; 19],
-    c_ispeed: u32,
-    c_ospeed: u32,
-    ws_row: u16,
-    ws_col: u16,
-    ws_xpixel: u16,
-    ws_ypixel: u16,
-    fg_pgrp: i32,
-}
-
-impl ConsoleTty {
-    const fn new() -> Self {
-        let mut c_cc = [0u8; 19];
-        c_cc[0] = 3; // VINTR: ^C
-        c_cc[1] = 28; // VQUIT: ^\
-        c_cc[2] = 127; // VERASE: DEL
-        c_cc[3] = 21; // VKILL: ^U
-        c_cc[4] = 4; // VEOF: ^D
-        c_cc[5] = 0; // VTIME
-        c_cc[6] = 1; // VMIN
-        c_cc[8] = 17; // VSTART: ^Q
-        c_cc[9] = 19; // VSTOP: ^S
-        c_cc[10] = 26; // VSUSP: ^Z
-        c_cc[12] = 18; // VREPRINT: ^R
-        c_cc[13] = 15; // VDISCARD: ^O
-        c_cc[14] = 23; // VWERASE: ^W
-        c_cc[15] = 22; // VLNEXT: ^V
-        Self {
-            // ICRNL | IXON
-            c_iflag: 0x0100 | 0x0400,
-            // OPOST | ONLCR
-            c_oflag: 0x0001 | 0x0004,
-            // B38400 | CS8 | CREAD
-            c_cflag: 0x000f | 0x0030 | 0x0080,
-            // ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN
-            c_lflag: 0x0001 | 0x0002 | 0x0008 | 0x0010 | 0x0020 | 0x0200 | 0x0800 | 0x8000,
-            c_line: 0,
-            c_cc,
-            c_ispeed: 38400,
-            c_ospeed: 38400,
-            ws_row: 24,
-            ws_col: 80,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-            fg_pgrp: 0,
-        }
-    }
-
-    fn encode_termios(&self) -> [u8; 36] {
-        let mut out = [0u8; 36];
-        out[0..4].copy_from_slice(&self.c_iflag.to_ne_bytes());
-        out[4..8].copy_from_slice(&self.c_oflag.to_ne_bytes());
-        out[8..12].copy_from_slice(&self.c_cflag.to_ne_bytes());
-        out[12..16].copy_from_slice(&self.c_lflag.to_ne_bytes());
-        out[16] = self.c_line;
-        out[17..36].copy_from_slice(&self.c_cc);
-        out
-    }
-
-    fn apply_termios(&mut self, raw: &[u8; 36]) {
-        self.c_iflag = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
-        self.c_oflag = u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]);
-        self.c_cflag = u32::from_ne_bytes([raw[8], raw[9], raw[10], raw[11]]);
-        self.c_lflag = u32::from_ne_bytes([raw[12], raw[13], raw[14], raw[15]]);
-        self.c_line = raw[16];
-        self.c_cc.copy_from_slice(&raw[17..36]);
-    }
-
-    fn encode_termios2(&self) -> [u8; 44] {
-        let mut out = [0u8; 44];
-        out[0..36].copy_from_slice(&self.encode_termios());
-        out[36..40].copy_from_slice(&self.c_ispeed.to_ne_bytes());
-        out[40..44].copy_from_slice(&self.c_ospeed.to_ne_bytes());
-        out
-    }
-
-    fn apply_termios2(&mut self, raw: &[u8; 44]) {
-        let mut base = [0u8; 36];
-        base.copy_from_slice(&raw[0..36]);
-        self.apply_termios(&base);
-        self.c_ispeed = u32::from_ne_bytes([raw[36], raw[37], raw[38], raw[39]]);
-        self.c_ospeed = u32::from_ne_bytes([raw[40], raw[41], raw[42], raw[43]]);
-    }
-
-    fn encode_winsize(&self) -> [u8; 8] {
-        let mut out = [0u8; 8];
-        out[0..2].copy_from_slice(&self.ws_row.to_ne_bytes());
-        out[2..4].copy_from_slice(&self.ws_col.to_ne_bytes());
-        out[4..6].copy_from_slice(&self.ws_xpixel.to_ne_bytes());
-        out[6..8].copy_from_slice(&self.ws_ypixel.to_ne_bytes());
-        out
-    }
-
-    fn apply_winsize(&mut self, raw: &[u8; 8]) {
-        self.ws_row = u16::from_ne_bytes([raw[0], raw[1]]);
-        self.ws_col = u16::from_ne_bytes([raw[2], raw[3]]);
-        self.ws_xpixel = u16::from_ne_bytes([raw[4], raw[5]]);
-        self.ws_ypixel = u16::from_ne_bytes([raw[6], raw[7]]);
-    }
-}
-
-static CONSOLE_TTY: Mutex<ConsoleTty> = Mutex::new(ConsoleTty::new());
+/// 控制台终端（fd 0/1/2）共享状态：复用 `fs::pty::TtyState`。
+static CONSOLE_TTY: Mutex<super::pty::TtyState> = Mutex::new(super::pty::TtyState::new());
 
 const PIPE_MAX_SIZE: usize = 1024 * 1024;
 enum Kind {
@@ -366,6 +258,16 @@ enum Kind {
     ProcKeySysctl(crate::task::keyring::KeySysctl),
     /// /proc/sys/kernel/{shmmax,shmall,shmmni} 可读写参数文件。
     ProcShmSysctl(crate::mm::shm::ShmSysctl),
+    /// 伪终端主端（`/dev/ptmx`）。
+    PtyMaster {
+        pair: Arc<Mutex<super::pty::PtyPair>>,
+    },
+    /// 伪终端从端（`/dev/pts/<N>` 或经 `/dev/tty` 打开的控制伪终端）。
+    PtySlave {
+        pair: Arc<Mutex<super::pty::PtyPair>>,
+    },
+    /// `/dev/pts` 目录快照。
+    PtsDir(Vec<u32>),
 }
 /// 共享偏移、打开标志和文件资源的持有者。
 pub(crate) struct OpenFile {
@@ -440,6 +342,14 @@ impl Drop for OpenFile {
             }
             Kind::Socket(id) => {
                 crate::net::close(*id);
+            }
+            Kind::PtyMaster { pair } => {
+                if let Some((pgid, sig)) = super::pty::release_end(pair, true) {
+                    crate::task::send_pgrp_signal(pgid, sig);
+                }
+            }
+            Kind::PtySlave { pair } => {
+                let _ = super::pty::release_end(pair, false);
             }
             _ => {}
         }
@@ -656,6 +566,12 @@ impl Context {
         let f = handle.lock();
         match &f.kind {
             Kind::Inode { path, .. } => string(path),
+            Kind::PtyMaster { .. } => string("/dev/ptmx"),
+            Kind::PtySlave { pair } => {
+                let id = pair.lock().id;
+                Ok(alloc::format!("/dev/pts/{id}"))
+            }
+            Kind::PtsDir(_) => string("/dev/pts"),
             _ => Err(Errno::NoEntry),
         }
     }
@@ -856,6 +772,9 @@ impl Context {
         if input == "/dev/random" {
             return Ok(super::procfs::random_metadata(false));
         }
+        if let Some(res) = super::pty::query_dev_pty_metadata(input) {
+            return res;
+        }
         if input.is_empty() && empty {
             if dir as isize == -100 {
                 let cwd_ino = self.fs_attrs.lock().cwd.ino;
@@ -872,7 +791,11 @@ impl Context {
         if input.starts_with('/') {
             return fs::query(input, follow);
         }
-        fs::query(&self.absolute_path(dir, input)?, follow)
+        let abs = self.absolute_path(dir, input)?;
+        if let Some(res) = super::pty::query_dev_pty_metadata(&abs) {
+            return res;
+        }
+        fs::query(&abs, follow)
     }
 
     fn absolute_path(&self, dir: usize, input: &str) -> Result<String, Errno> {
@@ -1109,7 +1032,8 @@ impl Context {
         if matches!(
             input,
             "/proc" | "/proc/meminfo" | "/dev/null" | "/dev/zero" | "/dev/urandom" | "/dev/random"
-        ) {
+        ) || super::pty::parse_dev_pty_path(input).is_some()
+        {
             return self.query(dir, input, false, follow);
         }
         self.link_path(dir, input, follow, credentials)
@@ -1130,6 +1054,9 @@ impl Context {
                 return Err(Errno::NoEntry);
             }
             return Ok((String::new(), self.query(dir, input, true, follow)?));
+        }
+        if let Some(res) = super::pty::query_dev_pty_metadata(input) {
+            return Ok((string(input)?, res?));
         }
         self.link_path(dir, input, follow, credentials)
     }
@@ -1826,6 +1753,95 @@ impl Context {
         self.open_special(Kind::DevRandom { urandom }, flags, cloexec)
     }
 
+    /// 打开 `/dev/ptmx` 创建新伪终端主端。
+    pub(crate) fn open_ptmx(&mut self, flags: usize, cloexec: bool) -> Result<usize, Errno> {
+        if flags & 0x10000 != 0 {
+            return Err(Errno::NotDir);
+        }
+        let (_, pair) = super::pty::create_master()?;
+        self.open_special(Kind::PtyMaster { pair }, flags, cloexec)
+    }
+
+    /// 打开 `/dev/pts/<id>` 从端；未带 `O_NOCTTY` 且会话首进程尚无控制终端时自动绑定。
+    pub(crate) fn open_pts_slave(
+        &mut self,
+        id: u32,
+        flags: usize,
+        cloexec: bool,
+        tgid: u32,
+    ) -> Result<usize, Errno> {
+        const O_NOCTTY: usize = 0x100;
+        if flags & 0x10000 != 0 {
+            return Err(Errno::NotDir);
+        }
+        let pair = super::pty::open_slave(id, false)?;
+        let fd = self.open_special(Kind::PtySlave { pair: pair.clone() }, flags, cloexec)?;
+        if flags & O_NOCTTY == 0 {
+            if let Some((pgid, sid, ctty, _)) = crate::task::process_jobctl_info(tgid) {
+                if tgid as usize == sid && ctty == super::pty::Ctty::None {
+                    let attach = {
+                        let mut p = pair.lock();
+                        if p.tty.session == 0 {
+                            p.tty.session = sid;
+                            p.tty.fg_pgrp = pgid as i32;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if attach {
+                        crate::task::set_session_ctty(sid, super::pty::Ctty::Pty(id));
+                    }
+                }
+            }
+        }
+        Ok(fd)
+    }
+
+    /// 打开 `/dev/pts` 目录快照（供 `getdents64` 枚举活跃从端）。
+    pub(crate) fn open_pts_dir(&mut self, flags: usize, cloexec: bool) -> Result<usize, Errno> {
+        if flags & 3 != 0 {
+            return Err(Errno::IsDir);
+        }
+        let entries = super::pty::active_ids()?;
+        let file = OpenFile {
+            ofd_id: next_ofd_id(),
+            kind: Kind::PtsDir(entries),
+            offset: 0,
+            flags: flags & !OPEN_CREATION_FLAGS,
+        };
+        self.install(fs::try_arc(Mutex::new(file))?, cloexec)
+    }
+
+    /// 打开 `/dev/tty`（当前进程控制终端）；无控制终端返回 ENXIO。
+    pub(crate) fn open_ctty(
+        &mut self,
+        flags: usize,
+        cloexec: bool,
+        tgid: u32,
+    ) -> Result<usize, Errno> {
+        if flags & 0x10000 != 0 {
+            return Err(Errno::NotDir);
+        }
+        let ctty =
+            crate::task::process_jobctl_info(tgid).map_or(super::pty::Ctty::None, |(_, _, c, _)| c);
+        match ctty {
+            super::pty::Ctty::None => Err(Errno::NxIo),
+            super::pty::Ctty::Console => {
+                let kind = if flags & 3 == 0 {
+                    Kind::Input
+                } else {
+                    Kind::Output
+                };
+                self.open_special(kind, flags, cloexec)
+            }
+            super::pty::Ctty::Pty(id) => {
+                let pair = super::pty::open_slave(id, true).map_err(|_| Errno::NxIo)?;
+                self.open_special(Kind::PtySlave { pair }, flags, cloexec)
+            }
+        }
+    }
+
     /// fchmod(2)（fd, mode）：按已打开对象的 inode 身份改权限位，
     /// rename/unlink 后仍有效；O_PATH 返回 EBADF，非 inode FD 返回 EINVAL/ENOENT。
     pub(crate) fn fchmod_fd(
@@ -1931,15 +1947,51 @@ impl Context {
             _ => {}
         }
 
-        // 2. 控制台终端命令（严格限定于 Kind::Input | Kind::Output，确保非终端 isatty() 返回 ENOTTY）
-        let is_console_tty = {
+        // 2. 控制台与伪终端命令（非终端一律落到后面返回 ENOTTY，保证 isatty() 准确）
+        let tty_target = {
             let f = file.lock();
-            matches!(f.kind, Kind::Input | Kind::Output)
+            match &f.kind {
+                Kind::Input | Kind::Output => Some((None, false)),
+                Kind::PtyMaster { pair } => Some((Some(pair.clone()), true)),
+                Kind::PtySlave { pair } => Some((Some(pair.clone()), false)),
+                _ => None,
+            }
         };
-        if is_console_tty {
+        if let Some((pty_pair, is_master)) = tty_target {
+            use super::pty::{
+                Ctty, TIOCGPTLCK, TIOCGPTN, TIOCGSID, TIOCNOTTY, TIOCSCTTY, TIOCSPTLCK,
+            };
             match cmd {
+                TIOCGPTN if is_master => {
+                    if let Some(pair) = pty_pair.as_ref() {
+                        let id = pair.lock().id;
+                        crate::mm::user_access::copy_to_user(space, arg, &id.to_ne_bytes())
+                            .map_err(|_| Errno::Fault)?;
+                        return Ok(0);
+                    }
+                }
+                TIOCSPTLCK if is_master => {
+                    if let Some(pair) = pty_pair.as_ref() {
+                        let mut raw = [0u8; 4];
+                        crate::mm::user_access::copy_from_user(space, arg, &mut raw)
+                            .map_err(|_| Errno::Fault)?;
+                        pair.lock().locked = i32::from_ne_bytes(raw) != 0;
+                        return Ok(0);
+                    }
+                }
+                TIOCGPTLCK if is_master => {
+                    if let Some(pair) = pty_pair.as_ref() {
+                        let locked = i32::from(pair.lock().locked);
+                        crate::mm::user_access::copy_to_user(space, arg, &locked.to_ne_bytes())
+                            .map_err(|_| Errno::Fault)?;
+                        return Ok(0);
+                    }
+                }
                 TCGETS => {
-                    let bytes = CONSOLE_TTY.lock().encode_termios();
+                    let bytes = match pty_pair.as_ref() {
+                        Some(pair) => pair.lock().tty.encode_termios(),
+                        None => CONSOLE_TTY.lock().encode_termios(),
+                    };
                     crate::mm::user_access::copy_to_user(space, arg, &bytes)
                         .map_err(|_| Errno::Fault)?;
                     return Ok(0);
@@ -1948,11 +2000,24 @@ impl Context {
                     let mut raw = [0u8; 36];
                     crate::mm::user_access::copy_from_user(space, arg, &mut raw)
                         .map_err(|_| Errno::Fault)?;
-                    CONSOLE_TTY.lock().apply_termios(&raw);
+                    match pty_pair.as_ref() {
+                        Some(pair) => {
+                            let mut p = pair.lock();
+                            p.tty.apply_termios(&raw);
+                            p.on_termios_updated();
+                            if cmd == TCSETSF {
+                                p.flush_queues(0);
+                            }
+                        }
+                        None => CONSOLE_TTY.lock().apply_termios(&raw),
+                    }
                     return Ok(0);
                 }
                 TCGETS2 => {
-                    let bytes = CONSOLE_TTY.lock().encode_termios2();
+                    let bytes = match pty_pair.as_ref() {
+                        Some(pair) => pair.lock().tty.encode_termios2(),
+                        None => CONSOLE_TTY.lock().encode_termios2(),
+                    };
                     crate::mm::user_access::copy_to_user(space, arg, &bytes)
                         .map_err(|_| Errno::Fault)?;
                     return Ok(0);
@@ -1961,11 +2026,24 @@ impl Context {
                     let mut raw = [0u8; 44];
                     crate::mm::user_access::copy_from_user(space, arg, &mut raw)
                         .map_err(|_| Errno::Fault)?;
-                    CONSOLE_TTY.lock().apply_termios2(&raw);
+                    match pty_pair.as_ref() {
+                        Some(pair) => {
+                            let mut p = pair.lock();
+                            p.tty.apply_termios2(&raw);
+                            p.on_termios_updated();
+                            if cmd == TCSETSF2 {
+                                p.flush_queues(0);
+                            }
+                        }
+                        None => CONSOLE_TTY.lock().apply_termios2(&raw),
+                    }
                     return Ok(0);
                 }
                 TIOCGWINSZ => {
-                    let bytes = CONSOLE_TTY.lock().encode_winsize();
+                    let bytes = match pty_pair.as_ref() {
+                        Some(pair) => pair.lock().tty.encode_winsize(),
+                        None => CONSOLE_TTY.lock().encode_winsize(),
+                    };
                     crate::mm::user_access::copy_to_user(space, arg, &bytes)
                         .map_err(|_| Errno::Fault)?;
                     return Ok(0);
@@ -1974,16 +2052,54 @@ impl Context {
                     let mut raw = [0u8; 8];
                     crate::mm::user_access::copy_from_user(space, arg, &mut raw)
                         .map_err(|_| Errno::Fault)?;
-                    CONSOLE_TTY.lock().apply_winsize(&raw);
+                    let winch_pgrp = match pty_pair.as_ref() {
+                        Some(pair) => {
+                            let mut p = pair.lock();
+                            let changed = p.tty.apply_winsize(&raw);
+                            if changed {
+                                p.tty.fg_pgrp
+                            } else {
+                                0
+                            }
+                        }
+                        None => {
+                            let mut c = CONSOLE_TTY.lock();
+                            let changed = c.apply_winsize(&raw);
+                            if changed {
+                                c.fg_pgrp
+                            } else {
+                                0
+                            }
+                        }
+                    };
+                    super::pty::notify_winch(winch_pgrp);
                     return Ok(0);
                 }
                 TIOCGPGRP => {
-                    let stored = CONSOLE_TTY.lock().fg_pgrp;
-                    let pgrp = if stored > 0 {
-                        stored
-                    } else {
-                        crate::task::proc_table_identity(tgid)
-                            .map_or(tgid as i32, |(pgid, _, _)| pgid as i32)
+                    let pgrp = match pty_pair.as_ref() {
+                        Some(pair) => {
+                            let (id, stored) = {
+                                let p = pair.lock();
+                                (p.id, p.tty.fg_pgrp)
+                            };
+                            if !is_master {
+                                let ctty = crate::task::process_jobctl_info(tgid)
+                                    .map_or(Ctty::None, |(_, _, c, _)| c);
+                                if ctty != Ctty::Pty(id) {
+                                    return Err(Errno::InappropriateIoctl);
+                                }
+                            }
+                            stored
+                        }
+                        None => {
+                            let stored = CONSOLE_TTY.lock().fg_pgrp;
+                            if stored > 0 {
+                                stored
+                            } else {
+                                crate::task::proc_table_identity(tgid)
+                                    .map_or(tgid as i32, |(pgid, _, _)| pgid as i32)
+                            }
+                        }
                     };
                     crate::mm::user_access::copy_to_user(space, arg, &pgrp.to_ne_bytes())
                         .map_err(|_| Errno::Fault)?;
@@ -1997,13 +2113,174 @@ impl Context {
                     if pgrp <= 0 {
                         return Err(Errno::Invalid);
                     }
-                    CONSOLE_TTY.lock().fg_pgrp = pgrp;
+                    match pty_pair.as_ref() {
+                        Some(pair) => {
+                            let (id, tty_session, cur_fg) = {
+                                let p = pair.lock();
+                                (p.id, p.tty.session, p.tty.fg_pgrp)
+                            };
+                            if is_master {
+                                if tty_session != 0
+                                    && !crate::task::pgrp_in_session(pgrp, tty_session)
+                                {
+                                    return Err(Errno::Perm);
+                                }
+                                pair.lock().tty.fg_pgrp = pgrp;
+                            } else {
+                                let Some((my_pgid, my_sid, my_ctty, orphaned)) =
+                                    crate::task::process_jobctl_info(tgid)
+                                else {
+                                    return Err(Errno::InappropriateIoctl);
+                                };
+                                if my_ctty != Ctty::Pty(id) || tty_session != my_sid {
+                                    return Err(Errno::InappropriateIoctl);
+                                }
+                                if !crate::task::pgrp_in_session(pgrp, my_sid) {
+                                    return Err(Errno::Perm);
+                                }
+                                if cur_fg > 0 && my_pgid != cur_fg as usize {
+                                    let sig = crate::task::signal::SIGTTOU;
+                                    if !crate::task::signal_ignored_or_blocked(tgid, sig) {
+                                        if orphaned {
+                                            return Err(Errno::Io);
+                                        }
+                                        crate::task::send_pgrp_signal(my_pgid as i32, sig);
+                                        return Err(Errno::Interrupted);
+                                    }
+                                }
+                                pair.lock().tty.fg_pgrp = pgrp;
+                            }
+                        }
+                        None => {
+                            CONSOLE_TTY.lock().fg_pgrp = pgrp;
+                        }
+                    }
+                    return Ok(0);
+                }
+                TIOCSCTTY if !is_master => {
+                    let Some((my_pgid, my_sid, my_ctty, _)) =
+                        crate::task::process_jobctl_info(tgid)
+                    else {
+                        return Err(Errno::Perm);
+                    };
+                    let target_ctty = match pty_pair.as_ref() {
+                        Some(pair) => Ctty::Pty(pair.lock().id),
+                        None => Ctty::Console,
+                    };
+                    if my_ctty == target_ctty {
+                        return Ok(0);
+                    }
+                    if tgid as usize != my_sid || my_ctty != Ctty::None {
+                        return Err(Errno::Perm);
+                    }
+                    let force = arg == 1 && credentials.has_cap(crate::task::CAP_SYS_ADMIN);
+                    let prev_session = match pty_pair.as_ref() {
+                        Some(pair) => {
+                            let mut p = pair.lock();
+                            if p.tty.session != 0 && p.tty.session != my_sid && !force {
+                                return Err(Errno::Perm);
+                            }
+                            let old = p.tty.session;
+                            p.tty.session = my_sid;
+                            p.tty.fg_pgrp = my_pgid as i32;
+                            old
+                        }
+                        None => {
+                            let mut c = CONSOLE_TTY.lock();
+                            if c.session != 0 && c.session != my_sid && !force {
+                                return Err(Errno::Perm);
+                            }
+                            let old = c.session;
+                            c.session = my_sid;
+                            c.fg_pgrp = my_pgid as i32;
+                            old
+                        }
+                    };
+                    if prev_session != 0 && prev_session != my_sid {
+                        crate::task::set_session_ctty(prev_session, Ctty::None);
+                    }
+                    crate::task::set_session_ctty(my_sid, target_ctty);
+                    return Ok(0);
+                }
+                TIOCNOTTY if !is_master => {
+                    let Some((_, my_sid, my_ctty, _)) = crate::task::process_jobctl_info(tgid)
+                    else {
+                        return Err(Errno::InappropriateIoctl);
+                    };
+                    let target_ctty = match pty_pair.as_ref() {
+                        Some(pair) => Ctty::Pty(pair.lock().id),
+                        None => Ctty::Console,
+                    };
+                    if my_ctty != target_ctty {
+                        return Err(Errno::InappropriateIoctl);
+                    }
+                    if tgid as usize == my_sid {
+                        let old_fg = match pty_pair.as_ref() {
+                            Some(pair) => {
+                                let mut p = pair.lock();
+                                let fg = p.tty.fg_pgrp;
+                                p.tty.session = 0;
+                                p.tty.fg_pgrp = 0;
+                                fg
+                            }
+                            None => {
+                                let mut c = CONSOLE_TTY.lock();
+                                let fg = c.fg_pgrp;
+                                c.session = 0;
+                                c.fg_pgrp = 0;
+                                fg
+                            }
+                        };
+                        crate::task::set_session_ctty(my_sid, Ctty::None);
+                        if old_fg > 0 {
+                            crate::task::send_pgrp_signal(old_fg, crate::task::signal::SIGHUP);
+                            crate::task::send_pgrp_signal(old_fg, crate::task::signal::SIGCONT);
+                        }
+                    } else {
+                        crate::task::clear_process_ctty(tgid);
+                    }
+                    return Ok(0);
+                }
+                TIOCGSID => {
+                    let sid_val: i32 = match pty_pair.as_ref() {
+                        Some(pair) => {
+                            let (id, sess) = {
+                                let p = pair.lock();
+                                (p.id, p.tty.session)
+                            };
+                            if !is_master {
+                                let ctty = crate::task::process_jobctl_info(tgid)
+                                    .map_or(Ctty::None, |(_, _, c, _)| c);
+                                if ctty != Ctty::Pty(id) {
+                                    return Err(Errno::InappropriateIoctl);
+                                }
+                            }
+                            if sess == 0 {
+                                return Err(Errno::InappropriateIoctl);
+                            }
+                            sess as i32
+                        }
+                        None => {
+                            let sess = CONSOLE_TTY.lock().session;
+                            if sess > 0 {
+                                sess as i32
+                            } else {
+                                crate::task::proc_table_identity(tgid)
+                                    .map_or(tgid as i32, |(_, sid, _)| sid as i32)
+                            }
+                        }
+                    };
+                    crate::mm::user_access::copy_to_user(space, arg, &sid_val.to_ne_bytes())
+                        .map_err(|_| Errno::Fault)?;
                     return Ok(0);
                 }
                 TCSBRK => return Ok(0),
                 TCFLSH => {
                     if arg > 2 {
                         return Err(Errno::Invalid);
+                    }
+                    if let Some(pair) = pty_pair.as_ref() {
+                        pair.lock().flush_queues(arg);
                     }
                     return Ok(0);
                 }
@@ -2040,6 +2317,12 @@ impl Context {
         if cmd == FIONREAD {
             let avail: i32 = match &f.kind {
                 Kind::Input | Kind::Output => 0,
+                Kind::PtyMaster { pair } => {
+                    pair.lock().master_readable_bytes().min(i32::MAX as usize) as i32
+                }
+                Kind::PtySlave { pair } => {
+                    pair.lock().slave_readable_bytes().min(i32::MAX as usize) as i32
+                }
                 Kind::Pipe { pipe, .. } => pipe.lock().data.len().min(i32::MAX as usize) as i32,
                 Kind::Inotify { inotify, .. } => {
                     inotify.lock().queued_bytes().min(i32::MAX as usize) as i32
@@ -2162,6 +2445,8 @@ impl Context {
                 crate::task::WaitReason::PipeId(*id)
             }
             Kind::Socket(id) => crate::task::WaitReason::PipeId(id.wake_id()),
+            Kind::PtyMaster { pair } => crate::task::WaitReason::PipeId(pair.lock().wake_master),
+            Kind::PtySlave { pair } => crate::task::WaitReason::PipeId(pair.lock().wake_slave),
             Kind::TimerFd { id, tfd } => match tfd.lock().next_deadline() {
                 Some(d) => crate::task::WaitReason::Poll {
                     watch: crate::task::PollWatch::single(*id),
@@ -2873,6 +3158,38 @@ impl OpenFile {
         }
     }
 
+    /// 若本打开对象是 `/dev/pts` 目录快照，返回活跃从端编号列表。
+    pub(crate) fn pts_dir_entries(&self) -> Option<&[u32]> {
+        match &self.kind {
+            Kind::PtsDir(entries) => Some(entries),
+            _ => None,
+        }
+    }
+
+    /// 若本打开对象为 PTY 从端，返回 `(pty_id, session, fg_pgrp, tostop)` 供锁外作业控制检查。
+    pub(crate) fn pty_slave_jobctl_info(&self) -> Option<(u32, usize, i32, bool)> {
+        if let Kind::PtySlave { pair } = &self.kind {
+            let p = pair.lock();
+            Some((
+                p.id,
+                p.tty.session,
+                p.tty.fg_pgrp,
+                p.tty.c_lflag & super::pty::TOSTOP != 0,
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// 取出 PTY 主端写入行规程产生的待投递前台组信号（调用方在释放所有锁后投递）。
+    pub(crate) fn take_pending_tty_sig(&self) -> Option<(i32, u8)> {
+        if let Kind::PtyMaster { pair } = &self.kind {
+            pair.lock().take_pending_sig()
+        } else {
+            None
+        }
+    }
+
     /// 更新共享的追加、非阻塞标志；未实现的可变标志返回 EOPNOTSUPP。
     pub(crate) fn set_status_flags(&mut self, flags: usize) -> Result<usize, Errno> {
         if flags & (0x2000 | 0x4000 | 0x40000) != 0 {
@@ -2957,6 +3274,7 @@ impl OpenFile {
                 directory: Some(dir),
                 ..
             } => dir.path(),
+            Kind::PtsDir(_) => string("/dev/pts"),
             _ => Err(Errno::NotDir),
         }
     }
@@ -2998,6 +3316,7 @@ impl OpenFile {
         const SOCKFS_MAGIC: u64 = 0x534f_434b;
         const ANON_INODE_FS_MAGIC: u64 = 0x0904_1934;
         const MQUEUE_MAGIC: u64 = 0x1980_0202;
+        const DEVPTS_SUPER_MAGIC: u64 = 0x1cd1;
 
         match self.kind {
             Kind::Inode { ino, .. } | Kind::Pipe { ino: Some(ino), .. } => {
@@ -3011,6 +3330,9 @@ impl OpenFile {
             | Kind::DevRandom { .. }
             | Kind::Rtc
             | Kind::DevBlk { .. } => Ok(fs::simple_filesystem_stats(TMPFS_MAGIC)),
+            Kind::PtyMaster { .. } | Kind::PtySlave { .. } | Kind::PtsDir(_) => {
+                Ok(fs::simple_filesystem_stats(DEVPTS_SUPER_MAGIC))
+            }
             Kind::ProcText { .. }
             | Kind::ProcFdDir(_)
             | Kind::ProcSysctl { .. }
@@ -3139,6 +3461,16 @@ impl OpenFile {
                     ..Default::default()
                 })
             }
+            Kind::PtyMaster { .. } => Ok(super::pty::char_dev_metadata(0x00ff_f001, 5, 2)),
+            Kind::PtySlave { pair } => {
+                let id = pair.lock().id;
+                Ok(super::pty::char_dev_metadata(
+                    0x00ff_f100 + u64::from(id),
+                    136,
+                    u64::from(id),
+                ))
+            }
+            Kind::PtsDir(_) => Ok(super::pty::pts_dir_metadata()),
             _ => Ok(fs::Metadata {
                 mode: (if matches!(&self.kind, Kind::Pipe { .. }) {
                     0x1000
@@ -3181,6 +3513,7 @@ impl OpenFile {
                 directory: Some(_),
                 ..
             } | Kind::ProcFdDir(_)
+                | Kind::PtsDir(_)
         )
     }
 
@@ -3192,6 +3525,7 @@ impl OpenFile {
                     directory: Some(_),
                     ..
                 } | Kind::ProcFdDir(_)
+                    | Kind::PtsDir(_)
             )
         {
             return Err(Errno::IsDir);
@@ -3301,6 +3635,8 @@ impl OpenFile {
                 | Kind::MQueue(_)
                 | Kind::Input
                 | Kind::Output
+                | Kind::PtyMaster { .. }
+                | Kind::PtySlave { .. }
         )
     }
 
@@ -3313,6 +3649,7 @@ impl OpenFile {
             Kind::SignalFd { event_gen, .. } => *event_gen,
             Kind::PidFd(state) => state.event_gen(),
             Kind::MQueue(q) => q.lock().event_gen(),
+            Kind::PtyMaster { pair } | Kind::PtySlave { pair } => pair.lock().event_gen,
             _ => 0,
         }
     }
@@ -3620,6 +3957,14 @@ impl OpenFile {
                 let nonblock = self.flags & 0x800 != 0;
                 crate::net::recvfrom(*id, data, 0, nonblock, |bytes, _| deliver(bytes))
             }
+            Kind::PtyMaster { pair } => {
+                let nonblock = self.flags & 0x800 != 0;
+                pair.lock().read_master(data, nonblock, deliver)
+            }
+            Kind::PtySlave { pair } => {
+                let nonblock = self.flags & 0x800 != 0;
+                pair.lock().read_slave(data, nonblock, deliver)
+            }
             _ => Err(Errno::BadF),
         }
     }
@@ -3716,6 +4061,15 @@ impl OpenFile {
             Kind::Socket(id) => {
                 let nonblock = self.flags & 0x800 != 0;
                 crate::net::sendto(*id, data, 0, None, nonblock)
+            }
+            Kind::PtyMaster { pair } => {
+                let nonblock = self.flags & 0x800 != 0;
+                let (written, _) = pair.lock().write_master(data, nonblock)?;
+                Ok(written)
+            }
+            Kind::PtySlave { pair } => {
+                let nonblock = self.flags & 0x800 != 0;
+                pair.lock().write_slave(data, nonblock)
             }
             Kind::DevBlk { .. } => {
                 let count = self.write_at(self.offset, data, false, u64::MAX)?;
@@ -3937,6 +4291,8 @@ impl OpenFile {
             | Kind::TimerFd { id, .. }
             | Kind::Inotify { id, .. } => watch.push(*id),
             Kind::Socket(id) => watch.push(id.wake_id()),
+            Kind::PtyMaster { pair } => watch.push(pair.lock().wake_master),
+            Kind::PtySlave { pair } => watch.push(pair.lock().wake_slave),
             Kind::MQueue(mq) => watch.push(mq.lock().poll_id()),
             Kind::PidFd(state) => watch.push(state.wake_id()),
             Kind::SignalFd { .. } => watch.push(crate::task::signal::SIGNALFD_WAKE_ID),
@@ -4209,6 +4565,7 @@ pub(super) fn fd_poll_events(
         Kind::Inode { .. }
         | Kind::ProcText { .. }
         | Kind::ProcFdDir(_)
+        | Kind::PtsDir(_)
         | Kind::ProcSysctl { .. }
         | Kind::ProcMqSysctl(_)
         | Kind::ProcKeySysctl(_)
@@ -4220,6 +4577,8 @@ pub(super) fn fd_poll_events(
         | Kind::Rtc
         | Kind::DevBlk { .. } => 0x145 & requested,
         Kind::Socket(id) => crate::net::poll_events(*id, requested),
+        Kind::PtyMaster { pair } => pair.lock().poll_master(requested),
+        Kind::PtySlave { pair } => pair.lock().poll_slave(requested),
         Kind::EventFd { efd, .. } => efd.lock().poll_events(requested),
         Kind::TimerFd { tfd, .. } => tfd.lock().poll_events(requested),
         Kind::SignalFd { mask, .. } => {

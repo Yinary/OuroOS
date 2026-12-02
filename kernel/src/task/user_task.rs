@@ -3072,6 +3072,7 @@ fn set_sid(parent: Pid) -> Result<usize, Errno> {
     let rec = reg.group_mut(parent).ok_or(Errno::NoProcess)?;
     rec.pgid = parent;
     rec.sid = parent;
+    rec.ctty = crate::fs::pty::Ctty::None;
     proc_sync_holding(&reg.records, parent);
     Ok(parent)
 }
@@ -5276,6 +5277,7 @@ fn fork_clone(
             let (
                 pgid,
                 sid,
+                ctty,
                 rlimits,
                 dumpable,
                 keepcaps,
@@ -5291,6 +5293,7 @@ fn fork_clone(
                 (
                     p.pgid,
                     p.sid,
+                    p.ctty,
                     p.rlimits,
                     p.dumpable,
                     p.keepcaps,
@@ -5309,6 +5312,7 @@ fn fork_clone(
             child.fs = Some(fs);
             child.pgid = pgid;
             child.sid = sid;
+            child.ctty = ctty;
             child.creds = creds;
             child.rlimits = rlimits;
             child.dumpable = dumpable;

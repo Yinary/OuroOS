@@ -306,7 +306,7 @@ try_lock 失败即报告“持锁跨调度”。
 | fchmod/fchmodat | 按 inode 身份更新 07777 权限位（含 setuid/setgid/sticky），支持普通文件、目录、命名管道、设备/套接字节点与 memfd，rename/unlink 后仍有效；`fchmod` 拒绝 `O_PATH`（EBADF），`fchmodat` 校验沿途目录搜索权限、跟随符号链接且不读取第四个参数；按 `fsuid == uid \|\| CAP_FOWNER` 校验属主权限，非 `CAP_FSETID` 且不在目标属组内时剥离 `S_ISGID`，不可变/仅追加文件返回 EPERM；FAT/Ext2 卷返回 ENOTSUP | 通用调用表没有 chmod，libc 的 chmod 走 fchmodat；无 ACL 支持 | 未实现：ACL |
 | syslog/klogctl | 按 man 2 action 编码：READ(2) 消耗式游标读取、READ_ALL(3) 全量、READ_CLEAR(4) 读后清空、CLEAR(5)、OPEN/CLOSE(0/1) 无操作返回 0、console 开关(6/7)无操作、SET_CONSOLE_LEVEL(8) 仅接受 1..=8 并记录（不变更实际输出）、SIZE_UNREAD(9)/SIZE_BUFFER(10) 返回未读/容量；其余 EINVAL | 日志环上限 8 KiB，只收集显式登记事件（启动报告/终态/panic），无内核分级日志 | 未实现：内核分级日志 |
 | getrandom | 设备树 rng-seed 播种 ChaCha20 流（单次请求上限 64 KiB，可失败分配）；flags 仅接受 GRND_NONBLOCK/GRND_RANDOM；无种子时一律 EAGAIN（无合法阻塞唤醒来源），绝不以时间/常量伪造熵 | 缺少可信启动熵时 execve 返回 EIO，保留旧映像；启动阶段若因此无法创建任何用户任务，内核同步文件系统并关机。 | 设计：不伪造熵；未实现：等待熵就绪 |
-| ioctl | 统一拒绝 `O_PATH`（`EBADF`），`cmd` 按 `unsigned int` 截断比较；支持通用 VFS 命令 `FIOCLEX`/`FIONCLEX`（切换 `FD_CLOEXEC`）、`FIONBIO`（切换共享打开描述 `O_NONBLOCK`）与 `FIONREAD`（`0x541B`，支持控制台/管道/inotify/普通文件）；控制台终端 FD（`stdin`/`stdout`/`stderr`）支持 `TCGETS`/`TCSETS`/`TCSETSW`/`TCSETSF`、`TCGETS2`/`TCSETS2`/`TCSETSW2`/`TCSETSF2`、`TIOCGWINSZ`/`TIOCSWINSZ`（默认 24×80）、`TIOCGPGRP`/`TIOCSPGRP`、`TCSBRK`、`TCFLSH`（非终端 FD 返回 `ENOTTY`，保持 `isatty()` 语义准确）；另支持 `/dev/misc/rtc`（含 `/dev/rtc`、`/dev/rtc0` 别名）的 `RTC_RD_TIME`/`RTC_SET_TIME`（需 `CAP_SYS_TIME`）、块设备 `BLKGETSIZE64` 与 Ext4 `FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS`；其余命令与设备返回 `ENOTTY` | 控制台 TTY 保存并回读参数（`termios`/`winsize`/`fg_pgrp`），尚未实现伪终端（PTY）、完整行规程缓冲与窗口变化 `SIGWINCH` 派发 | 未实现：PTY、完整行规程与 SIGWINCH |
+| ioctl | 统一拒绝 `O_PATH`（`EBADF`），`cmd` 按 `unsigned int` 截断比较；支持通用 VFS 命令 `FIOCLEX`/`FIONCLEX`（切换 `FD_CLOEXEC`）、`FIONBIO`（切换共享打开描述 `O_NONBLOCK`）与 `FIONREAD`（`0x541B`，支持控制台/PTY 主从/管道/inotify/普通文件）；控制台终端 FD（`stdin`/`stdout`/`stderr`）与伪终端（`/dev/ptmx`、`/dev/pts/<N>`、`/dev/tty`）支持 `TCGETS`/`TCSETS*`/`TCGETS2`/`TCSETS*2`、`TIOCGWINSZ`/`TIOCSWINSZ`（尺寸变化向当前前台进程组投递 `SIGWINCH`）、`TIOCGPGRP`/`TIOCSPGRP`、`TIOCSCTTY`/`TIOCNOTTY`/`TIOCGSID`、`TCSBRK`、`TCFLSH`、`TIOCGPTN`/`TIOCSPTLCK`/`TIOCGPTLCK`（非终端 FD 返回 `ENOTTY`，保持 `isatty()` 语义准确）；另支持 `/dev/misc/rtc`（含 `/dev/rtc`、`/dev/rtc0` 别名）的 `RTC_RD_TIME`/`RTC_SET_TIME`（需 `CAP_SYS_TIME`）、块设备 `BLKGETSIZE64` 与 Ext4 `FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS`；其余命令与设备返回 `ENOTTY` | 伪终端支持基础行规程（`ICRNL`/`OPOST\|ONLCR`/`ISIG`/`ICANON`/`ECHO`/`TOSTOP`、`^C`/`^\`/`^Z`/`^D`/`VERASE`/`VKILL`）、`/dev/pts` `getdents64`/`statfs(DEVPTS_SUPER_MAGIC)`、控制终端绑定与前后台作业控制（`SIGTTIN`/`SIGTTOU`/`SIGHUP`/`SIGWINCH`）；未实现扩展行规程（如 `IXON`/`IXOFF` 硬件流控、多字节 UTF-8 `IUTF8` 擦除、`EXTPROC`） | 与 Linux 基础语义一致；高级流控与行规程扩展按需演进 |
 | read/write/readv/writev | 小读写（≤256 字节）使用栈缓冲免锁，大读写复用单槽 64 KiB 可失败堆缓冲区；向量描述符先复制到内核，最多 1024 项，总长度超过 ssize_t 返回 EINVAL；每次最多搬运 0x7ffff000 字节；遇短传输、EOF 或错误停止，已有进展时返回已完成长度 | 用户缓冲区按页交付，读只推进实际交付的偏移；完整调用持有打开文件锁；OOM 返回 ENOMEM，零长度不分配数据缓冲区 | 无偏差 |
 | pread64/pwrite64/preadv/pwritev | 指定独立偏移，不修改共享文件偏移；负偏移 EINVAL，流式对象 ESPIPE；rv64/la64 原始向量定位 ABI 使用完整 pos_l，忽略 pos_h；O_APPEND 下定位写仍追加，与 Linux 已知行为一致 | Ext4 文件超限 EFBIG 独立于参数过长 E2BIG；部分错误仍按已完成字节数返回；`preadv2/pwritev2` 见下方专行 | 无偏差 |
 | fcntl / flock | 支持 F_DUPFD/F_DUPFD_CLOEXEC、F_GETFD/F_SETFD、F_GETFL/F_SETFL、F_GETPIPE_SZ/F_SETPIPE_SZ，以及 POSIX 记录锁（F_GETLK/F_SETLK/F_SETLKW，归属线程组，关闭同文件任一 FD 或进程退出自动释放，`F_SETLKW` 阻塞前经等待图 BFS 检环并立即返回 `EDEADLK`）、OFD 记录锁（F_OFD_GETLK/F_OFD_SETLK/F_OFD_SETLKW，归属打开文件描述，最后引用关闭释放）与 BSD `flock(32)`（LOCK_SH/LOCK_EX/LOCK_UN/LOCK_NB，归属打开文件描述）；区间支持拆分与合并，阻塞冲突经调度器等待唤醒；从下界选最低空闲 FD，受进程 RLIMIT_NOFILE（默认软 1024 / 硬 4096）约束；cloexec 属于描述符，偏移与状态由 dup/fork 共享；F_SETPIPE_SZ 按页向上对齐并限 4 KiB..1 MiB，低于已缓冲字节数返回 EBUSY，非管道返回 EINVAL | F_SETFL 仅修改 O_APPEND/O_NONBLOCK，访问模式、创建与同步标志不变；请求 O_ASYNC/O_DIRECT/O_NOATIME 返回 EOPNOTSUPP 且不修改状态；未知命令返回 EINVAL；尚未实现强制锁、F_SETLEASE 与异步通知 | 未实现：强制锁、异步通知 |
@@ -402,8 +402,8 @@ FS 通过 `fs::mapping` 注册 MM 映射钩子：注册后，长度改变先由 
 
 | 类别 | 缺口 |
 |---|---|
-| 基础调用 | 伪终端（PTY）、完整 TTY 行规程与 `SIGWINCH` 尚未实现；文件锁强制锁与异步通知未实现 |
-| 信号残余 | core 位与控制终端作业控制信号等偏差与欠账集中登记 §4.5 |
+| 基础调用 | 文件锁强制锁与异步通知（`F_SETOWN`/`O_ASYNC`/`SIGIO`）尚未实现 |
+| 信号残余 | core 位等偏差与欠账集中登记 §4.5 |
 | ELF（动态库） | 内核不加载 DT_NEEDED 库（由用户态解释器完成）；`dlopen` 复杂场景待进一步覆盖 |
 | mm | 用户页执行禁止（NX）；换出（swap） |
 | fs | FAT 符号链接与 POSIX 权限（FAT 盘上格式固有边界） |
@@ -466,7 +466,7 @@ IGN 或 DFL 且默认动作属 Ign/Cont 静默丢弃。同步（硬件）信号�
 
 | restart_syscall | 支持 `restart_syscall(128)` 与线程级 `RestartBlock`：被 `SA_RESTART` 信号打断的 `futex(FUTEX_WAIT/FUTEX_WAIT_BITSET)` 保存原绝对截止时间并经 `restart_syscall(128)` 精确续等；无活动重启块时直接调用返回 `-EINTR` | 与 Linux 一致 |
 
-**欠账**（下一里程碑）：控制终端作业控制信号与 `SIGWINCH`（孤儿进程组 `SIGHUP`/`SIGCONT` 已完成）。
+**欠账**（下一里程碑）：无（控制终端作业控制信号 `SIGTTIN`/`SIGTTOU`/`SIGINT`/`SIGQUIT`/`SIGTSTP`/`SIGHUP`、`SIGWINCH` 及孤儿进程组 `SIGHUP`/`SIGCONT` 均已实现；core dump 位归入 §4.4 设计边界）。
 
 ## 5. sync 锁模型
 

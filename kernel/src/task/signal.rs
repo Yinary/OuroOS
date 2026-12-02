@@ -22,6 +22,10 @@ pub const SIGHUP: u8 = 1;
 pub const SIGNALFD_WAKE_ID: u64 = 1u64 << 60;
 
 /// SIGILL：非法指令。
+/// SIGINT：终端中断（^C）。
+pub const SIGINT: u8 = 2;
+/// SIGQUIT：终端退出（^\）。
+pub const SIGQUIT: u8 = 3;
 pub const SIGILL: u8 = 4;
 /// SIGTRAP：断点陷阱。
 pub const SIGTRAP: u8 = 5;
@@ -43,6 +47,12 @@ pub const SIGCHLD: u8 = 17;
 pub const SIGCONT: u8 = 18;
 /// SIGSTOP：不可捕获、不可屏蔽的停止信号。
 pub const SIGSTOP: u8 = 19;
+/// SIGTSTP：终端挂起（^Z）。
+pub const SIGTSTP: u8 = 20;
+/// SIGTTIN：后台进程读控制终端触发的停止信号。
+pub const SIGTTIN: u8 = 21;
+/// SIGTTOU：后台进程写控制终端或修改终端参数触发的停止信号。
+pub const SIGTTOU: u8 = 22;
 /// SIGXCPU：进程消耗 CPU 时间超过 RLIMIT_CPU 软限额。
 pub const SIGXCPU: u8 = 24;
 /// SIGXFSZ：文件大小超过 RLIMIT_FSIZE 软限额。
@@ -51,6 +61,8 @@ pub const SIGXFSZ: u8 = 25;
 pub const SIGVTALRM: u8 = 26;
 /// SIGPROF：性能剖析定时器（ITIMER_PROF）到期信号。
 pub const SIGPROF: u8 = 27;
+/// SIGWINCH：控制终端窗口尺寸变化。
+pub const SIGWINCH: u8 = 28;
 /// SIGSYS：非法系统调用（同步信号）。
 pub const SIGSYS: u8 = 31;
 /// SIGRTMIN：POSIX 实时信号起始编号（32..=64 按 FIFO 排队）。

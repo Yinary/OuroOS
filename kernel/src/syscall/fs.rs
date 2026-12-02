@@ -268,7 +268,7 @@ pub fn dispatch(
         | sysnr::PREADV
         | sysnr::PWRITEV
         | sysnr::PREADV2
-        | sysnr::PWRITEV2 => rw(nr, a, space, ctx, pipe_write_done, sigpipe),
+        | sysnr::PWRITEV2 => rw(nr, a, space, ctx, tgid, pipe_write_done, sigpipe),
         sysnr::READLINKAT => readlinkat(ctx, space, a),
         sysnr::FSTATAT | sysnr::STATX => {
             let extended = nr == sysnr::STATX;
@@ -360,8 +360,20 @@ fn openat_common(
     if flags & 3 == 3 || flags & 0x10000 != 0 && create {
         return Err(Errno::Invalid);
     }
-    // 优先处理 `/proc/<self|tgid>` 魔法链接与动态虚拟节点，避免提前落入常规路径查找返回 ENOENT。
+    // 优先处理 `/proc/<self|tgid>` 与 `/dev/{ptmx,tty,pts/*}` 虚拟节点，避免提前落入常规路径查找返回 ENOENT。
     if let Ok(lex_path) = ctx.join_raw(dirfd, raw_input) {
+        if let Some(pty_path) = fs::pty::parse_dev_pty_path(&lex_path) {
+            if exclusive {
+                return Err(Errno::Exists);
+            }
+            let cloexec = flags & 0x80000 != 0;
+            return match pty_path {
+                fs::pty::DevPtyPath::Ptmx => ctx.open_ptmx(flags, cloexec),
+                fs::pty::DevPtyPath::PtsDir => ctx.open_pts_dir(flags, cloexec),
+                fs::pty::DevPtyPath::PtsSlave(id) => ctx.open_pts_slave(id, flags, cloexec, tgid),
+                fs::pty::DevPtyPath::DevTty => ctx.open_ctty(flags, cloexec, tgid),
+            };
+        }
         if let Some(tail) = parse_proc_self_tail(&lex_path, tgid) {
             if tail == "fd" {
                 return ctx.open_proc_fd_dir(flags, flags & 0x80000 != 0);
@@ -1257,6 +1269,59 @@ fn getdents64(
         f.set_offset(pos);
         return Ok(used);
     }
+    if let Some(entries) = f.pts_dir_entries() {
+        let mut out = [0u8; 4096];
+        let cap = count.min(out.len());
+        let mut used = 0;
+        let mut full = false;
+        let mut pos = f.offset();
+        // 固定条目: ".", "..", "ptmx"，随后是当前活跃的从端编号
+        let total = 3 + entries.len();
+        while pos < total {
+            let mut num_buf = [0u8; 20];
+            let (ino_val, dtype, name): (u64, u8, &[u8]) = if pos == 0 {
+                (0x00ff_f000, 4, b".")
+            } else if pos == 1 {
+                (0x00ff_f000, 4, b"..")
+            } else if pos == 2 {
+                (0x00ff_f001, 2, b"ptmx")
+            } else {
+                let id = entries[pos - 3];
+                let mut v = id as usize;
+                let mut i = num_buf.len();
+                if v == 0 {
+                    i -= 1;
+                    num_buf[i] = b'0';
+                } else {
+                    while v > 0 {
+                        i -= 1;
+                        num_buf[i] = b'0' + (v % 10) as u8;
+                        v /= 10;
+                    }
+                }
+                (0x00ff_f100 + u64::from(id), 2, &num_buf[i..])
+            };
+            let len = (19 + name.len() + 1 + 7) & !7;
+            if used + len > cap {
+                full = true;
+                break;
+            }
+            let d = &mut out[used..used + len];
+            d[..8].copy_from_slice(&ino_val.to_ne_bytes());
+            d[8..16].copy_from_slice(&((pos + 1) as u64).to_ne_bytes());
+            d[16..18].copy_from_slice(&(len as u16).to_ne_bytes());
+            d[18] = dtype;
+            d[19..19 + name.len()].copy_from_slice(name);
+            used += len;
+            pos += 1;
+        }
+        if full && used == 0 {
+            return Err(Errno::Invalid);
+        }
+        user_access::copy_to_user(space, output, &out[..used]).map_err(|_| Errno::Fault)?;
+        f.set_offset(pos);
+        return Ok(used);
+    }
     let ino = f.directory()?;
     if f.detached_directory() {
         return Ok(0);
@@ -1500,8 +1565,24 @@ fn statfs(
 ) -> Result<usize, Errno> {
     let stats = if nr == sysnr::STATFS {
         let path = user_string(space, a[0])?;
-        let info = ctx.query_with_credentials((-100isize) as usize, &path, true, credentials)?;
-        fs::filesystem_stats(info.inode_handle())?
+        if let Some(pty_path) = fs::pty::parse_dev_pty_path(&path) {
+            match pty_path {
+                fs::pty::DevPtyPath::PtsDir | fs::pty::DevPtyPath::Ptmx => {
+                    fs::simple_filesystem_stats(0x1cd1)
+                }
+                fs::pty::DevPtyPath::PtsSlave(id) => {
+                    if !fs::pty::exists(id) {
+                        return Err(Errno::NoEntry);
+                    }
+                    fs::simple_filesystem_stats(0x1cd1)
+                }
+                fs::pty::DevPtyPath::DevTty => fs::simple_filesystem_stats(0x0102_1994),
+            }
+        } else {
+            let info =
+                ctx.query_with_credentials((-100isize) as usize, &path, true, credentials)?;
+            fs::filesystem_stats(info.inode_handle())?
+        }
     } else {
         ctx.get(a[0] as u32 as usize)?.lock().filesystem_stats()?
     };
@@ -1881,11 +1962,13 @@ fn sync_file_range(ctx: &Context, a: [usize; 6]) -> Result<usize, Errno> {
 }
 
 /// 普通与定位、单缓冲区与向量 I/O 共用搬运流程；定位偏移不写入打开文件对象。
+#[allow(clippy::too_many_arguments)]
 fn rw(
     nr: usize,
     a: [usize; 6],
     space: &UserAddressSpace,
     ctx: &Context,
+    tgid: u32,
     pipe_write_done: &mut usize,
     sigpipe: &mut bool,
 ) -> Result<usize, Errno> {
@@ -1934,6 +2017,13 @@ fn rw(
         _ => None,
     };
     let handle = ctx.get(a[0])?;
+    // 锁外执行控制终端后台进程组 SIGTTIN/SIGTTOU 校验，严禁持 file/PTY 锁进入 REGISTRY。
+    if offset.is_none() {
+        let bg_info = handle.lock().pty_slave_jobctl_info();
+        if let Some((pty_id, tty_session, tty_fg_pgrp, tostop)) = bg_info {
+            fs::pty::check_background_io(tgid, pty_id, tty_session, tty_fg_pgrp, !reading, tostop)?;
+        }
+    }
     let mut file = handle.lock();
     if offset.is_some() {
         file.check_positioned()?;
@@ -1975,6 +2065,15 @@ fn rw(
         if !reading && done > 0 && (rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0) {
             file.sync_if_inode();
         }
+    }
+    let pending_tty_sig = if !reading {
+        file.take_pending_tty_sig()
+    } else {
+        None
+    };
+    drop(file);
+    if let Some((pgid, sig)) = pending_tty_sig {
+        crate::task::send_pgrp_signal(pgid, sig);
     }
     res
 }

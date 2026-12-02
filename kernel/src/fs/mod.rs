@@ -23,6 +23,7 @@ pub mod mapping;
 pub mod memfd;
 mod metadata;
 pub mod procfs;
+pub mod pty;
 pub mod vfs;
 pub mod xattr;
 
