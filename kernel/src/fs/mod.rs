@@ -386,7 +386,7 @@ pub fn lookup(path: &str) -> Result<u32, Errno> {
     if path == "/dev/misc" {
         return Ok(procfs::MISC_DIR);
     }
-    if path == "/dev/misc/rtc" {
+    if matches!(path, "/dev/misc/rtc" | "/dev/rtc" | "/dev/rtc0") {
         return Ok(procfs::RTC);
     }
     if path.starts_with("/dev/") {

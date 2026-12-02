@@ -22,9 +22,6 @@ const SIGEV_THREAD_ID: i32 = 4;
 /// timer_settime flags：到期时间为对应时钟的绝对时间。
 const TIMER_ABSTIME: i32 = 1;
 
-/// CAP_WAKE_ALARM（能力位 35）：创建 CLOCK_REALTIME_ALARM / CLOCK_BOOTTIME_ALARM 所需能力。
-const CAP_WAKE_ALARM: u32 = 35;
-
 /// Linux ktime_t 最大可表示纳秒数（i64::MAX，约 292 年），防止大 tv_sec 算术回绕。
 const KTIME_MAX_NS: u64 = i64::MAX as u64;
 
@@ -153,13 +150,13 @@ fn parse_clockid(reg: &Registry, rec: &ProcessRecord, clockid: i32) -> Result<Ti
         4..=6 => Err(Errno::NotSupported),
         // CLOCK_REALTIME_ALARM / CLOCK_BOOTTIME_ALARM：需 CAP_WAKE_ALARM
         8 => {
-            if !rec.creds.has_cap(CAP_WAKE_ALARM) {
+            if !rec.creds.has_cap(super::CAP_WAKE_ALARM) {
                 return Err(Errno::Perm);
             }
             Ok(TimerClock::Realtime)
         }
         9 => {
-            if !rec.creds.has_cap(CAP_WAKE_ALARM) {
+            if !rec.creds.has_cap(super::CAP_WAKE_ALARM) {
                 return Err(Errno::Perm);
             }
             Ok(TimerClock::Monotonic)

@@ -137,7 +137,7 @@ pub fn dispatch(
         sysnr::FCHMODAT => fchmodat(ctx, space, a, credentials),
         sysnr::MKNODAT => mknodat(ctx, space, a, credentials),
         sysnr::FACCESSAT2 => access_check_common(ctx, space, a, a[3] as u32, credentials),
-        sysnr::IOCTL => ioctl(ctx, space, a, tgid),
+        sysnr::IOCTL => ioctl(ctx, space, a, tgid, credentials),
 
         sysnr::UMOUNT2 => {
             if a[1] != 0 {
@@ -298,7 +298,13 @@ pub fn dispatch(
         sysnr::EVENTFD2 => ctx.open_eventfd(a[0] as u32, a[1] as u32 as usize),
         sysnr::EPOLL_CREATE1 => ctx.open_epoll(a[0] as u32 as usize),
         sysnr::EPOLL_CTL => epoll_ctl(ctx, space, a),
-        sysnr::TIMERFD_CREATE => ctx.open_timerfd(a[0] as u32 as i32, a[1] as u32 as usize),
+        sysnr::TIMERFD_CREATE => {
+            let clockid = a[0] as u32 as i32;
+            if matches!(clockid, 8 | 9) && !credentials.has_cap(crate::task::CAP_WAKE_ALARM) {
+                return Err(Errno::Perm);
+            }
+            ctx.open_timerfd(clockid, a[1] as u32 as usize)
+        }
         sysnr::TIMERFD_SETTIME => timerfd_settime(ctx, space, a),
         sysnr::TIMERFD_GETTIME => timerfd_gettime(ctx, space, a),
         sysnr::INOTIFY_INIT1 => ctx.open_inotify(a[0] as u32 as usize),
@@ -487,7 +493,7 @@ fn openat_common(
     if path == "/dev/random" {
         return ctx.open_devrandom(false, flags, flags & 0x80000 != 0);
     }
-    if path == "/dev/misc/rtc" {
+    if matches!(path.as_str(), "/dev/misc/rtc" | "/dev/rtc" | "/dev/rtc0") {
         return ctx.open_rtc(flags, flags & 0x80000 != 0);
     }
     if let Some((disk, part)) = fs::lookup_blk_node(&path) {
@@ -992,13 +998,17 @@ fn write_itimerspec(
     user_access::copy_to_user(space, ptr, &raw).map_err(|_| Errno::Fault)
 }
 
-/// timerfd_settime(2)：先校验 fd 类型，再读取新值与写回旧值，最后更新定时器状态。
+/// timerfd_settime(2)：先校验 flags 与 fd 类型，再读取新值与写回旧值，最后更新定时器状态。
 fn timerfd_settime(ctx: &Context, space: &UserAddressSpace, a: [usize; 6]) -> Result<usize, Errno> {
+    use crate::fs::event::{TFD_TIMER_ABSTIME, TFD_TIMER_CANCEL_ON_SET};
     let fd = a[0] as u32 as i32;
     if fd < 0 {
         return Err(Errno::BadF);
     }
     let flags = a[1] as u32 as usize;
+    if flags & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 {
+        return Err(Errno::Invalid);
+    }
     let old = ctx.timerfd_gettime(fd as usize)?;
     let (interval, value) = read_itimerspec(space, a[2])?;
     if a[3] != 0 {
@@ -2337,8 +2347,9 @@ fn ioctl(
     space: &UserAddressSpace,
     a: [usize; 6],
     tgid: u32,
+    credentials: &Credentials,
 ) -> Result<usize, Errno> {
-    ctx.ioctl(a[0] as u32 as usize, a[1], a[2], tgid, space)
+    ctx.ioctl(a[0] as u32 as usize, a[1], a[2], tgid, space, credentials)
 }
 
 /// Linux sendfile(2)：在两个文件描述符间直接搬运字节，支持可选 offset 指针与阻塞写端。

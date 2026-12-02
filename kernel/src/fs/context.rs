@@ -1661,6 +1661,7 @@ impl Context {
         arg: usize,
         tgid: u32,
         space: &crate::mm::address_space::UserAddressSpace,
+        credentials: &crate::task::Credentials,
     ) -> Result<usize, Errno> {
         // asm-generic 通用/终端 ioctl 编码（截断为 32 位 unsigned int 后比较）
         const TCGETS: usize = 0x5401;
@@ -1681,8 +1682,9 @@ impl Context {
         const TCSETS2: usize = 0x402C_542B;
         const TCSETSW2: usize = 0x402C_542C;
         const TCSETSF2: usize = 0x402C_542D;
-        // _IOR('p', 0x09, struct rtc_time)：32 位方向/大小/类型/序号编码
+        // _IOR('p', 0x09, struct rtc_time) / _IOW('p', 0x0a, struct rtc_time)
         const RTC_RD_TIME: usize = 0x8024_7009;
+        const RTC_SET_TIME: usize = 0x4024_700a;
         // _IOR(0x12, 114, size_t)：返回块设备视图的字节数。
         const BLKGETSIZE64: usize = 0x8008_1272;
         // FS_IOC_GETFLAGS / FS_IOC_SETFLAGS：Ext4 inode 标志位（u32，如 FS_IMMUTABLE_FL/FS_APPEND_FL）
@@ -1848,19 +1850,44 @@ impl Context {
                 .map_err(|_| Errno::Fault)?;
             return Ok(0);
         }
-        if !matches!(f.kind, Kind::Rtc) || cmd != RTC_RD_TIME {
+        if !matches!(f.kind, Kind::Rtc) {
             return Err(Errno::InappropriateIoctl);
         }
-        let Some(secs) = crate::drivers::rtc::read_utc_seconds() else {
-            return Err(Errno::Io);
-        };
-        let tm = crate::drivers::rtc::epoch_to_tm(secs);
-        let mut bytes = [0u8; 36];
-        for (i, word) in tm.iter().enumerate() {
-            bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_ne_bytes());
+        if cmd == RTC_RD_TIME {
+            let Some(secs) = crate::drivers::rtc::read_utc_seconds() else {
+                return Err(Errno::Io);
+            };
+            let tm = crate::drivers::rtc::epoch_to_tm(secs);
+            let mut bytes = [0u8; 36];
+            for (i, word) in tm.iter().enumerate() {
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_ne_bytes());
+            }
+            crate::mm::user_access::copy_to_user(space, arg, &bytes).map_err(|_| Errno::Fault)?;
+            return Ok(0);
         }
-        crate::mm::user_access::copy_to_user(space, arg, &bytes).map_err(|_| Errno::Fault)?;
-        Ok(0)
+        if cmd == RTC_SET_TIME {
+            if !credentials.has_cap(crate::task::CAP_SYS_TIME) {
+                return Err(Errno::Access);
+            }
+            let mut bytes = [0u8; 36];
+            crate::mm::user_access::copy_from_user(space, arg, &mut bytes)
+                .map_err(|_| Errno::Fault)?;
+            let mut tm = [0i32; 9];
+            for (i, word) in tm.iter_mut().enumerate() {
+                *word = i32::from_ne_bytes([
+                    bytes[i * 4],
+                    bytes[i * 4 + 1],
+                    bytes[i * 4 + 2],
+                    bytes[i * 4 + 3],
+                ]);
+            }
+            let secs = crate::drivers::rtc::tm_to_epoch(&tm).ok_or(Errno::Invalid)?;
+            if !crate::drivers::rtc::write_utc_seconds(secs) {
+                return Err(Errno::Io);
+            }
+            return Ok(0);
+        }
+        Err(Errno::InappropriateIoctl)
     }
 
     /// 打开 /dev/misc/rtc：RTC 查询设备，ioctl(RTC_RD_TIME) 读时间。

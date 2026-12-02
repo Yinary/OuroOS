@@ -1,9 +1,15 @@
-//! 平台 RTC 墙上时钟读取（hwclock 的 RTC_RD_TIME）。
+//! 平台 RTC 墙上时钟读写（hwclock 与 RTC_RD_TIME / RTC_SET_TIME）。
 //! RV：Goldfish RTC @0x101000（LOW 锁存 HIGH，64 位纳秒，UTC 纪元）。
 //! LA：LS7A TOY @0x100d_0100（年@0x30、月日时分秒@0x2c，双读一致防跨秒）。
 
-/// 读硬件 RTC 并换算为 UTC 纪元秒；无设备或读数无效时返回 None。
-pub fn read_utc_seconds() -> Option<i64> {
+use core::sync::atomic::{AtomicI64, Ordering};
+
+/// 软件维护的 RTC 偏移量（秒）：`RTC_SET_TIME` 写入 `target - hw_now`，
+/// 避免直接修改只读/易竞争硬件计数器同时保持与硬件秒脉冲同步推进。
+static RTC_DELTA_SECS: AtomicI64 = AtomicI64::new(0);
+
+/// 读硬件 RTC 原始 UTC 纪元秒；无设备或读数无效时返回 None。
+fn read_hw_utc_seconds() -> Option<i64> {
     #[cfg(target_arch = "riscv64")]
     {
         let regs = crate::drivers::mmio_volatile(0x101_000);
@@ -19,6 +25,66 @@ pub fn read_utc_seconds() -> Option<i64> {
     {
         read_loongarch_toy()
     }
+}
+
+/// 读当前有效 RTC UTC 纪元秒（叠加 `RTC_SET_TIME` 偏移量）；无设备时返回 None。
+pub fn read_utc_seconds() -> Option<i64> {
+    read_hw_utc_seconds().map(|hw| hw.saturating_add(RTC_DELTA_SECS.load(Ordering::Relaxed)))
+}
+
+/// 设置当前 RTC UTC 纪元秒（对应 `RTC_SET_TIME`），不影响系统墙钟；无硬件 RTC 时返回 false。
+pub fn write_utc_seconds(target_secs: i64) -> bool {
+    let Some(hw) = read_hw_utc_seconds() else {
+        return false;
+    };
+    RTC_DELTA_SECS.store(target_secs.saturating_sub(hw), Ordering::Relaxed);
+    true
+}
+
+/// 校验并转换 `struct rtc_time` 九字段为 UTC 纪元秒（`tm_year >= 70` 即 1970..=3000）。
+pub fn tm_to_epoch(tm: &[i32; 9]) -> Option<i64> {
+    let sec = tm[0];
+    let min = tm[1];
+    let hour = tm[2];
+    let mday = tm[3];
+    let mon = tm[4];
+    let year = i64::from(tm[5]).checked_add(1900)?;
+    if !(0..=59).contains(&sec)
+        || !(0..=59).contains(&min)
+        || !(0..=23).contains(&hour)
+        || !(0..=11).contains(&mon)
+        || !(1970..=3000).contains(&year)
+    {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let lengths = [
+        31,
+        28 + i32::from(leap),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if mday < 1 || mday > lengths[mon as usize] {
+        return None;
+    }
+    // days_from_civil（Howard Hinnant 算法，与 epoch_to_tm 互逆）：
+    let m = i64::from(mon) + 1;
+    let y = year - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + i64::from(mday) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + i64::from(hour) * 3600 + i64::from(min) * 60 + i64::from(sec))
 }
 
 #[cfg(target_arch = "loongarch64")]

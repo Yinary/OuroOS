@@ -26,6 +26,8 @@ static BASE_SEC: AtomicI64 = AtomicI64::new(i64::MIN);
 static BASE_NSEC: AtomicU32 = AtomicU32::new(0);
 /// 墙钟基准对应的单调时刻，单位纳秒。
 static BASE_MONO_NS: AtomicU64 = AtomicU64::new(0);
+/// 墙钟被 clock_settime / settimeofday 修改的递增版本号（供 timerfd 与绝对墙钟等待检测跳变）。
+static REALTIME_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// 对齐墙钟：每毫秒读一次 RTC，等到读数跨过整秒，把这个整秒出现时的单调时刻记为基准。
 /// 读不到 RTC 时保持未对齐；等了一秒多仍未跨秒时以最后一次读数作基准。
@@ -55,7 +57,7 @@ pub fn align_realtime() {
     BASE_SEC.store(sec.max(0), Ordering::Relaxed);
 }
 
-/// 设置墙钟时间；不影响单调时钟，之后墙钟从此基准继续随单调时钟推进。
+/// 设置墙钟时间；不影响单调时钟，之后墙钟从此基准继续随单调时钟推进，并递增墙钟版本号。
 pub fn set_realtime(target: Duration) {
     let now_mono = monotonic().as_nanos().min(u64::MAX as u128) as u64;
     BASE_MONO_NS.store(now_mono, Ordering::Relaxed);
@@ -64,6 +66,25 @@ pub fn set_realtime(target: Duration) {
         target.as_secs().min(i64::MAX as u64) as i64,
         Ordering::Relaxed,
     );
+    REALTIME_GEN.fetch_add(1, Ordering::Release);
+}
+
+/// 读取墙钟修改版本号；每次 `set_realtime` 都会严格递增。
+#[inline]
+pub fn realtime_gen() -> u64 {
+    REALTIME_GEN.load(Ordering::Acquire)
+}
+
+/// 将绝对墙钟目标时刻换算为当前对应的单调截止时刻（目标已过时返回当前单调时刻）。
+#[inline]
+pub fn realtime_to_monotonic(target_real: Duration) -> Duration {
+    let now_mono = monotonic();
+    let now_real = realtime();
+    if target_real <= now_real {
+        now_mono
+    } else {
+        now_mono.saturating_add(target_real - now_real)
+    }
 }
 
 /// 墙钟，即 UTC 纪元以来的时间。
