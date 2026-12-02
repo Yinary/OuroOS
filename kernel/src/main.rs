@@ -55,6 +55,7 @@ fn rust_main(hartid: usize) {
     allocator::init();
     mm::init();
     hal::irq::init(hartid);
+    timer::init();
     entropy::init();
     #[cfg(all(debug_assertions, target_arch = "loongarch64"))]
     trap::self_test_unaligned();
@@ -74,7 +75,6 @@ fn rust_main(hartid: usize) {
 
     // 打开中断并启动定时器。
     IRQ::int_enable();
-    timer::init();
 
     // 自检：时钟中断持续到达——等待 BOOT_TICKS 个 tick（每次启动）
     while TIMER_TICKS.load(Ordering::Relaxed) < config::BOOT_TICKS {
@@ -180,6 +180,10 @@ fn rust_main(hartid: usize) {
     if let Err(error) = fs::shutdown() {
         log::error!("Ext4 shutdown failed: {:?}", error);
     }
+    log::info!(
+        "virtio: total irq completions {}",
+        drivers::total_irq_count()
+    );
     hal::shutdown();
 }
 

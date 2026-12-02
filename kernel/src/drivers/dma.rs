@@ -133,6 +133,20 @@ pub(super) fn self_test() {
         });
         assert_eq!((frame::stats(), dma_pages()), baseline);
         log::info!("dma: fragmented sector read passed");
+        for id in 0..super::disk_count() {
+            super::read(id, 0, &mut expected).unwrap();
+            let enabled = polyhal::irq::IRQ::int_enabled();
+            polyhal::irq::IRQ::int_enable();
+            let start = crate::timer::events();
+            while super::irq_count(id) == 0 && crate::timer::events() - start < 3 {
+                core::hint::spin_loop();
+            }
+            if !enabled {
+                polyhal::irq::IRQ::int_disable();
+            }
+            assert!(super::irq_count(id) > 0, "missing block IRQ");
+            log::info!("virtio: disk {id} irq completions {}", super::irq_count(id));
+        }
     }
     log::info!(
         "dma: ownership and OOM rollback passed, pages={}",
