@@ -39,6 +39,10 @@ pub const SIGCHLD: u8 = 17;
 pub const SIGCONT: u8 = 18;
 /// SIGSTOP：不可捕获、不可屏蔽的停止信号。
 pub const SIGSTOP: u8 = 19;
+/// SIGXCPU：进程消耗 CPU 时间超过 RLIMIT_CPU 软限额。
+pub const SIGXCPU: u8 = 24;
+/// SIGXFSZ：文件大小超过 RLIMIT_FSIZE 软限额。
+pub const SIGXFSZ: u8 = 25;
 /// SIGVTALRM：虚拟时间定时器（ITIMER_VIRTUAL）到期信号。
 pub const SIGVTALRM: u8 = 26;
 /// SIGPROF：性能剖析定时器（ITIMER_PROF）到期信号。

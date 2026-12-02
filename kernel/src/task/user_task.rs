@@ -323,8 +323,8 @@ pub fn user_task_entry() -> ! {
                                         &creds,
                                         pipe_write_done,
                                     ) {
-                                        crate::syscall::UnlockedFlow::Done { flow, send_sigpipe } => {
-                                            lease.finish(pid, send_sigpipe, sync_stats);
+                                        crate::syscall::UnlockedFlow::Done { flow, send_signal } => {
+                                            lease.finish(pid, send_signal, sync_stats);
                                             Some(flow)
                                         }
                                         crate::syscall::UnlockedFlow::FallbackLocked => {
@@ -3650,6 +3650,28 @@ fn write_process_rlimit(
             rec.rlimits[resource] = limit;
             Ok(())
         }
+        0 => {
+            let cpu_secs = rec.user_ns.saturating_add(rec.system_ns) / 1_000_000_000;
+            if limit[0] > rec.rlimits[0][0] || cpu_secs < limit[0] {
+                rec.rlimit_cpu_last_sig_sec = u64::MAX;
+            }
+            rec.rlimits[0] = limit;
+            Ok(())
+        }
+        1 => {
+            if let Some(fs) = rec.fs.as_mut() {
+                fs.set_fsize_limit(limit[0]);
+            }
+            rec.rlimits[1] = limit;
+            Ok(())
+        }
+        10 => {
+            if let Some(fs) = rec.fs.as_mut() {
+                fs.set_locks_limit(limit[0]);
+            }
+            rec.rlimits[10] = limit;
+            Ok(())
+        }
         r if r < super::RLIM_NLIMITS => {
             rec.rlimits[r] = limit;
             Ok(())
@@ -3737,11 +3759,16 @@ fn prlimit_call(parent: Pid, nr: usize, args: [usize; 6]) -> Result<usize, Errno
         }
     }
     let old = read_process_rlimit(&reg.records[target_idx], resource)?;
+    let mut refresh_cpu_timer = false;
     if let Some(next) = new_limit {
         if !privileged && next[1] > old[1] {
             return Err(Errno::Perm);
         }
         write_process_rlimit(&mut reg.records[target_idx], resource, next, privileged)?;
+        if resource == 0 {
+            super::recompute_next_itimer(&reg);
+            refresh_cpu_timer = true;
+        }
     }
     if old_ptr != 0 {
         let mut raw = [0u8; 16];
@@ -3755,9 +3782,16 @@ fn prlimit_call(parent: Pid, nr: usize, args: [usize; 6]) -> Result<usize, Errno
         if user_access::copy_to_user(space, old_ptr, &raw).is_err() {
             if new_limit.is_some() {
                 let _ = write_process_rlimit(&mut reg.records[target_idx], resource, old, true);
+                if resource == 0 {
+                    super::recompute_next_itimer(&reg);
+                }
             }
             return Err(Errno::Fault);
         }
+    }
+    drop(reg);
+    if refresh_cpu_timer {
+        sched::refresh_timer_deadline();
     }
     Ok(0)
 }
@@ -4578,6 +4612,49 @@ fn sched_policy_valid(policy: i32, priority: i32) -> bool {
     }
 }
 
+/// 校验调度策略/优先级/谦让值修改的权限与 `RLIMIT_NICE` / `RLIMIT_RTPRIO` 约束。
+fn check_sched_rlimits(
+    parent: Pid,
+    target: Pid,
+    new_policy: i32,
+    new_prio: i32,
+    cur_nice: i32,
+    new_nice: i32,
+    is_setpriority: bool,
+) -> Result<(), Errno> {
+    let reg = REGISTRY.lock();
+    let caller = reg.group(parent).ok_or(Errno::NoProcess)?;
+    let target_rec = reg.group(target).ok_or(Errno::NoProcess)?;
+    let has_nice_cap = caller.creds.has_cap(super::CAP_SYS_NICE);
+    if !has_nice_cap {
+        if caller.pid != target_rec.pid
+            && caller.creds.euid != target_rec.creds.euid
+            && caller.creds.euid != target_rec.creds.ruid
+        {
+            return Err(Errno::Perm);
+        }
+        if matches!(new_policy, 1 | 2) {
+            let max_rt = target_rec.rlimits[14][0];
+            if max_rt == 0 || (new_prio as u64) > max_rt {
+                return Err(Errno::Perm);
+            }
+        } else if new_policy == 6 {
+            return Err(Errno::Perm);
+        }
+        if new_nice < cur_nice {
+            let max_nice = target_rec.rlimits[13][0];
+            if max_nice == 0 || ((20 - new_nice) as u64) > max_nice {
+                return Err(if is_setpriority {
+                    Errno::Access
+                } else {
+                    Errno::Perm
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// sched_setscheduler(2)：设置目标任务的策略与优先级。
 fn sched_setscheduler(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     let target = sched_target(parent, args[0])?;
@@ -4586,6 +4663,8 @@ fn sched_setscheduler(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     if !sched_policy_valid(policy, priority) {
         return Err(Errno::Invalid);
     }
+    let (_, _, cur_nice) = super::sched::attrs_of(target).ok_or(Errno::NoProcess)?;
+    check_sched_rlimits(parent, target, policy, priority, cur_nice, cur_nice, false)?;
     if super::sched::set_sched(target, policy as u8, priority) {
         Ok(0)
     } else {
@@ -4596,11 +4675,20 @@ fn sched_setscheduler(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
 /// sched_setparam(2)：只改优先级，策略沿用目标当前的策略。
 fn sched_setparam(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     let target = sched_target(parent, args[0])?;
-    let (policy, _) = super::sched::sched_of(target).ok_or(Errno::NoProcess)?;
+    let (policy, _, cur_nice) = super::sched::attrs_of(target).ok_or(Errno::NoProcess)?;
     let priority = read_sched_priority(parent, args[1])?;
     if !sched_policy_valid(policy as i32, priority) {
         return Err(Errno::Invalid);
     }
+    check_sched_rlimits(
+        parent,
+        target,
+        policy as i32,
+        priority,
+        cur_nice,
+        cur_nice,
+        false,
+    )?;
     if super::sched::set_sched(target, policy, priority) {
         Ok(0)
     } else {
@@ -4618,6 +4706,17 @@ fn setpriority(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     if !(-20..=19).contains(&nice) {
         return Err(Errno::Invalid);
     }
+    let (cur_policy, cur_prio, cur_nice) =
+        super::sched::attrs_of(target).ok_or(Errno::NoProcess)?;
+    check_sched_rlimits(
+        parent,
+        target,
+        cur_policy as i32,
+        cur_prio,
+        cur_nice,
+        nice,
+        true,
+    )?;
     if super::sched::set_nice(target, nice) {
         Ok(0)
     } else {
@@ -4970,6 +5069,15 @@ fn fork_user(
     }
     let (space, creds) = {
         let mut reg = REGISTRY.lock();
+        let nproc_exceeded = {
+            let source = reg.group(parent).ok_or(Errno::NoProcess)?;
+            !source.creds.has_cap(super::CAP_SYS_ADMIN)
+                && !source.creds.has_cap(super::CAP_SYS_RESOURCE)
+                && (reg.count_tasks_for_ruid(source.creds.ruid) as u64) >= source.rlimits[6][0]
+        };
+        if nproc_exceeded {
+            return Err(Errno::Again);
+        }
         let source = reg.group_mut(parent).ok_or(Errno::NoProcess)?;
         let creds = source.creds.try_clone().map_err(|_| Errno::NoMem)?;
         let space = source
@@ -5233,6 +5341,13 @@ fn fork_thread(
     }
     let tgid = {
         let reg = REGISTRY.lock();
+        let source = reg.group(parent).ok_or(Errno::NoProcess)?;
+        if !source.creds.has_cap(super::CAP_SYS_ADMIN)
+            && !source.creds.has_cap(super::CAP_SYS_RESOURCE)
+            && (reg.count_tasks_for_ruid(source.creds.ruid) as u64) >= source.rlimits[6][0]
+        {
+            return Err(Errno::Again);
+        }
         reg.thread(parent).map_or(parent, |t| t.tgid)
     };
     let mut child_frame = TrapFrame::new();
@@ -5611,6 +5726,7 @@ fn sched_setattr(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
         _ => return Err(Errno::Invalid),
     }
 
+    check_sched_rlimits(parent, target, policy, priority, cur_nice, nice, false)?;
     let stored_flags = sched_flags & !(SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS);
     if super::sched::set_sched_attr(
         target,
