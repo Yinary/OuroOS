@@ -1,5 +1,6 @@
 //! 启动期内存不变量自检，不依赖用户程序名/测例参数。
 //! 覆盖页所有权、区间分裂、权限、边界及释放守恒；debug 内核额外逐点注入 OOM。
+#![forbid(unsafe_code)]
 use super::{
     address_space::{AreaKind, MapError, UserAddressSpace, USER_STACK_TOP, USER_TOP},
     frame,
@@ -236,22 +237,7 @@ pub(super) fn run() {
         assert_eq!(frame::stats(), baseline);
     }
     let baseline = frame::stats();
-    assert!(matches!(
-        frame::frame_alloc(0),
-        Err(frame::FrameError::InvalidCount)
-    ));
-    assert!(matches!(
-        frame::frame_alloc(usize::MAX),
-        Err(frame::FrameError::InvalidCount)
-    ));
-    let run = frame::frame_alloc(3).expect("contiguous allocation");
-    assert_eq!(frame::stats().1, baseline.1 - 3);
-    for i in 0..3 {
-        // SAFETY: 本测试独占连续申请的三页，未映射，每页只释放一次。
-        unsafe {
-            frame::frame_dealloc(polyhal::PhysAddr::new(run.raw() + i * PAGE_SIZE));
-        }
-    }
+    frame::self_test_contiguous();
     assert_eq!(frame::stats(), baseline);
     #[cfg(debug_assertions)]
     {

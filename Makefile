@@ -91,7 +91,7 @@ build-rv: $(CARGO_HOME)/config.toml vendor/.extracted
 	OUROOS_SCHED_ELF=target/$(TARGET_RV)/$(USER_REL)/sched \
 	OUROOS_ILL_ELF=target/$(TARGET_RV)/$(USER_REL)/ill \
 	OUROOS_INIT_ELF=target/$(TARGET_RV)/$(USER_REL)/official_init \
-	LOG=$(LOG) cargo build $(BUILD_STD) --release --target $(TARGET_RV) $(KERNEL_FEATURES)
+	LOG=$(LOG) cargo build $(BUILD_STD) --release -p kernel --target $(TARGET_RV) $(KERNEL_FEATURES)
 
 build-la: $(CARGO_HOME)/config.toml vendor/.extracted
 	$(RUSTFLAGS_LA) \
@@ -100,7 +100,7 @@ build-la: $(CARGO_HOME)/config.toml vendor/.extracted
 	OUROOS_SCHED_ELF=target/$(TARGET_LA)/$(USER_REL)/sched \
 	OUROOS_ILL_ELF=target/$(TARGET_LA)/$(USER_REL)/ill \
 	OUROOS_INIT_ELF=target/$(TARGET_LA)/$(USER_REL)/official_init \
-	LOG=$(LOG) cargo build $(BUILD_STD) --release --target $(TARGET_LA) $(KERNEL_FEATURES)
+	LOG=$(LOG) cargo build $(BUILD_STD) --release -p kernel --target $(TARGET_LA) $(KERNEL_FEATURES)
 
 # selftest：selftest 档（release 优化 + debug 断言 + 完整 Rust UB 检查）+ 调试锁，
 # 让 OOM 注入/帧守恒/持锁跨切换/锁序环/UB 检查全部进入验证流程；产物在
@@ -122,27 +122,29 @@ selftest-la: build-user-la
 
 # ---------- 静态检查 ----------
 clippy-rv: build-user-rv
+	LOG=$(LOG) cargo clippy $(BUILD_STD) --release -p ostd --target $(TARGET_RV)
 	OUROOS_HELLO_ELF=target/$(TARGET_RV)/$(USER_REL)/smoke \
 	OUROOS_CHECK_ELF=target/$(TARGET_RV)/$(USER_REL)/check \
 	OUROOS_SCHED_ELF=target/$(TARGET_RV)/$(USER_REL)/sched \
 	OUROOS_ILL_ELF=target/$(TARGET_RV)/$(USER_REL)/ill \
 	OUROOS_INIT_ELF=target/$(TARGET_RV)/$(USER_REL)/official_init \
-	LOG=$(LOG) cargo clippy $(BUILD_STD) --release --target $(TARGET_RV) $(KERNEL_FEATURES)
+	LOG=$(LOG) cargo clippy $(BUILD_STD) --release -p kernel --target $(TARGET_RV) $(KERNEL_FEATURES)
 
 clippy-la: build-user-la
+	$(RUSTFLAGS_LA) LOG=$(LOG) cargo clippy $(BUILD_STD) --release -p ostd --target $(TARGET_LA)
 	$(RUSTFLAGS_LA) \
 	OUROOS_HELLO_ELF=target/$(TARGET_LA)/$(USER_REL)/smoke \
 	OUROOS_CHECK_ELF=target/$(TARGET_LA)/$(USER_REL)/check \
 	OUROOS_SCHED_ELF=target/$(TARGET_LA)/$(USER_REL)/sched \
 	OUROOS_ILL_ELF=target/$(TARGET_LA)/$(USER_REL)/ill \
 	OUROOS_INIT_ELF=target/$(TARGET_LA)/$(USER_REL)/official_init \
-	LOG=$(LOG) cargo clippy $(BUILD_STD) --release --target $(TARGET_LA) $(KERNEL_FEATURES)
+	LOG=$(LOG) cargo clippy $(BUILD_STD) --release -p kernel --target $(TARGET_LA) $(KERNEL_FEATURES)
 
 clippy: clippy-rv clippy-la
 
-# 覆盖内核 workspace 与独立的用户 crate
+# 覆盖内核 workspace（ostd + kernel）与独立的用户 crate
 fmt:
-	cargo fmt -p kernel
+	cargo fmt -p ostd -p kernel
 	cargo fmt --manifest-path $(USER_CRATE)/Cargo.toml --all
 
 # ---------- 本地运行 ----------

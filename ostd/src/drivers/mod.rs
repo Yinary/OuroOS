@@ -144,10 +144,14 @@ pub fn init() -> Result<(), Error> {
             )?;
         }
     }
-    #[cfg(debug_assertions)]
-    dma::self_test();
     log::info!("virtio: {} resident DMA pages", dma_pages());
     Ok(())
+}
+
+/// 调试构建启动期自检：验证 DMA 托管所有权、OOM 回滚、跨页中转缓冲与块设备中断交付。
+#[cfg(debug_assertions)]
+pub fn self_test(timer_events: fn() -> u64) {
+    dma::self_test(timer_events);
 }
 
 /// 返回设备扇区数；扇区固定为 512 字节。

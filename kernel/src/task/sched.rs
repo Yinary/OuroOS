@@ -1196,6 +1196,7 @@ pub(super) fn run_loop() {
 }
 
 /// 上下文切换的唯一出口。from/to 指向稳定的堆或静态 KContext。
+#[allow(unsafe_code)]
 fn switch_context(from: *mut KContext, to: *const KContext) {
     // SAFETY: from/to 指向 Box<Task> 内或 static 的 KContext，调度期间不移动；
     // - 两指针可指向同一实例（只有自己可让时），保存后恢复同组寄存器；

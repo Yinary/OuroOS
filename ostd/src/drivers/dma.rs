@@ -106,7 +106,7 @@ unsafe impl Hal for Dma {
     }
 }
 #[cfg(debug_assertions)]
-pub(super) fn self_test() {
+pub(super) fn self_test(timer_events: fn() -> u64) {
     let baseline = (frame::stats(), dma_pages());
     {
         let mut owned = DmaPages::try_alloc(2).unwrap();
@@ -137,8 +137,8 @@ pub(super) fn self_test() {
             super::read(id, 0, &mut expected).unwrap();
             let enabled = polyhal::irq::IRQ::int_enabled();
             polyhal::irq::IRQ::int_enable();
-            let start = crate::timer::events();
-            while super::irq_count(id) == 0 && crate::timer::events() - start < 3 {
+            let start = timer_events();
+            while super::irq_count(id) == 0 && timer_events() - start < 3 {
                 core::hint::spin_loop();
             }
             if !enabled {

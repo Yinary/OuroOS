@@ -1,0 +1,17 @@
+[package]
+name = "ostd"
+version = "0.1.0"
+edition = "2021"
+description = "OuroOS hardware abstraction, low-level memory primitives, sync, and block/RTC drivers"
+
+[dependencies]
+polyhal = { version = "0.4.0", features = ["trap", "logger"] }
+polyhal-trap = "0.4.0"
+log = "0.4"
+spin = { version = "0.10", features = ["mutex"] }
+buddy_system_allocator = "0.11"
+virtio-drivers = { version = '=0.7.5', default-features = false }
+
+[features]
+# 调试锁（sync.rs）：持锁深度、切换点断言、运行时锁序环检测。
+lock_debug = []

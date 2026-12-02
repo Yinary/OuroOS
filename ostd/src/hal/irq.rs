@@ -127,7 +127,7 @@ fn deliver(irq: u32) {
 
 #[cfg(debug_assertions)]
 /// 用串口发送空中断验证设备、控制器、陷阱入口和设备确认。
-pub fn self_test() {
+pub fn self_test(timer_events: fn() -> u64) {
     const UART: usize = controller::UART;
     const LINE: u32 = controller::UART_IRQ;
     let ier = (UART + 1) as *mut u8;
@@ -145,12 +145,12 @@ pub fn self_test() {
     disable(LINE).unwrap();
     enable(LINE).unwrap();
     let before = stats(LINE);
-    let start = crate::timer::events();
+    let start = timer_events();
     // SAFETY: 如上，启用发送空中断，处理函数负责确认。
     unsafe {
         ier.write_volatile(2);
     }
-    while stats(LINE) == before && crate::timer::events().wrapping_sub(start) < 10 {
+    while stats(LINE) == before && timer_events().wrapping_sub(start) < 10 {
         core::hint::spin_loop();
     }
     unregister(LINE).unwrap();

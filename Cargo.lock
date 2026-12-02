@@ -161,15 +161,14 @@ dependencies = [
 name = "kernel"
 version = "0.1.0"
 dependencies = [
- "buddy_system_allocator",
  "fatfs",
  "log",
+ "ostd",
  "polyhal",
  "polyhal-boot",
  "polyhal-trap",
  "rsext4",
  "spin 0.10.1",
- "virtio-drivers",
 ]
 
 [[package]]
@@ -223,6 +222,18 @@ name = "ns16550a"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3cd8abe9e54bce27659507b94f355c9334378ab15da332b6986b3583ebf7228"
+
+[[package]]
+name = "ostd"
+version = "0.1.0"
+dependencies = [
+ "buddy_system_allocator",
+ "log",
+ "polyhal",
+ "polyhal-trap",
+ "spin 0.10.1",
+ "virtio-drivers",
+]
 
 [[package]]
 name = "paste"

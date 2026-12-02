@@ -4,7 +4,7 @@ use super::shared::SharedPage;
 use super::{
     file::{self, FilePage, Mode},
     frame::{FrameError, FrameRef},
-    page_table::UserPageTable,
+    page_table::{UserPageTable, UserPhys},
 };
 use alloc::vec::Vec;
 use core::{
@@ -12,7 +12,6 @@ use core::{
     marker::PhantomData,
 };
 use polyhal::{
-    consts::VIRT_ADDR_START,
     pagetable::{MappingFlags, PAGE_SIZE},
     PhysAddr,
 };
@@ -589,7 +588,33 @@ impl UserAddressSpace {
         }
     }
 
+    /// 校验访问权限并在已驻留快路径直接返回已校验的用户物理页凭证，避免用户拷贝二次遍历页表。
+    pub fn ensure_and_translate_user(
+        &self,
+        va: usize,
+        required: MappingFlags,
+    ) -> Result<UserPhys, MapError> {
+        let area = self.area_at(va).ok_or(MapError::NotMapped)?;
+        let actual = if area.flags.intersects(MappingFlags::RWX) {
+            area.flags | MappingFlags::X
+        } else {
+            area.flags
+        };
+        if !actual.contains(required) {
+            return Err(MapError::PermissionDenied);
+        }
+        self.refresh_files();
+        if let Some(uphys) = self.pt.borrow().translate_user(va) {
+            if uphys.flags().contains(required) {
+                return Ok(uphys);
+            }
+        }
+        self.ensure_access(va, required)?;
+        self.translate_user(va).ok_or(MapError::NotMapped)
+    }
+
     /// 校验访问权限并在已驻留快路径直接返回物理地址，避免用户拷贝二次遍历页表。
+    #[allow(dead_code)]
     pub fn ensure_and_translate(
         &self,
         va: usize,
@@ -2025,6 +2050,16 @@ impl UserAddressSpace {
         }
         self.pt.borrow_mut().translate(va)
     }
+    /// 翻译用户态虚地址并返回带权限位的已校验物理页凭证。
+    pub fn translate_user(&self, va: usize) -> Option<UserPhys> {
+        if !(USER_BASE..USER_TOP).contains(&va) {
+            return None;
+        }
+        if (va >> 30) & 511 == super::kstack::WINDOW_ROOT_INDEX {
+            return None;
+        }
+        self.pt.borrow().translate_user(va)
+    }
     /// ELF 段不能侵入固定栈和保护区。
     pub fn check_user_span(start: usize, len: usize) -> Result<(), MapError> {
         let end = start.checked_add(len).ok_or(MapError::OutOfUserRange)?;
@@ -2089,13 +2124,9 @@ impl Drop for UserAddressSpace {
         file::compact_inos(&dirty_inos[..dirty_len]);
     }
 }
-/// 物理 RAM 的内核直映别名，仅用于拥有/验证过的物理页。
-pub fn phys_to_kernel_vaddr(pa: PhysAddr) -> usize {
-    pa.raw() | VIRT_ADDR_START
-}
-
 struct RawLocalSpace(UserAddressSpace);
 // SAFETY: 内核仅支持单核执行，地址空间只在创建核创建、激活与销毁，无跨核并发移动。
+#[allow(unsafe_code)]
 unsafe impl Send for RawLocalSpace {}
 
 /// [`LocalSpace`] 的独占借用守卫，可按引用或可变引用访问内部 [`UserAddressSpace`]。

@@ -1,13 +1,14 @@
 //! 用户内存访问：内核与用户地址空间之间的数据复制——地址范围校验、
-//! 逐页翻译与权限校验、经内核直映窗口复制；用户指针不构造为 Rust 引用。
+//! 逐页翻译与权限校验、经 `ostd::mm::page_table::UserPhys` 安全复制；用户指针不构造为 Rust 引用。
+#![forbid(unsafe_code)]
 
 use alloc::{string::String, vec::Vec};
-use polyhal::{
-    pagetable::{MappingFlags, PAGE_SIZE},
-    PhysAddr,
-};
+use polyhal::pagetable::{MappingFlags, PAGE_SIZE};
 
-use super::address_space::{phys_to_kernel_vaddr, UserAddressSpace, USER_TOP};
+use super::{
+    address_space::{UserAddressSpace, USER_TOP},
+    page_table::UserPhys,
+};
 
 /// 用户缓冲区访问失败原因
 #[derive(Debug)]
@@ -34,24 +35,14 @@ impl From<super::address_space::MapError> for AccessError {
 /// 栈上小页表缓存上限：覆盖 4 页（≤12 KiB 跨越），避免常规 1~4 KiB 读写每轮堆分配。
 const INLINE_PAGES: usize = 4;
 
-/// 第一遍校验整段并记录物理页与页内长度；短传输直接落栈数组（零堆分配），
+/// 第一遍校验整段并记录已校验的用户物理页凭证与页内长度；短传输直接落栈数组（零堆分配），
 /// 长传输退回 `Vec` 或两遍慢路径。缓存内容不跨调用保存。
 enum PreparedPages {
     Inline {
-        entries: [(PhysAddr, usize); INLINE_PAGES],
+        entries: [Option<(UserPhys, usize)>; INLINE_PAGES],
         len: usize,
     },
-    Heap(Vec<(PhysAddr, usize)>),
-}
-
-impl PreparedPages {
-    #[inline]
-    fn as_slice(&self) -> &[(PhysAddr, usize)] {
-        match self {
-            Self::Inline { entries, len } => &entries[..*len],
-            Self::Heap(vec) => vec.as_slice(),
-        }
-    }
+    Heap(Vec<(UserPhys, usize)>),
 }
 
 /// 检查用户缓冲区地址区间是否有效且完全落在用户虚拟地址空间内（等价于 Linux access_ok）。
@@ -71,7 +62,7 @@ fn prepare_pages(
     let end = check_span(vaddr, len)?;
     if len == 0 {
         return Ok(Some(PreparedPages::Inline {
-            entries: [(PhysAddr::new(0), 0); INLINE_PAGES],
+            entries: [None; INLINE_PAGES],
             len: 0,
         }));
     }
@@ -79,13 +70,13 @@ fn prepare_pages(
     let last = (end - 1) / PAGE_SIZE;
     let pages = last - first + 1;
     if pages <= INLINE_PAGES {
-        let mut entries = [(PhysAddr::new(0), 0); INLINE_PAGES];
+        let mut entries = [None; INLINE_PAGES];
         let mut va = vaddr;
         let mut count = 0usize;
         while va < end {
-            let paddr = space.ensure_and_translate(va, required)?;
+            let uphys = space.ensure_and_translate_user(va, required)?;
             let n = ((va / PAGE_SIZE + 1) * PAGE_SIZE).min(end) - va;
-            entries[count] = (paddr, n);
+            entries[count] = Some((uphys, n));
             count += 1;
             va += n;
         }
@@ -100,9 +91,9 @@ fn prepare_pages(
     }
     let mut va = vaddr;
     while va < end {
-        let paddr = space.ensure_and_translate(va, required)?;
+        let uphys = space.ensure_and_translate_user(va, required)?;
         let n = ((va / PAGE_SIZE + 1) * PAGE_SIZE).min(end) - va;
-        cache.push((paddr, n));
+        cache.push((uphys, n));
         va += n;
     }
     Ok(Some(PreparedPages::Heap(cache)))
@@ -115,17 +106,24 @@ pub fn copy_to_user(space: &UserAddressSpace, vaddr: usize, src: &[u8]) -> Resul
     if let Some(cache) = prepare_pages(space, vaddr, src.len(), MappingFlags::U | MappingFlags::W)?
     {
         let mut done = 0usize;
-        for &(paddr, n) in cache.as_slice() {
-            // SAFETY: prepare_pages 已确认本页属于用户且可写；dst 为本页的
-            // 内核直接映射地址，n 不越过页尾，src 与 dst 不重叠。
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    src.as_ptr().add(done),
-                    phys_to_kernel_vaddr(paddr) as *mut u8,
-                    n,
-                );
+        match cache {
+            PreparedPages::Inline { entries, len } => {
+                for entry in entries.into_iter().take(len) {
+                    let (uphys, n) = entry.ok_or(AccessError::Fault)?;
+                    if !uphys.copy_to(0, &src[done..done + n]) {
+                        return Err(AccessError::Fault);
+                    }
+                    done += n;
+                }
             }
-            done += n;
+            PreparedPages::Heap(entries) => {
+                for (uphys, n) in entries {
+                    if !uphys.copy_to(0, &src[done..done + n]) {
+                        return Err(AccessError::Fault);
+                    }
+                    done += n;
+                }
+            }
         }
         return Ok(());
     }
@@ -146,16 +144,10 @@ fn copy_to_user_slow(
     let mut pos = vaddr;
     let mut done = 0usize;
     while pos < end {
-        let (paddr, _) = space.translate(pos).ok_or(AccessError::Fault)?;
+        let uphys = space.translate_user(pos).ok_or(AccessError::Fault)?;
         let n = ((pos / PAGE_SIZE + 1) * PAGE_SIZE).min(end) - pos;
-        // SAFETY: 上一循环已确认本页属于用户且可写；dst 为本页的内核
-        // 直接映射地址，n 不越过页尾，src 与 dst 不重叠。
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                src.as_ptr().add(done),
-                phys_to_kernel_vaddr(paddr) as *mut u8,
-                n,
-            );
+        if !uphys.copy_to(0, &src[done..done + n]) {
+            return Err(AccessError::Fault);
         }
         done += n;
         pos += n;
@@ -192,17 +184,24 @@ fn copy_from_user_with_flags(
 ) -> Result<(), AccessError> {
     if let Some(cache) = prepare_pages(space, vaddr, dst.len(), required)? {
         let mut done = 0usize;
-        for &(paddr, n) in cache.as_slice() {
-            // SAFETY: prepare_pages 已确认本页属于用户且可读；src 为本页的
-            // 内核直接映射地址，n 不越过页尾，src 与 dst 不重叠。
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    phys_to_kernel_vaddr(paddr) as *const u8,
-                    dst.as_mut_ptr().add(done),
-                    n,
-                );
+        match cache {
+            PreparedPages::Inline { entries, len } => {
+                for entry in entries.into_iter().take(len) {
+                    let (uphys, n) = entry.ok_or(AccessError::Fault)?;
+                    if !uphys.copy_from(0, &mut dst[done..done + n]) {
+                        return Err(AccessError::Fault);
+                    }
+                    done += n;
+                }
             }
-            done += n;
+            PreparedPages::Heap(entries) => {
+                for (uphys, n) in entries {
+                    if !uphys.copy_from(0, &mut dst[done..done + n]) {
+                        return Err(AccessError::Fault);
+                    }
+                    done += n;
+                }
+            }
         }
         return Ok(());
     }
@@ -224,16 +223,10 @@ fn copy_from_user_slow(
     let mut pos = vaddr;
     let mut done = 0usize;
     while pos < end {
-        let (paddr, _) = space.translate(pos).ok_or(AccessError::Fault)?;
+        let uphys = space.translate_user(pos).ok_or(AccessError::Fault)?;
         let n = ((pos / PAGE_SIZE + 1) * PAGE_SIZE).min(end) - pos;
-        // SAFETY: 上一循环已确认本页属于用户且可读；src 为本页的内核
-        // 直接映射地址，n 不越过页尾，src 与 dst 不重叠。
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                phys_to_kernel_vaddr(paddr) as *const u8,
-                dst.as_mut_ptr().add(done),
-                n,
-            );
+        if !uphys.copy_from(0, &mut dst[done..done + n]) {
+            return Err(AccessError::Fault);
         }
         done += n;
         pos += n;
@@ -268,8 +261,8 @@ pub fn read_cstr(
         if va >= USER_TOP {
             return Err(CStrError::Fault);
         }
-        let paddr = space
-            .ensure_and_translate(va, MappingFlags::U | MappingFlags::R)
+        let uphys = space
+            .ensure_and_translate_user(va, MappingFlags::U | MappingFlags::R)
             .map_err(|_| CStrError::Fault)?;
         let page_avail = (PAGE_SIZE - (va % PAGE_SIZE))
             .min(max_len - done)
@@ -277,14 +270,8 @@ pub fn read_cstr(
         let mut page_off = 0usize;
         while page_off < page_avail {
             let chunk = (page_avail - page_off).min(chunk_buf.len());
-            // SAFETY: ensure_and_translate 已确认本页在用户地址空间内可读，
-            // `page_off + chunk <= page_avail` 不跨页边界，源直映地址与内核栈缓冲不重叠。
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    (phys_to_kernel_vaddr(paddr) + page_off) as *const u8,
-                    chunk_buf.as_mut_ptr(),
-                    chunk,
-                );
+            if !uphys.copy_from(page_off, &mut chunk_buf[..chunk]) {
+                return Err(CStrError::Fault);
             }
             let slice = &chunk_buf[..chunk];
             let (take, finished) = match slice.iter().position(|&b| b == 0) {
