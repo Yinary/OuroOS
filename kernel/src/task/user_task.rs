@@ -1204,22 +1204,37 @@ fn process_call(
         }
         sysnr::RT_SIGQUEUEINFO => queue_info(parent, args),
         sysnr::SYSINFO => {
-            // asm-generic 64 位 struct sysinfo。内存以 KiB 为单位；未统计负载均值。
+            // asm-generic 64 位 struct sysinfo：内存以 KiB（mem_unit = 1024）为单位，
+            // loads[0..3] 以 SI_LOAD_SHIFT(16) 定点数保守采样当前活跃非停止线程数，
+            // sharedram 统计 System V 共享内存驻留页总量。
             let reg = REGISTRY.lock();
             let mut data = [0u8; 112];
             let mem = crate::mm::frame::memory_snapshot();
+            let procs = reg
+                .records
+                .iter()
+                .filter(|r| r.exit.is_none())
+                .count()
+                .min(u16::MAX as usize);
+            let active_threads = reg
+                .threads
+                .iter()
+                .filter(|t| {
+                    reg.group(t.tgid)
+                        .is_some_and(|r| r.exit.is_none() && !r.jobctl.stopped)
+                })
+                .count()
+                .max(1);
+            let load_fixed = (active_threads as u64) << 16;
+            let shared_kib = (crate::mm::shm::total_resident_pages() as u64).saturating_mul(4);
             data[..8].copy_from_slice(&crate::time::monotonic().as_secs().to_ne_bytes());
+            data[8..16].copy_from_slice(&load_fixed.to_ne_bytes());
+            data[16..24].copy_from_slice(&load_fixed.to_ne_bytes());
+            data[24..32].copy_from_slice(&load_fixed.to_ne_bytes());
             data[32..40].copy_from_slice(&mem.total_kib.to_ne_bytes());
             data[40..48].copy_from_slice(&mem.free_kib.to_ne_bytes());
-            data[80..82].copy_from_slice(
-                &(reg
-                    .records
-                    .iter()
-                    .filter(|r| r.exit.is_none())
-                    .count()
-                    .min(u16::MAX as usize) as u16)
-                    .to_ne_bytes(),
-            );
+            data[48..56].copy_from_slice(&shared_kib.to_ne_bytes());
+            data[80..82].copy_from_slice(&(procs as u16).to_ne_bytes());
             data[104..108].copy_from_slice(&1024u32.to_ne_bytes());
             reg.group(parent)
                 .and_then(|r| r.space.as_ref())

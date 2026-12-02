@@ -3,10 +3,21 @@
 //! LA：LS7A TOY @0x100d_0100（年@0x30、月日时分秒@0x2c，双读一致防跨秒）。
 
 use core::sync::atomic::{AtomicI64, Ordering};
+use spin::Mutex;
 
 /// 软件维护的 RTC 偏移量（秒）：`RTC_SET_TIME` 写入 `target - hw_now`，
 /// 避免直接修改只读/易竞争硬件计数器同时保持与硬件秒脉冲同步推进。
 static RTC_DELTA_SECS: AtomicI64 = AtomicI64::new(0);
+
+struct RtcAlarmState {
+    enabled: bool,
+    target_secs: i64,
+}
+
+static RTC_ALARM: Mutex<RtcAlarmState> = Mutex::new(RtcAlarmState {
+    enabled: false,
+    target_secs: 0,
+});
 
 /// 读硬件 RTC 原始 UTC 纪元秒；无设备或读数无效时返回 None。
 fn read_hw_utc_seconds() -> Option<i64> {
@@ -39,6 +50,48 @@ pub fn write_utc_seconds(target_secs: i64) -> bool {
     };
     RTC_DELTA_SECS.store(target_secs.saturating_sub(hw), Ordering::Relaxed);
     true
+}
+
+/// 读取当前软件 RTC 闹钟状态：返回 `(enabled, pending, rtc_time)`。
+pub fn read_alarm() -> (bool, bool, [i32; 9]) {
+    let now = read_utc_seconds().unwrap_or(0);
+    let alarm = RTC_ALARM.lock();
+    let target = if alarm.target_secs > 0 {
+        alarm.target_secs
+    } else {
+        now
+    };
+    let pending = alarm.enabled && alarm.target_secs > 0 && now >= alarm.target_secs;
+    (alarm.enabled, pending, epoch_to_tm(target))
+}
+
+/// 设置软件 RTC 闹钟时间（支持完整日期 `RTC_WKALM_SET` 或仅时分秒 `RTC_ALM_SET`）。
+pub fn write_alarm(tm: &[i32; 9], enabled: Option<bool>) -> Option<()> {
+    let target = if tm[5] <= 0 && tm[3] <= 0 {
+        // RTC_ALM_SET 允许仅指定当日时/分/秒（year/mday 为 0 或 -1）
+        let sec = tm[0];
+        let min = tm[1];
+        let hour = tm[2];
+        if !(0..=59).contains(&sec) || !(0..=59).contains(&min) || !(0..=23).contains(&hour) {
+            return None;
+        }
+        let now = read_utc_seconds().unwrap_or(0);
+        let day_base = now - now.rem_euclid(86400);
+        day_base + i64::from(hour) * 3600 + i64::from(min) * 60 + i64::from(sec)
+    } else {
+        tm_to_epoch(tm)?
+    };
+    let mut alarm = RTC_ALARM.lock();
+    alarm.target_secs = target;
+    if let Some(en) = enabled {
+        alarm.enabled = en;
+    }
+    Some(())
+}
+
+/// 启停软件 RTC 闹钟中断使能标志（对应 `RTC_AIE_ON` / `RTC_AIE_OFF`）。
+pub fn set_alarm_enabled(enabled: bool) {
+    RTC_ALARM.lock().enabled = enabled;
 }
 
 /// 校验并转换 `struct rtc_time` 九字段为 UTC 纪元秒（`tm_year >= 70` 即 1970..=3000）。

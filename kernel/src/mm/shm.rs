@@ -224,6 +224,11 @@ impl ShmTable {
 /// 全局共享内存段表；叶子锁，锁序 REGISTRY → SHM_TABLE。
 static SHM_TABLE: DebugMutex<ShmTable> = DebugMutex::new("SHM_TABLE", ShmTable::new());
 
+/// 查询全部活跃 System V 共享内存段的已驻留物理页总数（供 `sysinfo.sharedram` 统计）。
+pub(crate) fn total_resident_pages() -> usize {
+    SHM_TABLE.lock().info_stats().2
+}
+
 /// /proc/sysvipc/shm 只读快照：按标准 16 列格式输出所有活动共享内存段。
 pub fn proc_sysvipc() -> Result<String, Errno> {
     use core::fmt::Write;

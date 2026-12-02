@@ -1928,9 +1928,15 @@ impl Context {
         const TCSETS2: usize = 0x402C_542B;
         const TCSETSW2: usize = 0x402C_542C;
         const TCSETSF2: usize = 0x402C_542D;
-        // _IOR('p', 0x09, struct rtc_time) / _IOW('p', 0x0a, struct rtc_time)
+        // RTC ioctl（include/uapi/linux/rtc.h）：时间读写与软件闹钟查询/配置
+        const RTC_AIE_ON: usize = 0x0000_7001;
+        const RTC_AIE_OFF: usize = 0x0000_7002;
+        const RTC_ALM_SET: usize = 0x4024_7007;
+        const RTC_ALM_READ: usize = 0x8024_7008;
         const RTC_RD_TIME: usize = 0x8024_7009;
         const RTC_SET_TIME: usize = 0x4024_700a;
+        const RTC_WKALM_SET: usize = 0x4028_700f;
+        const RTC_WKALM_RD: usize = 0x8028_7010;
         // _IOR(0x12, 114, size_t)：返回块设备视图的字节数。
         const BLKGETSIZE64: usize = 0x8008_1272;
         // FS_IOC_GETFLAGS / FS_IOC_SETFLAGS：Ext4 inode 标志位（u32，如 FS_IMMUTABLE_FL/FS_APPEND_FL）
@@ -2398,6 +2404,72 @@ impl Context {
             if !crate::drivers::rtc::write_utc_seconds(secs) {
                 return Err(Errno::Io);
             }
+            return Ok(0);
+        }
+        if cmd == RTC_AIE_ON || cmd == RTC_AIE_OFF {
+            if !credentials.has_cap(crate::task::CAP_SYS_TIME) {
+                return Err(Errno::Access);
+            }
+            crate::drivers::rtc::set_alarm_enabled(cmd == RTC_AIE_ON);
+            return Ok(0);
+        }
+        if cmd == RTC_ALM_READ {
+            let (_, _, tm) = crate::drivers::rtc::read_alarm();
+            let mut bytes = [0u8; 36];
+            for (i, word) in tm.iter().enumerate() {
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_ne_bytes());
+            }
+            crate::mm::user_access::copy_to_user(space, arg, &bytes).map_err(|_| Errno::Fault)?;
+            return Ok(0);
+        }
+        if cmd == RTC_ALM_SET {
+            if !credentials.has_cap(crate::task::CAP_SYS_TIME) {
+                return Err(Errno::Access);
+            }
+            let mut bytes = [0u8; 36];
+            crate::mm::user_access::copy_from_user(space, arg, &mut bytes)
+                .map_err(|_| Errno::Fault)?;
+            let mut tm = [0i32; 9];
+            for (i, word) in tm.iter_mut().enumerate() {
+                *word = i32::from_ne_bytes([
+                    bytes[i * 4],
+                    bytes[i * 4 + 1],
+                    bytes[i * 4 + 2],
+                    bytes[i * 4 + 3],
+                ]);
+            }
+            crate::drivers::rtc::write_alarm(&tm, None).ok_or(Errno::Invalid)?;
+            return Ok(0);
+        }
+        if cmd == RTC_WKALM_RD {
+            let (enabled, pending, tm) = crate::drivers::rtc::read_alarm();
+            let mut bytes = [0u8; 40];
+            bytes[0] = u8::from(enabled);
+            bytes[1] = u8::from(pending);
+            for (i, word) in tm.iter().enumerate() {
+                bytes[4 + i * 4..4 + i * 4 + 4].copy_from_slice(&word.to_ne_bytes());
+            }
+            crate::mm::user_access::copy_to_user(space, arg, &bytes).map_err(|_| Errno::Fault)?;
+            return Ok(0);
+        }
+        if cmd == RTC_WKALM_SET {
+            if !credentials.has_cap(crate::task::CAP_SYS_TIME) {
+                return Err(Errno::Access);
+            }
+            let mut bytes = [0u8; 40];
+            crate::mm::user_access::copy_from_user(space, arg, &mut bytes)
+                .map_err(|_| Errno::Fault)?;
+            let enabled = bytes[0] != 0;
+            let mut tm = [0i32; 9];
+            for (i, word) in tm.iter_mut().enumerate() {
+                *word = i32::from_ne_bytes([
+                    bytes[4 + i * 4],
+                    bytes[4 + i * 4 + 1],
+                    bytes[4 + i * 4 + 2],
+                    bytes[4 + i * 4 + 3],
+                ]);
+            }
+            crate::drivers::rtc::write_alarm(&tm, Some(enabled)).ok_or(Errno::Invalid)?;
             return Ok(0);
         }
         Err(Errno::InappropriateIoctl)

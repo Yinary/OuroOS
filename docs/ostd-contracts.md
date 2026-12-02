@@ -306,7 +306,7 @@ try_lock 失败即报告“持锁跨调度”。
 | fchmod/fchmodat | 按 inode 身份更新 07777 权限位（含 setuid/setgid/sticky），支持普通文件、目录、命名管道、设备/套接字节点与 memfd，rename/unlink 后仍有效；`fchmod` 拒绝 `O_PATH`（EBADF），`fchmodat` 校验沿途目录搜索权限、跟随符号链接且不读取第四个参数；按 `fsuid == uid \|\| CAP_FOWNER` 校验属主权限，非 `CAP_FSETID` 且不在目标属组内时剥离 `S_ISGID`，不可变/仅追加文件返回 EPERM；FAT/Ext2 卷返回 ENOTSUP | 通用调用表没有 chmod，libc 的 chmod 走 fchmodat；无 ACL 支持 | 未实现：ACL |
 | syslog/klogctl | 按 man 2 action 编码：READ(2) 消耗式游标读取、READ_ALL(3) 全量、READ_CLEAR(4) 读后清空、CLEAR(5)、OPEN/CLOSE(0/1) 无操作返回 0、console 开关(6/7)无操作、SET_CONSOLE_LEVEL(8) 仅接受 1..=8 并记录（不变更实际输出）、SIZE_UNREAD(9)/SIZE_BUFFER(10) 返回未读/容量；其余 EINVAL | 日志环上限 8 KiB，只收集显式登记事件（启动报告/终态/panic），无内核分级日志 | 未实现：内核分级日志 |
 | getrandom | 设备树 rng-seed 播种 ChaCha20 流（单次请求上限 64 KiB，可失败分配）；flags 仅接受 GRND_NONBLOCK/GRND_RANDOM；无种子时一律 EAGAIN（无合法阻塞唤醒来源），绝不以时间/常量伪造熵 | 缺少可信启动熵时 execve 返回 EIO，保留旧映像；启动阶段若因此无法创建任何用户任务，内核同步文件系统并关机。 | 设计：不伪造熵；未实现：等待熵就绪 |
-| ioctl | 统一拒绝 `O_PATH`（`EBADF`），`cmd` 按 `unsigned int` 截断比较；支持通用 VFS 命令 `FIOCLEX`/`FIONCLEX`（切换 `FD_CLOEXEC`）、`FIONBIO`（切换共享打开描述 `O_NONBLOCK`）与 `FIONREAD`（`0x541B`，支持控制台/PTY 主从/管道/inotify/普通文件）；控制台终端 FD（`stdin`/`stdout`/`stderr`）与伪终端（`/dev/ptmx`、`/dev/pts/<N>`、`/dev/tty`）支持 `TCGETS`/`TCSETS*`/`TCGETS2`/`TCSETS*2`、`TIOCGWINSZ`/`TIOCSWINSZ`（尺寸变化向当前前台进程组投递 `SIGWINCH`）、`TIOCGPGRP`/`TIOCSPGRP`、`TIOCSCTTY`/`TIOCNOTTY`/`TIOCGSID`、`TCSBRK`、`TCFLSH`、`TIOCGPTN`/`TIOCSPTLCK`/`TIOCGPTLCK`（非终端 FD 返回 `ENOTTY`，保持 `isatty()` 语义准确）；另支持 `/dev/misc/rtc`（含 `/dev/rtc`、`/dev/rtc0` 别名）的 `RTC_RD_TIME`/`RTC_SET_TIME`（需 `CAP_SYS_TIME`）、块设备 `BLKGETSIZE64` 与 Ext4 `FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS`；其余命令与设备返回 `ENOTTY` | 伪终端支持基础行规程（`ICRNL`/`OPOST\|ONLCR`/`ISIG`/`ICANON`/`ECHO`/`TOSTOP`、`^C`/`^\`/`^Z`/`^D`/`VERASE`/`VKILL`）、`/dev/pts` `getdents64`/`statfs(DEVPTS_SUPER_MAGIC)`、控制终端绑定与前后台作业控制（`SIGTTIN`/`SIGTTOU`/`SIGHUP`/`SIGWINCH`）；未实现扩展行规程（如 `IXON`/`IXOFF` 硬件流控、多字节 UTF-8 `IUTF8` 擦除、`EXTPROC`） | 与 Linux 基础语义一致；高级流控与行规程扩展按需演进 |
+| ioctl | 统一拒绝 `O_PATH`（`EBADF`），`cmd` 按 `unsigned int` 截断比较；支持通用 VFS 命令 `FIOCLEX`/`FIONCLEX`（切换 `FD_CLOEXEC`）、`FIONBIO`（切换共享打开描述 `O_NONBLOCK`）与 `FIONREAD`（`0x541B`，支持控制台/PTY 主从/管道/inotify/普通文件）；控制台终端 FD（`stdin`/`stdout`/`stderr`）与伪终端（`/dev/ptmx`、`/dev/pts/<N>`、`/dev/tty`）支持 `TCGETS`/`TCSETS*`/`TCGETS2`/`TCSETS*2`、`TIOCGWINSZ`/`TIOCSWINSZ`（尺寸变化向当前前台进程组投递 `SIGWINCH`）、`TIOCGPGRP`/`TIOCSPGRP`、`TIOCSCTTY`/`TIOCNOTTY`/`TIOCGSID`、`TCSBRK`、`TCFLSH`、`TIOCGPTN`/`TIOCSPTLCK`/`TIOCGPTLCK`（非终端 FD 返回 `ENOTTY`，保持 `isatty()` 语义准确）；另支持 `/dev/misc/rtc`（含 `/dev/rtc`、`/dev/rtc0` 别名）的 `RTC_RD_TIME`/`RTC_SET_TIME` 与软件闹钟 `RTC_ALM_READ`/`RTC_ALM_SET`/`RTC_AIE_ON`/`RTC_AIE_OFF`/`RTC_WKALM_RD`/`RTC_WKALM_SET`（写操作需 `CAP_SYS_TIME`）、块设备 `BLKGETSIZE64` 与 Ext4 `FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS`；其余命令与设备返回 `ENOTTY` | 伪终端支持基础行规程（`ICRNL`/`OPOST\|ONLCR`/`ISIG`/`ICANON`/`ECHO`/`TOSTOP`、`^C`/`^\`/`^Z`/`^D`/`VERASE`/`VKILL`）、`/dev/pts` `getdents64`/`statfs(DEVPTS_SUPER_MAGIC)`、控制终端绑定与前后台作业控制（`SIGTTIN`/`SIGTTOU`/`SIGHUP`/`SIGWINCH`）；未实现扩展行规程（如 `IXON`/`IXOFF` 硬件流控、多字节 UTF-8 `IUTF8` 擦除、`EXTPROC`） | 与 Linux 基础语义一致；高级流控与行规程扩展按需演进 |
 | read/write/readv/writev | 小读写（≤256 字节）使用栈缓冲免锁，大读写复用单槽 64 KiB 可失败堆缓冲区；向量描述符先复制到内核，最多 1024 项，总长度超过 ssize_t 返回 EINVAL；每次最多搬运 0x7ffff000 字节；遇短传输、EOF 或错误停止，已有进展时返回已完成长度 | 用户缓冲区按页交付，读只推进实际交付的偏移；完整调用持有打开文件锁；OOM 返回 ENOMEM，零长度不分配数据缓冲区 | 无偏差 |
 | pread64/pwrite64/preadv/pwritev | 指定独立偏移，不修改共享文件偏移；负偏移 EINVAL，流式对象 ESPIPE；rv64/la64 原始向量定位 ABI 使用完整 pos_l，忽略 pos_h；O_APPEND 下定位写仍追加，与 Linux 已知行为一致 | Ext4 文件超限 EFBIG 独立于参数过长 E2BIG；部分错误仍按已完成字节数返回；`preadv2/pwritev2` 见下方专行 | 无偏差 |
 | fcntl / flock | 支持 F_DUPFD/F_DUPFD_CLOEXEC、F_GETFD/F_SETFD、F_GETFL/F_SETFL（含 `O_ASYNC`/`FASYNC`）、F_GETPIPE_SZ/F_SETPIPE_SZ、异步通知（`F_SETOWN`/`F_GETOWN`、`F_SETOWN_EX`/`F_GETOWN_EX`、`F_SETSIG`/`F_GETSIG` 与管道/套接字/PTY/eventfd 的 `SIGIO` 或自定义信号投递，含 `_sigpoll` `si_code`/`si_band`/`si_fd`），以及 POSIX 记录锁（F_GETLK/F_SETLK/F_SETLKW，归属线程组，关闭同文件任一 FD 或进程退出自动释放，`F_SETLKW` 阻塞前经等待图 BFS 检环并立即返回 `EDEADLK`）、OFD 记录锁（F_OFD_GETLK/F_OFD_SETLK/F_OFD_SETLKW，归属打开文件描述，最后引用关闭释放）与 BSD `flock(32)`（LOCK_SH/LOCK_EX/LOCK_UN/LOCK_NB，归属打开文件描述）；区间支持拆分与合并，阻塞冲突经调度器等待唤醒；从下界选最低空闲 FD，受进程 RLIMIT_NOFILE（默认软 1024 / 硬 4096）约束；cloexec 属于描述符，偏移、异步属主与状态由 dup/fork 共享；F_SETPIPE_SZ 按页向上对齐并限 4 KiB..1 MiB，低于已缓冲字节数返回 EBUSY，非管道返回 EINVAL | F_SETFL 修改 O_APPEND/O_NONBLOCK/O_ASYNC，访问模式、创建与同步标志不变；请求 O_DIRECT/O_NOATIME 返回 EOPNOTSUPP 且不修改状态；未知命令返回 EINVAL；不实现强制锁与 F_SETLEASE | 与 Linux 异步通知语义一致；强制锁不作为目标 |
@@ -398,15 +398,12 @@ FS 通过 `fs::mapping` 注册 MM 映射钩子：注册后，长度改变先由 
 
 ### 4.4 下一里程碑缺口与设计决策
 
-**未实现缺口**：
+**未实现缺口（明确非目标 / 演进边界）**：
 
 | 类别 | 缺口 |
 |---|---|
-| 基础调用 | 文件锁强制锁（非目标，见设计决策） |
-| 信号残余 | core 位等偏差与欠账集中登记 §4.5 |
-| ELF（动态库） | 内核不加载 DT_NEEDED 库（由用户态解释器完成）；`dlopen` 复杂场景待进一步覆盖 |
-| mm | 用户页执行禁止（NX）；换出（swap） |
-| fs | FAT 符号链接与 POSIX 权限（FAT 盘上格式固有边界） |
+| ELF（动态库） | 内核不加载 DT_NEEDED 库（由用户态解释器完成）；`dlopen` 复杂场景随用户态动态链接器演进 |
+| mm | 用户页执行禁止（NX，见设计决策）；换出（swap，单核无交换设备非目标） |
 
 **待修缺陷**：行为与 Linux 不同，并经手册页或 Linux 6.12 源码确认属于错误。
 只登记，暂不修复。一条修掉后从本表删除，并去掉对应条目“性质”栏里的标注。
@@ -430,6 +427,12 @@ FS 通过 `fs::mapping` 注册 MM 映射钩子：注册后，长度改变先由 
 | 根卷按总线枚举顺序扫描 | 不写死块设备名或路径，同一内核二进制可同时适配无盘冒烟、自建盘与官方双盘布局 | 挂载多块可识别 Ext4 盘时由枚举次序决定根卷 |
 | 等待表满退化为就绪让出、互等不检死锁 | 调度器保持零动态分配与固定 O(1) 唤醒开销，符合 Mesa 风格条件重查语义 | 极端满表时轮询占时间片；用户态互锁依赖外部超时终止 |
 | 进程间 `write` 交错暂不额外串行化 | `write(1)` 按标准本身不保证跨多次调用的整行原子性，不为单测例添加跨调用全局行锁 | 极少数分多次 `write` 的输出偶发交错 |
+| 不实现文件锁强制锁与 `F_SETLEASE` | Linux 5.15+ 主线已正式移除强制锁，POSIX/OFD 记录锁与 BSD `flock` 劝告锁已覆盖全部标准用例 | `S_ISGID` 无 `S_IXGRP` 仅保留权限位语义，不阻塞普通读写 |
+| 不实现 Core Dump（`CLD_DUMPED` / `WCOREDUMP`） | 单核嵌入式/评测环境避免在磁盘写满大体积核心转储文件，致命信号统一按 `CLD_KILLED` 退出 | `wait4`/`waitid` 不置位 `0x80` core 标志，不落盘 `core` 文件 |
+| 块设备同步 `FLUSH` 沿用上游短轮询 | 读写热路径已全面中断驱动（`drivers/virtio-blk-irq`），`FLUSH` 仅在低频 `fsync`/`sync`/卸载路径触发 | 刷盘等待期间短时占用当前单核 CPU |
+| FAT 不提供符号链接与每文件 POSIX 权限 | FAT 磁盘目录项格式本身不包含 POSIX uid/gid/mode/symlink 字段，属于格式固有边界 | FAT 挂载卷按挂载级默认权限展示，不支持创建软硬链接 |
+| `splice` 不实现 `SPLICE_F_GIFT` 零拷贝页赠送 | 安全内核拷贝路径已完整覆盖 `splice`/`tee`/`vmsplice` 语义，避免跨管道与页缓存所有权移交复杂度 | `SPLICE_F_GIFT` 作为合法无操作提示处理，仍走拷贝路径 |
+| 不单独实现 `mqueuefs` 挂载视图 | POSIX 消息队列全套系统调用及 `/proc/sys/fs/mqueue/*` 已完备，独立挂载点非 POSIX 与评测必需 | 不支持 `mount -t mqueue` 列出队列文件节点 |
 
 ### 4.5 信号契约
 
@@ -603,7 +606,7 @@ IGN 或 DFL 且默认动作属 Ign/Cont 静默丢弃。同步（硬件）信号�
 
 | 项 | 现状 | 处理 |
 |---|---|---|
-| README | “演示视频”“团队成员”为空 | 补内容或删除空节 |
+| README | 空占位节（“演示视频”“团队成员”）已清理完毕，仅保留已实现功能与文档入口 | 已收官 |
 | 物理 `ostd` crate 拆分 | 已完成 workspace 成员 `ostd` crate 物理拆分：承载 `allocator`、`drivers`（VirtIO-Blk DMA/IRQ 与 RTC）、`hal`（上下文浮点切换、`wait_for_interrupt`、指令缓存同步与双架构无锁 IRQ 分发）、`mm` 底层（`arch`/`frame`/`kernel_pt`/`kstack`/`page_table` 含 `UserPhys` 安全拷贝凭证/`region`）与 `sync`（`DebugMutex`/Lockdep）；`kernel` 根部启用 `#![deny(unsafe_code)]`，`mm/user_access.rs` 与 `mm/self_test.rs` 升为 `#![forbid(unsafe_code)]`，上层仅保留 `sched::switch_context` 与 `RawLocalSpace: Send` 两处单行受控边界 | 已收官 |
 
 ### 存储调用链栈预算
@@ -648,7 +651,7 @@ exec/spawn 从设备树启动熵派生独立的 16 字节，AT_RANDOM 指向新�
 
 固定地址映射支持 MAP_FIXED_NOREPLACE（重叠返回 EEXIST，原数据保留）。MAP_LOCKED 使用与 mlockall 相同的限额，在建立映射后尽力预取，不改变未来映射的锁策略；没有交换空间预留账本，MAP_NORESERVE 不额外预留。MAP_POPULATE 在 VMA 建立后尽力预取；与 MAP_NONBLOCK 同用时不预取。未锁定的私有匿名 mremap 扩展只增加虚拟区间。MADV_DONTFORK/DOFORK 控制子进程是否继承该区间；WIPEONFORK/KEEPONFORK 控制私有匿名、堆、栈页在子进程内是否重新取零页。父进程内容不变。共享匿名扩展仅增加虚拟页描述，物理数据页按需分配；fork 时私有匿名、堆和栈驻留页按写时复制共享。ELF 页和已驻留的私有文件页仍在 fork 时复制；尚无换出。
 
-/proc/meminfo 每次打开保存一次帧分配器统计；Cached 只计文件页缓存的数据帧。MemTotal 为已登记的可分配物理内存；MemAvailable 为 MemFree 的保守估计；交换为零。sysinfo(179) 提供同口径的总量和空闲量，单位 1024 字节；尚未统计负载均值和共享内存用量。procfs 另提供根目录、`/proc/<pid>/`（stat/cmdline/status/fdinfo）、`/proc/self/{maps,fd,exe,cwd,root,mounts}`、`/proc/version`、`/proc/cpuinfo`、`/proc/sys/kernel/{pid_max,tainted,msgmni,msgmax,msgmnb,sem,shmmax,shmall,shmmni}`、`/proc/sys/fs/{pipe-max-size,mqueue/*,inotify/*,aio-nr,aio-max-nr}`、`/proc/sysvipc/{msg,sem,shm}`、`/boot/config-6.1.0-OuroOS` 与设备节点；`/proc/mounts` 报告根 Ext4、FAT 与 Ext2 挂载。
+/proc/meminfo 每次打开保存一次帧分配器统计；Cached 只计文件页缓存的数据帧。MemTotal 为已登记的可分配物理内存；MemAvailable 为 MemFree 的保守估计；交换为零。sysinfo(179) 提供同口径的总量、空闲量与 System V 共享内存驻留量（`sharedram`，单位 1024 字节），并按活跃非停止线程数提供保守的定点数负载采样（`loads`）。procfs 另提供根目录、`/proc/<pid>/`（stat/cmdline/status/fdinfo）、`/proc/self/{maps,fd,exe,cwd,root,mounts}`、`/proc/version`、`/proc/cpuinfo`、`/proc/sys/kernel/{pid_max,tainted,msgmni,msgmax,msgmnb,sem,shmmax,shmall,shmmni}`、`/proc/sys/fs/{pipe-max-size,mqueue/*,inotify/*,aio-nr,aio-max-nr}`、`/proc/sysvipc/{msg,sem,shm}`、`/boot/config-6.1.0-OuroOS` 与设备节点；`/proc/mounts` 报告根 Ext4、FAT 与 Ext2 挂载。
 
 官方盘启动器（`user/src/bin/official_init.rs`）在双架构上按顺序驱动 `basic`、`busybox`、`lua`、`libcbench`、`libctest-musl`、`iperf`、`netperf`、`iozone`、`cyclictest`、双库全量 `ltp` 与 `lmbench`，创建最小 `/etc/passwd` 与 `/etc/group`（含 `root` 与 `nobody`），并通过通用系统调用安装动态链接库和按目录逐例套用 2 秒超时与会话级回收，不感知用例内容。
 
