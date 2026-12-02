@@ -234,6 +234,7 @@ pub(crate) fn mount(source: &str, target: &str, kind: &str, flags: usize) -> Res
                 return Err(Errno::NotDir);
             }
             if flags == (MS_REMOUNT | MS_RDONLY) {
+                cache::evict_clean();
                 return ext2_mount::remount_readonly(&target);
             }
             if flags & !MS_RDONLY != 0 {
@@ -291,11 +292,13 @@ pub(crate) fn unmount(target: &str, privileged: bool) -> Result<(), Errno> {
     };
     if let Some(path) = ext2_target {
         return if privileged {
+            cache::evict_clean();
             ext2_mount::unmount(path)
         } else {
             Err(Errno::Perm)
         };
     }
+    cache::evict_clean();
     fat::unmount(target)
 }
 
@@ -1065,6 +1068,7 @@ pub(crate) fn rename(
         if flags & (RENAME_EXCHANGE | RENAME_WHITEOUT) != 0 {
             return Err(Errno::NotSupported);
         }
+        cache::evict_clean();
         fat::rename(old, name, new, target, flags & RENAME_NOREPLACE != 0)?;
         return Ok(None);
     }
@@ -1072,6 +1076,7 @@ pub(crate) fn rename(
         if flags & (RENAME_EXCHANGE | RENAME_WHITEOUT) != 0 {
             return Err(Errno::NotSupported);
         }
+        cache::evict_clean();
         return ext2_mount::rename(old, name, new, target, flags & RENAME_NOREPLACE != 0);
     }
     if !vfs::is_ext4(old) || !vfs::is_ext4(new) {
@@ -1285,6 +1290,7 @@ pub fn release(ino: u32) {
 
 /// 删除目录中的文件名，已打开的 inode 仍可访问。
 pub fn unlink(parent: u32, ino: u32, name: &str) -> Result<(), Errno> {
+    cache::evict_inode(ino);
     let reclaimed = match (vfs::classify(parent), vfs::classify(ino)) {
         (vfs::BackendKind::Ext2, _) | (_, vfs::BackendKind::Ext2) => {
             ext2_mount::unlink(parent, ino, name)?;
@@ -1530,9 +1536,19 @@ pub fn rmdir(parent: u32, ino: u32, name: &str) -> Result<(), Errno> {
     Ok(())
 }
 
-/// 读取文件并叠加尚未写回的共享页。
+/// 读取文件并叠加统一页缓存（普通文件经页缓存命中免磁盘读，与共享映射同帧一致）。
 pub fn read(ino: u32, offset: usize, data: &mut [u8]) -> Result<usize, Errno> {
     offset.checked_add(data.len()).ok_or(Errno::Invalid)?;
+    if matches!(
+        vfs::classify(ino),
+        vfs::BackendKind::Ext4 | vfs::BackendKind::Ext2 | vfs::BackendKind::Fat
+    ) {
+        if let Ok((mode, ..)) = stat(ino) {
+            if mode & 0xf000 == 0x8000 {
+                return cache::read_cached(ino, offset, data);
+            }
+        }
+    }
     let n = read_raw(ino, offset, data)?;
     cache::coherent(ino, offset, &mut data[..n], false);
     Ok(n)
