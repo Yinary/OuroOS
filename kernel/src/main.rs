@@ -14,6 +14,7 @@ mod elf;
 mod entropy;
 mod fs;
 mod hal;
+pub use hal::irq;
 mod ipc;
 mod lang_items;
 mod mm;
@@ -53,6 +54,7 @@ pub static BREAK_TICKS: AtomicUsize = AtomicUsize::new(0);
 fn rust_main(hartid: usize) {
     allocator::init();
     mm::init();
+    hal::irq::init(hartid);
     entropy::init();
     #[cfg(all(debug_assertions, target_arch = "loongarch64"))]
     trap::self_test_unaligned();
@@ -79,7 +81,10 @@ fn rust_main(hartid: usize) {
         spin_loop();
     }
     #[cfg(debug_assertions)]
-    hal::self_test_idle();
+    {
+        hal::self_test_idle();
+        hal::irq::self_test();
+    }
 
     // 墙钟与 RTC 的秒边界对齐一次。
     time::align_realtime();

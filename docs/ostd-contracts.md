@@ -128,11 +128,15 @@
 | 7 | la 未分类异常在 HAL 层直接 panic | 分类器已修：新增 `TrapType::Unhandled` 交 OS；模拟器/中断见 #9/#10 |
 | 8 | 启动期一处 ptr::add 越界 | 已修：vendor `third_party/polyhal/src/components/percpu/mod.rs:88` 改用按位或直映 `(alloc(...) as usize | VIRT_ADDR_START) as *mut u8`，`selftest` 已移除 `-Zub-checks=no` 并启用完整 Rust UB 检查 |
 | 9 | la 非对齐模拟内部 panic / 裸用户访存 | 已修：HAL 只报告 BADV；OS 经用户地址空间权限校验后模拟原整数指令范围，失败终止用户任务 |
-| 10 | la 未知中断在 HAL 层 panic | 已修：返回 `TrapType::Irq` 交 OS；实际外设 IRQ 的应答与屏蔽仍待驱动接入 |
+| 10 | la 未知中断在 HAL 层 panic | 已修：返回 `TrapType::Irq` 交 OS；HWI0 由外设控制器分发，设备回调撤销电平请求后确认 |
 | 11 | rv 未知 cause unwrap 与 LoadFault 地址特判 panic | 已修：未知 cause 报 `Unhandled`；LoadFault 统一作为用户或内核页错误交 OS 判来源 |
 | 12 | 用户 FP 现场不完整 / 内核 FP 跨切换不保留 | 已修：rv/la 陷阱边界保存完整用户 FP、控制状态与内核 FP；框架切换包装器在原 KContext 外保存内核 FP |
 | — | la 缺 `TrapFrame::from_user` | 已修：vendor 补齐，OS 侧统一用 `from_user` |
 | 13 | rv 时钟频率写死 12.5 MHz，QEMU virt 的设备树是 10 MHz，来宾时间比真实时间慢 25% | 已修：vendor polyhal 本体，按设备树 `timebase-frequency` 换算 |
+
+### 外设中断
+
+启动核在枚举设备前初始化中断请求（Interrupt Request，IRQ）控制器。RV64 从设备树核对平台级中断控制器的地址和中断源数，使用启动核的 S 态上下文领取并完成请求。LA64 将外设引脚一一映射到扩展中断控制器的向量，路由到核 0 的 HWI0。两种平台在注册回调之前都屏蔽外设线。注册、屏蔽和注销在单核关中断区内完成，分发只访问设备寄存器及原子槽，回调须先撤销设备请求。调试内核通过串口发送空中断验证整条路径。
 
 ### 2.3 vendor 补丁
 

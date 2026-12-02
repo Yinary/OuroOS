@@ -3,6 +3,8 @@
 //! 原协议：MIT
 //! 修改说明：参照寄存器与调用约定，独立实现浮点保存包装器；原上下文切换仍调用 PolyHAL。
 
+pub mod irq;
+
 use core::arch::naked_asm;
 use polyhal::kcontext::KContext;
 
