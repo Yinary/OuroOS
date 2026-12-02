@@ -37,6 +37,8 @@ pub(crate) const IPC_SEQ_MASK: u16 = 0x7fff;
 pub(crate) const IPC_R: i32 = 0o444;
 /// 写权限请求位（S_IWUGO）。
 pub(crate) const IPC_W: i32 = 0o222;
+/// 执行权限请求位（S_IXUGO，用于 shmat SHM_EXEC）。
+pub(crate) const IPC_X: i32 = 0o111;
 
 /// 标准化控制命令号（剥离 64 位可选的 IPC_64 标志位）。
 #[inline]
@@ -93,9 +95,9 @@ impl IpcPerm {
         }
     }
 
-    /// 按 Linux `ipcperms()` 语义检查访问权限（euid==0 视为特权放行）。
+    /// 按 Linux `ipcperms()` 语义检查访问权限（持有 CAP_IPC_OWNER 直接放行）。
     pub fn check_access(&self, flag: i32, creds: &Credentials) -> Result<(), Errno> {
-        if creds.euid == 0 {
+        if creds.has_cap(crate::task::CAP_IPC_OWNER) {
             return Ok(());
         }
         let requested = (((flag >> 6) | (flag >> 3) | flag) & 0o7) as u32;
@@ -120,9 +122,12 @@ impl IpcPerm {
         }
     }
 
-    /// 检查是否拥有属主/创建者/特权身份（用于 IPC_SET 与 IPC_RMID）。
+    /// 检查是否拥有属主/创建者/CAP_SYS_ADMIN 身份（用于 IPC_SET 与 IPC_RMID）。
     pub fn check_owner(&self, creds: &Credentials) -> Result<(), Errno> {
-        if creds.euid == 0 || creds.euid == self.uid || creds.euid == self.cuid {
+        if creds.has_cap(crate::task::CAP_SYS_ADMIN)
+            || creds.euid == self.uid
+            || creds.euid == self.cuid
+        {
             Ok(())
         } else {
             Err(Errno::Perm)

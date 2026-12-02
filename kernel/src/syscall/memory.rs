@@ -449,40 +449,48 @@ pub(super) fn shmat(
     shmaddr: usize,
     shmflg: usize,
     pid: usize,
+    creds: &crate::task::Credentials,
 ) -> Result<usize, Errno> {
-    const SHM_RDONLY: usize = 0o10000;
-    const SHM_RND: usize = 0o20000;
-    const SHM_REMAP: usize = 0o40000;
-    const SHM_EXEC: usize = 0o100000;
+    use crate::mm::shm;
 
-    let (first, count) = crate::mm::shm::lookup_for_attach(shmid)?;
-    let remap = shmflg & SHM_REMAP != 0;
+    let shmid_i32 = shmid as u32 as i32;
+    let (first, count) = shm::lookup_for_attach(shmid_i32, shmflg, creds)?;
+    let id = shmid_i32 as usize;
+    let remap = shmflg & shm::SHM_REMAP != 0;
     let start = if shmaddr == 0 {
         if remap {
             return Err(Errno::Invalid);
         }
         space.find_free(0, count).map_err(error)?
-    } else if shmflg & SHM_RND != 0 {
-        shmaddr & !(PAGE_SIZE - 1)
+    } else if shmflg & shm::SHM_RND != 0 {
+        let rounded = shmaddr & !(PAGE_SIZE - 1);
+        if rounded == 0 {
+            if remap {
+                return Err(Errno::Invalid);
+            }
+            space.find_free(0, count).map_err(error)?
+        } else {
+            rounded
+        }
     } else if shmaddr % PAGE_SIZE != 0 {
         return Err(Errno::Invalid);
     } else {
         shmaddr
     };
     let mut map_flags = F::U | F::R;
-    if shmflg & SHM_RDONLY == 0 {
+    if shmflg & shm::SHM_RDONLY == 0 {
         map_flags |= F::W;
     }
-    if shmflg & SHM_EXEC != 0 {
+    if shmflg & shm::SHM_EXEC != 0 {
         map_flags |= F::X;
     }
     space
-        .attach_shm(shmid, start, &first, count, map_flags, remap)
+        .attach_shm(id, start, &first, count, map_flags, remap)
         .map_err(|e| match e {
             MapError::Overlap | MapError::HitsStack | MapError::OutOfUserRange => Errno::Invalid,
             other => error(other),
         })?;
-    crate::mm::shm::commit_attach(shmid, pid);
+    shm::commit_attach(id, pid);
     Ok(start)
 }
 
@@ -497,37 +505,25 @@ pub(super) fn shmdt(
     Ok(0)
 }
 
-/// shmctl(2)：控制 System V 共享内存段（支持 IPC_RMID、IPC_STAT、IPC_SET）。
+/// shmctl(2)：控制 System V 共享内存段（IPC_RMID/IPC_SET/IPC_STAT/IPC_INFO/SHM_INFO/SHM_STAT/SHM_STAT_ANY/SHM_LOCK/SHM_UNLOCK）。
 pub(super) fn shmctl(
     space: &UserAddressSpace,
     shmid: usize,
     cmd: usize,
     buf: usize,
+    creds: &crate::task::Credentials,
 ) -> Result<usize, Errno> {
-    use crate::mm::shm;
-    match shm::normalize_cmd(cmd as u32 as i32) {
-        shm::IPC_RMID => {
-            shm::remove(shmid)?;
-            Ok(0)
-        }
-        shm::IPC_STAT => {
-            if buf == 0 {
-                return Err(Errno::Fault);
-            }
-            let encoded = shm::stat(shmid)?;
-            crate::mm::user_access::copy_to_user(space, buf, &encoded).map_err(|_| Errno::Fault)?;
-            Ok(0)
-        }
-        shm::IPC_SET => {
-            if buf == 0 {
-                return Err(Errno::Fault);
-            }
-            let mut raw = [0u8; 112];
-            crate::mm::user_access::copy_from_user(space, buf, &mut raw)
-                .map_err(|_| Errno::Fault)?;
-            shm::set(shmid, &raw)?;
-            Ok(0)
-        }
-        _ => Err(Errno::Invalid),
-    }
+    const RLIMIT_MEMLOCK: usize = 8;
+    let rlim_memlock = space
+        .memory_limit(RLIMIT_MEMLOCK)
+        .map(|l| l[0])
+        .unwrap_or(usize::MAX);
+    crate::mm::shm::ctl(
+        space,
+        shmid as u32 as i32,
+        cmd as u32 as i32,
+        buf,
+        creds,
+        rlim_memlock,
+    )
 }

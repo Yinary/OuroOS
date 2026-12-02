@@ -445,6 +445,12 @@ fn openat_common(
         }
         return ctx.open_proc_key_sysctl(field, flags, flags & 0x80000 != 0);
     }
+    if let Some(field) = crate::mm::shm::ShmSysctl::from_path(&path) {
+        if flags & 3 != 0 && credentials.euid != 0 {
+            return Err(Errno::Access);
+        }
+        return ctx.open_proc_shm_sysctl(field, flags, flags & 0x80000 != 0);
+    }
     if let Some(field) = match path.as_str() {
         "/proc/sys/fs/mqueue/queues_max" => Some(crate::ipc::mqueue::MqSysctl::QueuesMax),
         "/proc/sys/fs/mqueue/msg_max" => Some(crate::ipc::mqueue::MqSysctl::MsgMax),

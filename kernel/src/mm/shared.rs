@@ -51,6 +51,11 @@ impl SharedPage {
         (self.object.id, self.index)
     }
 
+    /// 返回当前共享对象已实际分配的物理页数量（用于 shm_info 与 /proc/sysvipc/shm）。
+    pub(super) fn resident_pages(&self) -> usize {
+        self.object.pages.lock().len()
+    }
+
     pub(super) fn addr(&self) -> Option<PhysAddr> {
         let pages = self.object.pages.lock();
         pages

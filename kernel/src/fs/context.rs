@@ -331,6 +331,8 @@ enum Kind {
     ProcMqSysctl(crate::ipc::mqueue::MqSysctl),
     /// /proc/sys/kernel/keys/* 可读写运行期参数文件
     ProcKeySysctl(crate::task::keyring::KeySysctl),
+    /// /proc/sys/kernel/{shmmax,shmall,shmmni} 可读写参数文件。
+    ProcShmSysctl(crate::mm::shm::ShmSysctl),
 }
 /// 共享偏移、打开标志和文件资源的持有者。
 pub(crate) struct OpenFile {
@@ -1482,6 +1484,25 @@ impl Context {
         let file = OpenFile {
             ofd_id: next_ofd_id(),
             kind: Kind::ProcKeySysctl(field),
+            offset: 0,
+            flags: flags & !OPEN_CREATION_FLAGS,
+        };
+        self.install(fs::try_arc(Mutex::new(file))?, cloexec)
+    }
+
+    /// 打开 /proc/sys/kernel/{shmmax,shmall,shmmni} 可读写参数文件。
+    pub(crate) fn open_proc_shm_sysctl(
+        &mut self,
+        field: crate::mm::shm::ShmSysctl,
+        flags: usize,
+        cloexec: bool,
+    ) -> Result<usize, Errno> {
+        if flags & 0x10000 != 0 {
+            return Err(Errno::NotDir);
+        }
+        let file = OpenFile {
+            ofd_id: next_ofd_id(),
+            kind: Kind::ProcShmSysctl(field),
             offset: 0,
             flags: flags & !OPEN_CREATION_FLAGS,
         };
@@ -2748,7 +2769,8 @@ impl OpenFile {
             | Kind::ProcFdDir(_)
             | Kind::ProcSysctl { .. }
             | Kind::ProcMqSysctl(_)
-            | Kind::ProcKeySysctl(_) => Ok(fs::simple_filesystem_stats(PROC_SUPER_MAGIC)),
+            | Kind::ProcKeySysctl(_)
+            | Kind::ProcShmSysctl(_) => Ok(fs::simple_filesystem_stats(PROC_SUPER_MAGIC)),
             Kind::Socket(_) => Ok(fs::simple_filesystem_stats(SOCKFS_MAGIC)),
             Kind::EventFd { .. }
             | Kind::TimerFd { .. }
@@ -2861,6 +2883,16 @@ impl OpenFile {
                     ..Default::default()
                 })
             }
+            Kind::ProcShmSysctl(field) => {
+                let len = alloc::format!("{}\n", crate::mm::shm::read_sysctl(*field)).len();
+                Ok(fs::Metadata {
+                    mode: 0o100644,
+                    links: 1,
+                    size: len as u64,
+                    block_size: 4096,
+                    ..Default::default()
+                })
+            }
             _ => Ok(fs::Metadata {
                 mode: (if matches!(&self.kind, Kind::Pipe { .. }) {
                     0x1000
@@ -2951,6 +2983,12 @@ impl OpenFile {
                 0 => 0,
                 1 => self.offset,
                 2 => alloc::format!("{}\n", crate::task::keyring::read_sysctl(*field)).len(),
+                _ => return Err(Errno::Invalid),
+            },
+            Kind::ProcShmSysctl(field) => match whence {
+                0 => 0,
+                1 => self.offset,
+                2 => alloc::format!("{}\n", crate::mm::shm::read_sysctl(*field)).len(),
                 _ => return Err(Errno::Invalid),
             },
             Kind::DevNull | Kind::Rtc => match whence {
@@ -3316,6 +3354,17 @@ impl OpenFile {
                 self.offset = self.offset.checked_add(delivered).ok_or(Errno::Invalid)?;
                 Ok(delivered)
             }
+            Kind::ProcShmSysctl(field) => {
+                let text = alloc::format!("{}\n", crate::mm::shm::read_sysctl(*field));
+                let bytes = text.as_bytes().get(self.offset..).unwrap_or(&[]);
+                let count = data.len().min(bytes.len());
+                let delivered = deliver(&bytes[..count])?;
+                if delivered > count {
+                    return Err(Errno::Invalid);
+                }
+                self.offset = self.offset.checked_add(delivered).ok_or(Errno::Invalid)?;
+                Ok(delivered)
+            }
             Kind::Inode { .. } | Kind::DevBlk { .. } => {
                 let count = self.read_at(self.offset, data, false, deliver)?;
                 self.offset = self.offset.checked_add(count).ok_or(Errno::Invalid)?;
@@ -3455,6 +3504,13 @@ impl OpenFile {
                 let text = core::str::from_utf8(data).map_err(|_| Errno::Invalid)?;
                 let val: usize = text.trim().parse().map_err(|_| Errno::Invalid)?;
                 crate::task::keyring::write_sysctl(*field, val)?;
+                self.offset = self.offset.saturating_add(data.len());
+                Ok(data.len())
+            }
+            Kind::ProcShmSysctl(field) => {
+                let text = core::str::from_utf8(data).map_err(|_| Errno::Invalid)?;
+                let val: usize = text.trim().parse().map_err(|_| Errno::Invalid)?;
+                crate::mm::shm::write_sysctl(*field, val)?;
                 self.offset = self.offset.saturating_add(data.len());
                 Ok(data.len())
             }
@@ -3819,7 +3875,8 @@ pub(super) fn fd_poll_events(
         | Kind::ProcFdDir(_)
         | Kind::ProcSysctl { .. }
         | Kind::ProcMqSysctl(_)
-        | Kind::ProcKeySysctl(_) => 0x145 & requested,
+        | Kind::ProcKeySysctl(_)
+        | Kind::ProcShmSysctl(_) => 0x145 & requested,
         // /dev/null、/dev/zero、/dev/urandom 与 rtc 永远可读可写；块节点同
         Kind::DevNull
         | Kind::DevZero
