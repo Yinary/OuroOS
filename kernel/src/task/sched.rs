@@ -196,7 +196,7 @@ pub fn resume_check() {
             s.drain_wake_requests();
         }
         let events = timer::events();
-        if s.last_timer_event != events {
+        if s.last_timer_event != events || timer::deadline_reached(now) {
             s.last_timer_event = events;
             s.wake_expired();
         }
@@ -438,6 +438,7 @@ impl Scheduler {
         // 自检：每次集中唤醒前，就绪表足以容纳全部等待任务。
         debug_assert!(self.ready.capacity() >= self.ready.len() + self.waiting.len());
         let mut i = 0;
+        let mut moved = false;
         while i < self.waiting.len() {
             let (task, reason) = &mut self.waiting[i];
             if f(task, reason) {
@@ -447,22 +448,29 @@ impl Scheduler {
                     super::proc_table_set_state(task.tgid, b'R');
                 }
                 self.ready.push_back(task);
+                moved = true;
             } else {
                 i += 1;
             }
         }
-        self.refresh_deadline();
+        if moved {
+            self.refresh_deadline();
+        }
     }
 
-    /// 把等待表与活动 ITIMER_REAL 中最早的到期时刻登记给定时器。
-    fn refresh_deadline(&self) {
+    /// 计算等待表与活动 ITIMER_REAL 中最早的到期时刻。
+    fn earliest_deadline(&self) -> Option<core::time::Duration> {
         let wait_min = self.waiting.iter().filter_map(|(_, r)| r.deadline()).min();
         let itimer_min = super::next_itimer_deadline();
-        let earliest = match (wait_min, itimer_min) {
+        match (wait_min, itimer_min) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
-        };
-        timer::set_deadline(earliest);
+        }
+    }
+
+    /// 把等待表与活动 ITIMER_REAL 中最早的到期时刻登记给定时器并触发重装。
+    fn refresh_deadline(&self) {
+        timer::set_deadline(self.earliest_deadline());
     }
 }
 
@@ -715,7 +723,8 @@ pub(super) fn park(reason: WaitReason) -> Option<FutexEnd> {
             cur.state = TaskState::Ready;
             s.ready.push_back(cur);
         }
-        s.refresh_deadline();
+        // 先仅更新 DEADLINE_NS，由紧接着的 promote/set_slice_end 合并为单次硬件重装。
+        timer::set_deadline_only(s.earliest_deadline());
         let to = match s.pick_next() {
             Some(next) => s.promote(next),
             None => {
@@ -848,6 +857,7 @@ pub(super) fn exit_group_current(exit: ExitInfo) -> ! {
         s.waiting.retain(|(task, _)| task.tgid != tgid);
         s.drain_wake_requests();
         s.wake_expired();
+        timer::set_deadline_only(s.earliest_deadline());
         match s.pick_next() {
             Some(next) => {
                 let to = s.promote(next);

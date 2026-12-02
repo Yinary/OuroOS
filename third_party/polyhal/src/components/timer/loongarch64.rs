@@ -39,17 +39,18 @@ pub fn get_freq() -> u64 {
 pub fn set_next_timer(next: Duration) {
     let curr = current_time();
     // OuroOS patch: 过期时刻不得静默跳过，否则单次触发定时器在清除中断后
-    // 不会再次触发，配合 `idle 0` 会永久挂起；按最小合法初值（4 ticks）立即续设。
+    // 不会再次触发，配合 `idle 0` 会永久挂起；同时向上取整到硬件 tick 并按
+    // TCFG.InitVal 的 4-tick 粒度向上对齐，防止截断早触发导致二次沉睡。
     let ticks = if let Some(interval) = next.checked_sub(curr) {
         let freq = get_freq();
-        interval
+        let raw = interval
             .as_secs()
             .saturating_mul(freq)
-            .saturating_add(interval.subsec_nanos() as u64 * freq / 1_000_000_000)
+            .saturating_add((interval.subsec_nanos() as u64 * freq).div_ceil(1_000_000_000));
+        raw.saturating_add(3) & !3
     } else {
-        0
+        4
     };
-    // LoongArch64 TCFG.InitVal 低两位固定补 0，至少装入 4 ticks 确保单次定时必然触发。
     let init_val = ticks.clamp(4, (1u64 << 48) - 4) as usize;
     tcfg::set_init_val(init_val);
     tcfg::set_en(true);

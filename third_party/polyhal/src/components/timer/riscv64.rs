@@ -52,7 +52,13 @@ pub fn get_freq() -> u64 {
 /// - next [Duration] next time from system boot#[inline]
 pub fn set_next_timer(next: Duration) {
     let freq = get_freq();
-    sbi_rt::set_timer(next.as_secs() * freq + next.subsec_nanos() as u64 * freq / 1_000_000_000);
+    // 向上取整到硬件 tick，保证定时中断到达时 current_time() >= next，避免早 1 tick 触发导致二次沉睡。
+    let subsec_ticks = (next.subsec_nanos() as u64 * freq).div_ceil(1_000_000_000);
+    sbi_rt::set_timer(
+        next.as_secs()
+            .saturating_mul(freq)
+            .saturating_add(subsec_ticks),
+    );
 }
 
 // Initialize the Timer
