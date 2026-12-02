@@ -1,6 +1,6 @@
 //! 套接字类系统调用实现（socket/socketpair/bind/listen/accept/connect/getsockname/
 //! getpeername/sendto/recvfrom/setsockopt/getsockopt/shutdown）。
-//! 当前覆盖 AF_INET 本地回环 UDP/TCP 与 AF_UNIX 匿名套接字对，语义范围见 docs/ostd-contracts.md。
+//! 当前覆盖 AF_INET 和 AF_INET6 本地回环 UDP/TCP 与 AF_UNIX 匿名套接字对，语义范围见 docs/ostd-contracts.md。
 #![deny(unsafe_code)]
 
 use alloc::vec::Vec;
@@ -10,10 +10,10 @@ use crate::{
     fs::context::Context,
     mm::{address_space::UserAddressSpace, user_access},
     net::{
-        self, SockType, SocketAddr, SocketAddrV4, AF_INET, AF_NETLINK, AF_UNIX, AF_UNSPEC,
-        IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_DONTWAIT,
-        MSG_NOSIGNAL, MSG_TRUNC, MSG_WAITFORONE, SCM_RIGHTS, SOCKADDR_IN_LEN, SOCK_CLOEXEC,
-        SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM, SOL_SOCKET,
+        self, SockType, SocketAddr, AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, AF_UNSPEC, IPPROTO_IP,
+        IPPROTO_TCP, IPPROTO_UDP, MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_DONTWAIT, MSG_NOSIGNAL,
+        MSG_TRUNC, MSG_WAITFORONE, SCM_RIGHTS, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW,
+        SOCK_STREAM, SOL_SOCKET,
     },
     syscall::{sysnr, Errno},
     task::{
@@ -73,16 +73,35 @@ fn read_sockaddr(
         let canonical = fs.path((-100isize) as usize, s)?;
         return Ok(Some(SocketAddr::UnixPath(canonical.into_bytes())));
     }
-    SocketAddrV4::from_bytes(&raw[..addrlen]).map(|v4| Some(SocketAddr::V4(v4)))
+    net::inet::decode(family, &raw[..addrlen]).map(Some)
+}
+
+/// TCP 已由连接确定对端，但内核仍须验证用户提供的地址缓冲区。
+fn send_address(
+    space: &UserAddressSpace,
+    fs: &Context,
+    id: net::SocketId,
+    addr: usize,
+    len: usize,
+) -> Result<Option<SocketAddr>, Errno> {
+    if addr == 0 || len == 0 {
+        return Ok(None);
+    }
+    if net::is_tcp(id) {
+        if len > 128 {
+            return Err(Errno::Invalid);
+        }
+        let mut raw = [0; 128];
+        user_access::copy_from_user(space, addr, &mut raw[..len]).map_err(|_| Errno::Fault)?;
+        return Ok(None);
+    }
+    read_sockaddr(space, fs, addr, len, false)
 }
 
 fn encode_sockaddr(sockaddr: &SocketAddr) -> ([u8; 110], usize) {
     let mut buf = [0u8; 110];
     let total_len = match sockaddr {
-        SocketAddr::V4(v4) => {
-            buf[..SOCKADDR_IN_LEN].copy_from_slice(&v4.to_bytes());
-            SOCKADDR_IN_LEN
-        }
+        SocketAddr::Inet(a) => net::inet::encode(a, &mut buf),
         SocketAddr::Unix => {
             buf[0..2].copy_from_slice(&AF_UNIX.to_ne_bytes());
             2
@@ -110,6 +129,15 @@ fn write_sockaddr(
     addrlen_ptr: usize,
     sockaddr: SocketAddr,
 ) -> Result<(), Errno> {
+    write_recv_addr(space, addr, addrlen_ptr, Some(sockaddr))
+}
+
+fn write_recv_addr(
+    space: &UserAddressSpace,
+    addr: usize,
+    addrlen_ptr: usize,
+    sockaddr: Option<SocketAddr>,
+) -> Result<(), Errno> {
     if addr == 0 || addrlen_ptr == 0 {
         return Err(Errno::Fault);
     }
@@ -119,7 +147,7 @@ fn write_sockaddr(
     if user_len < 0 {
         return Err(Errno::Invalid);
     }
-    let (buf, total_len) = encode_sockaddr(&sockaddr);
+    let (buf, total_len) = sockaddr.as_ref().map_or(([0; 110], 0), encode_sockaddr);
     let copy_len = (user_len as usize).min(total_len);
     if copy_len > 0 {
         user_access::copy_to_user(space, addr, &buf[..copy_len]).map_err(|_| Errno::Fault)?;
@@ -135,6 +163,7 @@ pub(crate) fn dispatch_sync(
     args: [usize; 6],
     space: &UserAddressSpace,
     fs: &mut Context,
+    credentials: &crate::task::Credentials,
 ) -> Result<usize, Errno> {
     match nr {
         sysnr::SOCKET => {
@@ -142,7 +171,11 @@ pub(crate) fn dispatch_sync(
             let domain = args[0] as u32 as i32;
             let raw_type = args[1] as u32 as usize;
             let protocol = args[2] as u32 as i32;
-            if domain != AF_INET as i32 && domain != AF_UNIX as i32 && domain != AF_NETLINK as i32 {
+            if domain != AF_INET as i32
+                && domain != AF_INET6 as i32
+                && domain != AF_UNIX as i32
+                && domain != AF_NETLINK as i32
+            {
                 return Err(Errno::AfNoSupport);
             }
             let flags = raw_type & !0xf;
@@ -192,7 +225,7 @@ pub(crate) fn dispatch_sync(
             let id = if domain == AF_UNIX as i32 {
                 net::create_unix(sock_type)?
             } else {
-                net::create(sock_type)?
+                net::create(sock_type, domain == AF_INET6 as i32)?
             };
             fs.open_socket(id, flags & SOCK_NONBLOCK != 0, flags & SOCK_CLOEXEC != 0)
         }
@@ -267,7 +300,11 @@ pub(crate) fn dispatch_sync(
             let addr = read_sockaddr(space, fs, args[1], args[2] as u32 as usize, false)?
                 .ok_or(Errno::AfNoSupport)?;
             match addr {
-                SocketAddr::V4(v4) => net::bind(id, v4)?,
+                SocketAddr::Inet(addr) => net::bind(
+                    id,
+                    addr,
+                    credentials.has_cap(crate::task::CAP_NET_BIND_SERVICE),
+                )?,
                 SocketAddr::UnixPath(path) => {
                     if !net::is_unix(id)? {
                         return Err(Errno::AfNoSupport);
@@ -460,14 +497,7 @@ pub(crate) fn dispatch_blocking(
             let buf_ptr = args[1];
             let len = args[2];
             let flags = args[3] as u32;
-            let dst = if args[4] != 0 {
-                Some(
-                    read_sockaddr(space, fs, args[4], args[5] as u32 as usize, false)?
-                        .ok_or(Errno::AfNoSupport)?,
-                )
-            } else {
-                None
-            };
+            let dst = send_address(space, fs, id, args[4], args[5] as u32 as usize)?;
             let take = len.min(MAX_SENDRECV_CHUNK);
             let mut kbuf = Vec::new();
             if take > 0 {
@@ -513,9 +543,7 @@ pub(crate) fn dispatch_blocking(
                     user_access::copy_to_user(space, buf_ptr, data).map_err(|_| Errno::Fault)?;
                 }
                 if src_addr_ptr != 0 {
-                    if let Some(peer) = src {
-                        write_sockaddr(space, src_addr_ptr, src_len_ptr, peer)?;
-                    }
+                    write_recv_addr(space, src_addr_ptr, src_len_ptr, src)?;
                 }
                 Ok(data.len())
             })
@@ -747,22 +775,7 @@ fn do_sendmsg(
 ) -> Result<usize, Errno> {
     let (id, nonblock) = fs.socket_id(fd)?;
     let hdr = read_msghdr(space, msg_ptr)?;
-    let dst = if hdr.name != 0 {
-        if (hdr.namelen as i32) < 0 {
-            return Err(Errno::Invalid);
-        }
-        if hdr.namelen == 0 {
-            None
-        } else {
-            Some(
-                read_sockaddr(space, fs, hdr.name, hdr.namelen as usize, false)?
-                    .ok_or(Errno::AfNoSupport)?,
-            )
-        }
-    } else {
-        None
-    };
-
+    let dst = send_address(space, fs, id, hdr.name, hdr.namelen as usize)?;
     let (iovs, total) = import_msg_iov(space, hdr.iov, hdr.iovlen)?;
     let rights = parse_cmsg_rights(space, fs, hdr.control, hdr.controllen)?;
     let take = total.min(MAX_SENDRECV_CHUNK);

@@ -1,4 +1,4 @@
-//! 本地回环 IPv4（AF_INET）与匿名 UNIX 域（AF_UNIX）套接字子系统：
+//! 本地回环 IPv4 / IPv6与匿名 UNIX 域（AF_UNIX）套接字子系统：
 //! 支持 UDP 数据报、TCP 字节流与 socketpair 匿名连接对。
 //! 契约与支持范围见 docs/ostd-contracts.md。
 #![deny(unsafe_code)]
@@ -11,8 +11,12 @@ use core::time::Duration;
 
 use crate::{sync::DebugMutex, syscall::Errno};
 
+pub(crate) mod inet;
+use inet::{Endpoint, InetOptions};
+
 pub const AF_UNSPEC: u16 = 0;
 pub const AF_UNIX: u16 = 1;
+pub const AF_INET6: u16 = 10;
 pub const AF_INET: u16 = 2;
 pub const AF_NETLINK: u16 = 16;
 
@@ -74,7 +78,6 @@ pub const SHUT_WR: i32 = 1;
 pub const SHUT_RDWR: i32 = 2;
 
 /// IPv4 sockaddr_in 长度（字节）。
-pub const SOCKADDR_IN_LEN: usize = 16;
 
 const EPHEMERAL_START: u16 = 49152;
 const EPHEMERAL_END: u16 = 65535;
@@ -99,7 +102,7 @@ impl SocketId {
 /// 套接字地址：IPv4、匿名 UNIX 域或已绑定路径/抽象名 UNIX 域。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SocketAddr {
-    V4(SocketAddrV4),
+    Inet(core::net::SocketAddr),
     Unix,
     UnixPath(Vec<u8>),
 }
@@ -111,68 +114,14 @@ pub enum SockType {
     Dgram,
 }
 
-/// IPv4 套接字地址（端口按主机字节序保存）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SocketAddrV4 {
-    pub ip: [u8; 4],
-    pub port: u16,
-}
-
-impl SocketAddrV4 {
-    pub const UNSPECIFIED: Self = Self {
-        ip: [0, 0, 0, 0],
-        port: 0,
-    };
-
-    /// 将 IPv4 地址编码为 16 字节 Linux struct sockaddr_in。
-    pub fn to_bytes(self) -> [u8; SOCKADDR_IN_LEN] {
-        let mut out = [0u8; SOCKADDR_IN_LEN];
-        out[0..2].copy_from_slice(&AF_INET.to_ne_bytes());
-        out[2..4].copy_from_slice(&self.port.to_be_bytes());
-        out[4..8].copy_from_slice(&self.ip);
-        out
-    }
-
-    /// 从 Linux struct sockaddr_in 字节切片解码。
-    pub fn from_bytes(raw: &[u8]) -> Result<Self, Errno> {
-        if raw.len() < SOCKADDR_IN_LEN {
-            return Err(Errno::Invalid);
-        }
-        let family = u16::from_ne_bytes([raw[0], raw[1]]);
-        if family != AF_INET {
-            return Err(Errno::AfNoSupport);
-        }
-        let port = u16::from_be_bytes([raw[2], raw[3]]);
-        let ip = [raw[4], raw[5], raw[6], raw[7]];
-        Ok(Self { ip, port })
-    }
-
-    fn is_loopback_or_any(self) -> bool {
-        self.ip == [0, 0, 0, 0] || self.ip[0] == 127
-    }
-
-    /// 本地回环通信中未指定地址（0.0.0.0）解析为 127.0.0.1。
-    fn resolve_loopback(self) -> Self {
-        let ip = if self.ip == [0, 0, 0, 0] {
-            [127, 0, 0, 1]
-        } else {
-            self.ip
-        };
-        Self {
-            ip,
-            port: self.port,
-        }
-    }
-}
-
 struct UdpDatagram {
-    src: SocketAddrV4,
+    src: Endpoint,
     data: Vec<u8>,
 }
 
 struct UdpSocket {
-    local: Option<SocketAddrV4>,
-    peer: Option<SocketAddrV4>,
+    local: Option<Endpoint>,
+    peer: Option<Endpoint>,
     rx: VecDeque<UdpDatagram>,
     rx_bytes: usize,
 }
@@ -180,16 +129,16 @@ struct UdpSocket {
 enum TcpState {
     Unbound,
     Bound {
-        local: SocketAddrV4,
+        local: Endpoint,
     },
     Listening {
-        local: SocketAddrV4,
+        local: Endpoint,
         backlog: usize,
         accept_queue: VecDeque<SocketId>,
     },
     Connected {
-        local: SocketAddrV4,
-        peer: SocketAddrV4,
+        local: Endpoint,
+        peer: Endpoint,
         peer_id: Option<SocketId>,
         rx: VecDeque<u8>,
         peer_closed: bool,
@@ -228,6 +177,7 @@ enum SockKind {
 }
 
 struct SocketOptions {
+    inet: InetOptions,
     reuse_addr: bool,
     reuse_port: bool,
     keep_alive: bool,
@@ -255,6 +205,7 @@ struct SocketOptions {
 impl Default for SocketOptions {
     fn default() -> Self {
         Self {
+            inet: InetOptions::default(),
             reuse_addr: false,
             reuse_port: false,
             keep_alive: false,
@@ -302,7 +253,7 @@ impl SocketEntry {
         matches!(self.kind, SockKind::Udp(_) | SockKind::Tcp(_))
     }
 
-    fn local_addr(&self) -> Option<SocketAddrV4> {
+    fn local_addr(&self) -> Option<Endpoint> {
         match &self.kind {
             SockKind::Udp(u) => u.local,
             SockKind::Tcp(TcpState::Unbound) => None,
@@ -340,11 +291,15 @@ impl NetState {
     fn port_in_use(
         &self,
         sock_type: SockType,
-        addr: SocketAddrV4,
+        addr: Endpoint,
         ignore: SocketId,
         allow_reuse_addr: bool,
         allow_reuse_port: bool,
     ) -> bool {
+        let dual = self
+            .sockets
+            .get(&ignore)
+            .is_some_and(|e| e.opts.inet.dual());
         self.sockets.iter().any(|(&id, entry)| {
             if id == ignore || entry.sock_type() != sock_type {
                 return false;
@@ -356,7 +311,7 @@ impl NetState {
                 return false;
             }
             let ip_overlap =
-                bound.ip == [0, 0, 0, 0] || addr.ip == [0, 0, 0, 0] || bound.ip == addr.ip;
+                bound.matches(addr.ip, entry.opts.inet.dual()) || addr.matches(bound.ip, dual);
             if !ip_overlap {
                 return false;
             }
@@ -392,10 +347,10 @@ impl NetState {
             } else {
                 port + 1
             };
-            let candidate = SocketAddrV4 {
-                ip: [0, 0, 0, 0],
+            let candidate = Endpoint::any(
+                self.sockets.get(&ignore).is_some_and(|e| e.opts.inet.v6),
                 port,
-            };
+            );
             if !self.port_in_use(sock_type, candidate, ignore, false, false) {
                 return Ok(port);
             }
@@ -403,7 +358,7 @@ impl NetState {
         Err(Errno::AddrNotAvail)
     }
 
-    fn find_udp_receiver(&self, dst: SocketAddrV4, src: SocketAddrV4) -> Option<SocketId> {
+    fn find_udp_receiver(&self, dst: Endpoint, src: Endpoint) -> Option<SocketId> {
         // 标准 UDP 解复用顺序：先匹配已 connect 到精确对端 src 的套接字，
         // 再回退到未 connect（peer == None）的套接字；已 connect 到其他对端的跳过。
         let mut connected_wild = None;
@@ -419,8 +374,8 @@ impl NetState {
             if local.port != dst.port {
                 continue;
             }
-            let exact_ip = local.ip == dst.ip && dst.ip != [0, 0, 0, 0];
-            let wild_ip = local.ip == [0, 0, 0, 0] || dst.ip == [0, 0, 0, 0];
+            let exact_ip = local.ip == dst.ip;
+            let wild_ip = local.matches(dst.ip, entry.opts.inet.dual());
             if !exact_ip && !wild_ip {
                 continue;
             }
@@ -444,7 +399,7 @@ impl NetState {
         connected_wild.or(unconnected_exact).or(unconnected_wild)
     }
 
-    fn find_tcp_listener(&self, dst: SocketAddrV4) -> Option<SocketId> {
+    fn find_tcp_listener(&self, dst: Endpoint) -> Option<SocketId> {
         let mut wildcard = None;
         for (&id, entry) in &self.sockets {
             let SockKind::Tcp(TcpState::Listening { local, .. }) = &entry.kind else {
@@ -453,10 +408,10 @@ impl NetState {
             if local.port != dst.port {
                 continue;
             }
-            if local.ip == dst.ip && dst.ip != [0, 0, 0, 0] {
+            if local.ip == dst.ip {
                 return Some(id);
             }
-            if local.ip == [0, 0, 0, 0] || dst.ip == [0, 0, 0, 0] {
+            if local.matches(dst.ip, entry.opts.inet.dual()) {
                 wildcard = Some(id);
             }
         }
@@ -497,8 +452,16 @@ impl NetState {
 
 static NET: DebugMutex<NetState> = DebugMutex::new("NET", NetState::new());
 
+/// 检查描述符是否引用 TCP 端点，用于发送目的地址的处理。
+pub fn is_tcp(id: SocketId) -> bool {
+    NET.lock()
+        .sockets
+        .get(&id)
+        .is_some_and(|e| matches!(e.kind, SockKind::Tcp(_)))
+}
+
 /// 创建新的 AF_INET 套接字。
-pub fn create(sock_type: SockType) -> Result<SocketId, Errno> {
+pub fn create(sock_type: SockType, v6: bool) -> Result<SocketId, Errno> {
     let mut net = NET.lock();
     let id = net.alloc_id();
     let kind = match sock_type {
@@ -514,7 +477,10 @@ pub fn create(sock_type: SockType) -> Result<SocketId, Errno> {
         id,
         SocketEntry {
             kind,
-            opts: SocketOptions::default(),
+            opts: SocketOptions {
+                inet: InetOptions::for_family(v6),
+                ..Default::default()
+            },
             shut_rd: false,
             shut_wr: false,
         },
@@ -719,11 +685,20 @@ pub fn close(id: SocketId) {
 }
 
 /// 绑定本地 IPv4 地址；端口为 0 时自动分配临时端口。
-pub fn bind(id: SocketId, addr: SocketAddrV4) -> Result<(), Errno> {
+pub fn bind(id: SocketId, addr: core::net::SocketAddr, privileged: bool) -> Result<(), Errno> {
+    let mut net = NET.lock();
+    let e = net.sockets.get(&id).ok_or(Errno::BadF)?;
+    if !e.is_inet() {
+        return Err(Errno::AfNoSupport);
+    }
+    let addr = e.opts.inet.endpoint(addr)?;
+    if addr.port != 0 && addr.port < 1024 && !privileged {
+        return Err(Errno::Access);
+    }
     if !addr.is_loopback_or_any() {
         return Err(Errno::AddrNotAvail);
     }
-    let mut net = NET.lock();
+
     let (sock_type, reuse_addr, reuse_port) = {
         let entry = net.sockets.get(&id).ok_or(Errno::BadF)?;
         if !entry.is_inet() || entry.local_addr().is_some() {
@@ -743,7 +718,7 @@ pub fn bind(id: SocketId, addr: SocketAddrV4) -> Result<(), Errno> {
         }
         addr.port
     };
-    let bound = SocketAddrV4 { ip: addr.ip, port };
+    let bound = Endpoint { ip: addr.ip, port };
     let entry = net.sockets.get_mut(&id).ok_or(Errno::BadF)?;
     match &mut entry.kind {
         SockKind::Udp(u) => u.local = Some(bound),
@@ -825,10 +800,7 @@ pub fn listen(id: SocketId, backlog: i32) -> Result<(), Errno> {
             TcpState::Unbound => {
                 let port = auto_port.ok_or(Errno::AddrNotAvail)?;
                 *state = TcpState::Listening {
-                    local: SocketAddrV4 {
-                        ip: [0, 0, 0, 0],
-                        port,
-                    },
+                    local: Endpoint::any(entry.opts.inet.v6, port),
                     backlog,
                     accept_queue: VecDeque::new(),
                 };
@@ -1001,15 +973,21 @@ pub fn connect(id: SocketId, dst: Option<SocketAddr>, nonblock: bool) -> Result<
         }
         return Ok(());
     }
-    let dst_v4 = match dst {
+    let entry = net.sockets.get(&id).ok_or(Errno::BadF)?;
+    let family = entry.opts.inet;
+    let target = match dst {
         None => None,
-        Some(SocketAddr::V4(v4)) => Some(v4),
+        Some(SocketAddr::Inet(a)) => Some(family.endpoint(a)?),
         Some(_) => return Err(Errno::AfNoSupport),
     };
-    let entry = net.sockets.get(&id).ok_or(Errno::BadF)?;
+    if let (Some(local), Some(dst)) = (entry.local_addr(), target) {
+        if !local.ip.is_unspecified() && local.ip.is_ipv6() != dst.ip.is_ipv6() {
+            return Err(Errno::NetUnreach);
+        }
+    }
     let sock_type = entry.sock_type();
     if sock_type == SockType::Dgram {
-        let Some(dst) = dst_v4 else {
+        let Some(dst) = target else {
             // AF_UNSPEC 解除 UDP 默认对端绑定
             if let Some(SocketEntry {
                 kind: SockKind::Udp(u),
@@ -1041,18 +1019,16 @@ pub fn connect(id: SocketId, dst: Option<SocketAddr>, nonblock: bool) -> Result<
         }) = net.sockets.get_mut(&id)
         {
             if let Some(p) = port {
-                u.local = Some(SocketAddrV4 {
-                    ip: [0, 0, 0, 0],
-                    port: p,
-                });
+                u.local = Some(Endpoint::any(dst.ip.is_ipv6(), p).resolve(dst.ip.is_ipv6()));
             }
-            u.peer = Some(dst.resolve_loopback());
+            u.peer = Some(dst.resolve(dst.ip.is_ipv6()));
         }
         return Ok(());
     }
 
     // TCP 连接
-    let dst = dst_v4.ok_or(Errno::AfNoSupport)?;
+    let dst = target.ok_or(Errno::AfNoSupport)?;
+    let dst = dst.resolve(dst.ip.is_ipv6());
     if !dst.is_loopback_or_any() {
         return Err(Errno::NetUnreach);
     }
@@ -1070,12 +1046,9 @@ pub fn connect(id: SocketId, dst: Option<SocketAddr>, nonblock: bool) -> Result<
         | SockKind::Netlink { .. } => return Err(Errno::Invalid),
     };
     let listener_id = net.find_tcp_listener(dst).ok_or(Errno::ConnRefused)?;
-    let listener_local = match &net
-        .sockets
-        .get(&listener_id)
-        .ok_or(Errno::ConnRefused)?
-        .kind
-    {
+    let listener = net.sockets.get(&listener_id).ok_or(Errno::ConnRefused)?;
+    let listener_options = listener.opts.inet;
+    let listener_local = match &listener.kind {
         SockKind::Tcp(TcpState::Listening {
             local,
             backlog,
@@ -1088,16 +1061,20 @@ pub fn connect(id: SocketId, dst: Option<SocketAddr>, nonblock: bool) -> Result<
                     Errno::WouldBlock
                 });
             }
-            local.resolve_loopback()
+            Endpoint {
+                ip: dst.ip,
+                port: local.port,
+            }
         }
         _ => return Err(Errno::ConnRefused),
     };
     let client_local = match client_local {
-        Some(local) => local.resolve_loopback(),
-        None => SocketAddrV4 {
-            ip: [127, 0, 0, 1],
-            port: net.alloc_ephemeral_port(SockType::Stream, id)?,
-        },
+        Some(local) => local.resolve(dst.ip.is_ipv6()),
+        None => Endpoint::any(
+            dst.ip.is_ipv6(),
+            net.alloc_ephemeral_port(SockType::Stream, id)?,
+        )
+        .resolve(dst.ip.is_ipv6()),
     };
     let server_id = net.alloc_id();
     let server_entry = SocketEntry {
@@ -1108,7 +1085,10 @@ pub fn connect(id: SocketId, dst: Option<SocketAddr>, nonblock: bool) -> Result<
             rx: VecDeque::new(),
             peer_closed: false,
         }),
-        opts: SocketOptions::default(),
+        opts: SocketOptions {
+            inet: listener_options,
+            ..Default::default()
+        },
         shut_rd: false,
         shut_wr: false,
     };
@@ -1172,9 +1152,10 @@ pub fn accept(id: SocketId, nonblock: bool) -> Result<(SocketId, SocketAddr), Er
     let peer = if is_unix {
         SocketAddr::Unix
     } else {
-        match &net.sockets.get(&server_id).ok_or(Errno::ConnReset)?.kind {
-            SockKind::Tcp(TcpState::Connected { peer, .. }) => SocketAddr::V4(*peer),
-            _ => SocketAddr::V4(SocketAddrV4::UNSPECIFIED),
+        let server = net.sockets.get(&server_id).ok_or(Errno::ConnReset)?;
+        match &server.kind {
+            SockKind::Tcp(TcpState::Connected { peer, .. }) => peer.wire(server.opts.inet.v6),
+            _ => return Err(Errno::ConnReset),
         }
     };
     crate::task::sched::request_pipe_wake();
@@ -1192,9 +1173,10 @@ pub fn getsockname(id: SocketId) -> Result<SocketAddr, Errno> {
                 None => SocketAddr::Unix,
             })
         }
-        _ => Ok(SocketAddr::V4(
-            entry.local_addr().unwrap_or(SocketAddrV4::UNSPECIFIED),
-        )),
+        _ => Ok(entry
+            .local_addr()
+            .unwrap_or(Endpoint::any(entry.opts.inet.v6, 0))
+            .wire(entry.opts.inet.v6)),
     }
 }
 
@@ -1203,8 +1185,11 @@ pub fn getpeername(id: SocketId) -> Result<SocketAddr, Errno> {
     let net = NET.lock();
     let entry = net.sockets.get(&id).ok_or(Errno::BadF)?;
     match &entry.kind {
-        SockKind::Udp(u) => u.peer.map(SocketAddr::V4).ok_or(Errno::NotConn),
-        SockKind::Tcp(TcpState::Connected { peer, .. }) => Ok(SocketAddr::V4(*peer)),
+        SockKind::Udp(u) => u
+            .peer
+            .map(|p| p.wire(entry.opts.inet.v6))
+            .ok_or(Errno::NotConn),
+        SockKind::Tcp(TcpState::Connected { peer, .. }) => Ok(peer.wire(entry.opts.inet.v6)),
         SockKind::Tcp(_) => Err(Errno::NotConn),
         SockKind::UnixStream { peer_id, .. } => {
             if let Some(pid) = peer_id {
@@ -1292,21 +1277,19 @@ pub fn sendmsg_with_rights(
                     return Err(Errno::MsgSize);
                 }
                 let target = match dst {
-                    Some(SocketAddr::V4(d)) => d,
+                    Some(SocketAddr::Inet(d)) => entry.opts.inet.endpoint(d)?,
                     Some(_) => return Err(Errno::AfNoSupport),
                     None => u.peer.ok_or(Errno::DestAddrReq)?,
                 };
                 if !target.is_loopback_or_any() {
                     return Err(Errno::NetUnreach);
                 }
+                let target = target.resolve(target.ip.is_ipv6());
                 let sender_local = match u.local {
                     Some(local) => local,
                     None => {
                         let port = net.alloc_ephemeral_port(SockType::Dgram, id)?;
-                        let local = SocketAddrV4 {
-                            ip: [0, 0, 0, 0],
-                            port,
-                        };
+                        let local = Endpoint::any(target.ip.is_ipv6(), port);
                         if let Some(SocketEntry {
                             kind: SockKind::Udp(u_mut),
                             ..
@@ -1317,7 +1300,12 @@ pub fn sendmsg_with_rights(
                         local
                     }
                 };
-                let src = sender_local.resolve_loopback();
+                if !sender_local.ip.is_unspecified()
+                    && sender_local.ip.is_ipv6() != target.ip.is_ipv6()
+                {
+                    return Err(Errno::NetUnreach);
+                }
+                let src = sender_local.resolve(target.ip.is_ipv6());
                 if let Some(recv_id) = net.find_udp_receiver(target, src) {
                     let mut payload = Vec::new();
                     payload
@@ -1358,7 +1346,7 @@ pub fn sendmsg_with_rights(
                         Errno::NotConn
                     });
                 }
-                if *peer_closed {
+                if *peer_closed && peer_id.is_none() {
                     return Err(Errno::Pipe);
                 }
                 let Some(pid) = *peer_id else {
@@ -1513,7 +1501,7 @@ pub fn sendmsg_with_rights(
                 crate::task::sched::request_pipe_id_wake(pid.wake_id());
                 Ok(data.len())
             }
-            SockKind::Tcp(_) => Err(Errno::NotConn),
+            SockKind::Tcp(_) => Err(Errno::Pipe),
             SockKind::Netlink { .. } => Err(Errno::NotSupported),
         }
     })();
@@ -1596,7 +1584,7 @@ pub fn recvmsg_ext(
                 let delivered = deliver(
                     &buf[..count],
                     orig_len,
-                    Some(SocketAddr::V4(src)),
+                    Some(src.wire(entry.opts.inet.v6)),
                     truncated,
                     &[],
                 )?;
@@ -1840,6 +1828,10 @@ pub fn setsockopt(id: SocketId, level: i32, optname: i32, optval: &[u8]) -> Resu
     if (level == IPPROTO_IP || level == IPPROTO_TCP) && !entry.is_inet() {
         return Err(Errno::NoProtoOpt);
     }
+    if level == inet::LEVEL {
+        let bound = entry.local_addr().is_some();
+        return entry.opts.inet.set(optname, parse_i32(optval)?, bound);
+    }
     match (level, optname) {
         (SOL_SOCKET, SO_REUSEADDR) => entry.opts.reuse_addr = parse_i32(optval)? != 0,
         (SOL_SOCKET, SO_REUSEPORT) => entry.opts.reuse_port = parse_i32(optval)? != 0,
@@ -1946,6 +1938,9 @@ pub fn getsockopt(id: SocketId, level: i32, optname: i32, buf: &mut [u8]) -> Res
     };
     if (level == IPPROTO_IP || level == IPPROTO_TCP) && !entry.is_inet() {
         return Err(Errno::NoProtoOpt);
+    }
+    if level == inet::LEVEL {
+        return write_i32(buf, entry.opts.inet.get(optname)?);
     }
     match (level, optname) {
         (SOL_SOCKET, SO_REUSEADDR) => write_i32(buf, i32::from(entry.opts.reuse_addr)),
@@ -2114,7 +2109,7 @@ pub fn poll_events(id: SocketId, requested: u16) -> u16 {
             if !rx.is_empty() || *peer_closed || entry.shut_rd {
                 revents |= 0x41 & requested;
             }
-            if !entry.shut_wr && !*peer_closed {
+            if !entry.shut_wr && peer_id.is_some() {
                 let peer_space = peer_id
                     .and_then(|pid| net.sockets.get(&pid))
                     .is_some_and(|p| match &p.kind {
@@ -2136,7 +2131,9 @@ pub fn poll_events(id: SocketId, requested: u16) -> u16 {
             }
             if *peer_closed {
                 revents |= 0x2000 & requested; // POLLRDHUP
-                revents |= 0x104 & requested; // 对端关闭后写操作立即返回 EPIPE，不阻塞
+                if peer_id.is_none() {
+                    revents |= 0x104 & requested;
+                } // 对端完全关闭时写操作立即报错。
                 if entry.shut_wr {
                     revents |= 0x10; // POLLHUP
                 }

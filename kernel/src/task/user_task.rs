@@ -1279,7 +1279,6 @@ fn process_call(
                     let rec = &reg.records[index];
                     let pending_signals =
                         rec.signal.pending() | reg.thread(parent).map_or(0, |t| t.signal.pending());
-                    let space = rec.space.as_ref().ok_or(Errno::Invalid)?.as_space();
                     let fs = rec.fs.as_ref().ok_or(Errno::Invalid)?;
                     let sets = crate::fs::context::select_check(
                         fs,
@@ -1500,7 +1499,6 @@ fn process_call(
                     let rec = &reg.records[index];
                     let pending_signals =
                         rec.signal.pending() | reg.thread(parent).map_or(0, |t| t.signal.pending());
-                    let space = rec.space.as_ref().ok_or(Errno::Invalid)?.as_space();
                     let (ready, tfd_dl, watch) = crate::fs::context::poll(
                         rec.fs.as_ref().ok_or(Errno::Invalid)?,
                         &space,
@@ -1745,7 +1743,6 @@ fn process_call(
                     let rec = &reg.records[index];
                     let pending_signals =
                         rec.signal.pending() | reg.thread(parent).map_or(0, |t| t.signal.pending());
-                    let space = rec.space.as_ref().ok_or(Errno::Invalid)?.as_space();
                     let fs = rec.fs.as_ref().ok_or(Errno::Invalid)?;
                     let (encoded, ready, tfd_dl, watch) =
                         fs.epoll_collect(epfd as usize, maxevents, pending_signals)?;
