@@ -41,17 +41,55 @@ pub(crate) enum TimeUpdate {
 }
 
 /// 按 inode 更新访问、修改时间；FAT 时间字段尚未接通。
-pub(crate) fn update_times(ino: u32, times: [TimeUpdate; 2]) -> Result<(), Errno> {
-    if ino & FAT_INODE != 0 || ext2_mount::is_handle(ino) {
-        Err(Errno::NotSupported)
-    } else {
-        ext4::update_times(ino, times)?;
-        if inotify::has_watches() {
-            let is_dir = stat(ino).is_ok_and(|(m, ..)| m & 0xf000 == 0x4000);
-            inotify::notify_inode(ino, inotify::IN_ATTRIB, is_dir);
-        }
-        Ok(())
+/// 校验凭证对指定元数据是否具备写权限（用于 utimensat NULL/NOW 鉴权）。
+fn may_write_inode(meta: &Metadata, credentials: &crate::task::Credentials) -> bool {
+    if credentials.has_cap(crate::task::CAP_DAC_OVERRIDE) {
+        return true;
     }
+    let bit = if credentials.fsuid == meta.uid {
+        0o200
+    } else if credentials.fsgid == meta.gid || credentials.groups.contains(&meta.gid) {
+        0o020
+    } else {
+        0o002
+    };
+    meta.mode & bit != 0
+}
+
+pub(crate) fn update_times(
+    ino: u32,
+    times: [TimeUpdate; 2],
+    times_was_null: bool,
+    credentials: &crate::task::Credentials,
+) -> Result<(), Errno> {
+    if ino & FAT_INODE != 0 || ext2_mount::is_handle(ino) {
+        return Err(Errno::NotSupported);
+    }
+    let inode_flags = xattr::get_inode_flags(ino);
+    if inode_flags & xattr::FS_IMMUTABLE_FL != 0 {
+        return Err(Errno::Perm);
+    }
+    let meta = metadata::metadata(ino)?;
+    let is_owner = credentials.fsuid == meta.uid;
+    let has_fowner = credentials.has_cap(CAP_FOWNER);
+    if inode_flags & xattr::FS_APPEND_FL != 0 && (!times_was_null || (!is_owner && !has_fowner)) {
+        return Err(Errno::Perm);
+    }
+    let both_now = times_was_null
+        || (matches!(times[0], TimeUpdate::Now) && matches!(times[1], TimeUpdate::Now));
+    if both_now {
+        if !is_owner && !has_fowner && !may_write_inode(&meta, credentials) {
+            return Err(Errno::Access);
+        }
+    } else if !is_owner && !has_fowner {
+        return Err(Errno::Perm);
+    }
+    ext4::update_times(ino, times)?;
+    if inotify::has_watches() {
+        let is_dir = meta.mode & 0xf000 == 0x4000;
+        inotify::notify_inode(ino, inotify::IN_ATTRIB, is_dir);
+    }
+    Ok(())
 }
 
 /// 更新 Ext4 inode 的属主和属组。None 保留对应字段。

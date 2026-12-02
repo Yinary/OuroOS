@@ -64,7 +64,7 @@ pub fn dispatch(
             removexattr_call(nr, ctx, space, a, credentials)
         }
         sysnr::UMASK => Ok(ctx.set_umask(a[0])),
-        sysnr::UTIMENSAT => utimensat(ctx, space, a),
+        sysnr::UTIMENSAT => utimensat(ctx, space, a, credentials),
         sysnr::TRUNCATE | sysnr::FTRUNCATE => truncate(nr, ctx, space, a),
         sysnr::FALLOCATE => fallocate_call(ctx, a),
         sysnr::RENAMEAT | sysnr::RENAMEAT2 => renameat(nr, ctx, space, a),
@@ -1223,8 +1223,13 @@ fn renameat(
     Ok(0)
 }
 
-/// Linux utimensat：支持路径、FD、NOW/OMIT 和末项不跟随；权限检查沿用现有模型。
-fn utimensat(ctx: &Context, space: &UserAddressSpace, a: [usize; 6]) -> Result<usize, Errno> {
+/// Linux utimensat：支持路径、FD、NOW/OMIT、末项不跟随、沿途目录搜索与属主/写/不可变权限校验。
+fn utimensat(
+    ctx: &Context,
+    space: &UserAddressSpace,
+    a: [usize; 6],
+    credentials: &Credentials,
+) -> Result<usize, Errno> {
     use fs::{TimeUpdate, Timestamp};
     let mut raw = [0; 32];
     if a[2] != 0 {
@@ -1249,7 +1254,8 @@ fn utimensat(ctx: &Context, space: &UserAddressSpace, a: [usize; 6]) -> Result<u
         })),
         _ => Err(Errno::Invalid),
     };
-    let times = if a[2] == 0 {
+    let times_was_null = a[2] == 0;
+    let times = if times_was_null {
         [TimeUpdate::Now; 2]
     } else {
         [parse(values[0], values[1])?, parse(values[2], values[3])?]
@@ -1259,14 +1265,28 @@ fn utimensat(ctx: &Context, space: &UserAddressSpace, a: [usize; 6]) -> Result<u
         if flags != 0 {
             return Err(Errno::Invalid);
         }
-        return ctx.get(dir)?.lock().update_times(times).map(|_| 0);
+        return ctx
+            .get(dir)?
+            .lock()
+            .update_times(times, times_was_null, credentials)
+            .map(|_| 0);
     }
     let path = user_string(space, a[1])?;
     if path.is_empty() && flags & 0x1000 != 0 && dir as isize != -100 {
-        return ctx.get(dir)?.lock().update_times(times).map(|_| 0);
+        return ctx
+            .get(dir)?
+            .lock()
+            .update_times(times, times_was_null, credentials)
+            .map(|_| 0);
     }
-    let info = ctx.query(dir, &path, flags & 0x1000 != 0, flags & 0x100 == 0)?;
-    fs::update_times(info.inode_handle(), times)?;
+    let (_, info) = ctx.query_path_with_credentials(
+        dir,
+        &path,
+        flags & 0x1000 != 0,
+        flags & 0x100 == 0,
+        credentials,
+    )?;
+    fs::update_times(info.inode_handle(), times, times_was_null, credentials)?;
     Ok(0)
 }
 

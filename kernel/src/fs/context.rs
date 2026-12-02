@@ -823,11 +823,13 @@ impl Context {
                 _ => return Err(Errno::NotDir),
             }
         };
-        if credentials.euid != 0 {
+        if !credentials.has_cap(crate::task::CAP_DAC_OVERRIDE)
+            && !credentials.has_cap(crate::task::CAP_DAC_READ_SEARCH)
+        {
             let meta = fs::metadata::metadata(ino)?;
-            let bit = if credentials.euid == meta.uid {
+            let bit = if credentials.fsuid == meta.uid {
                 0o100
-            } else if credentials.egid == meta.gid {
+            } else if credentials.fsgid == meta.gid || credentials.groups.contains(&meta.gid) {
                 0o010
             } else {
                 0o001
@@ -2707,10 +2709,15 @@ impl OpenFile {
     }
 
     /// 更新打开 inode 的访问和修改时间；匿名管道与控制台返回 EOPNOTSUPP。
-    pub(crate) fn update_times(&self, times: [fs::TimeUpdate; 2]) -> Result<(), Errno> {
+    pub(crate) fn update_times(
+        &self,
+        times: [fs::TimeUpdate; 2],
+        times_was_null: bool,
+        credentials: &crate::task::Credentials,
+    ) -> Result<(), Errno> {
         match self.kind {
             Kind::Inode { ino, .. } | Kind::Pipe { ino: Some(ino), .. } => {
-                fs::update_times(ino, times)
+                fs::update_times(ino, times, times_was_null, credentials)
             }
             _ => Err(Errno::NotSupported),
         }
@@ -3629,12 +3636,30 @@ fn nonblock_or_wait(flags: usize) -> Errno {
 pub struct ExecutableFile {
     ino: u32,
     len: usize,
+    mode: u16,
+    uid: u32,
+    gid: u32,
 }
 
 impl ExecutableFile {
     /// 文件字节总长度。
     pub fn size(&self) -> usize {
         self.len
+    }
+
+    /// 可执行文件模式位（含 `S_ISUID` / `S_ISGID` 与权限位）。
+    pub fn mode(&self) -> u16 {
+        self.mode
+    }
+
+    /// 可执行文件属主 UID。
+    pub fn uid(&self) -> u32 {
+        self.uid
+    }
+
+    /// 可执行文件属组 GID。
+    pub fn gid(&self) -> u32 {
+        self.gid
     }
 
     /// 从指定偏移精确读取 `dst.len()` 字节；提前 EOF 或底层错误返回 EIO。
@@ -3661,23 +3686,51 @@ impl Drop for ExecutableFile {
     }
 }
 
-/// 校验普通可执行文件并保留 inode 引用，返回流式句柄。
-fn open_executable_inode(ino: u32) -> Result<ExecutableFile, Errno> {
-    let (mode, len, _, _) = fs::stat(ino)?;
+/// 校验普通可执行文件（含按调用方凭证检查执行权限）并保留 inode 引用，返回流式句柄。
+fn open_executable_inode(
+    ino: u32,
+    credentials: Option<&crate::task::Credentials>,
+) -> Result<ExecutableFile, Errno> {
+    let meta = fs::metadata::metadata(ino)?;
+    let mode = meta.mode;
     if mode & 0xf000 != 0x8000 {
         return Err(Errno::Access);
     }
     if mode & 0o111 == 0 {
         return Err(Errno::Access);
     }
-    let len = usize::try_from(len).map_err(|_| Errno::NoMem)?;
+    if let Some(creds) = credentials {
+        if !creds.has_cap(crate::task::CAP_DAC_OVERRIDE) {
+            let bit = if creds.fsuid == meta.uid {
+                0o100
+            } else if creds.fsgid == meta.gid || creds.groups.contains(&meta.gid) {
+                0o010
+            } else {
+                0o001
+            };
+            if mode & bit == 0 {
+                return Err(Errno::Access);
+            }
+        }
+    }
+    let len = usize::try_from(meta.size).map_err(|_| Errno::NoMem)?;
     fs::retain(ino)?;
-    Ok(ExecutableFile { ino, len })
+    Ok(ExecutableFile {
+        ino,
+        len,
+        mode,
+        uid: meta.uid,
+        gid: meta.gid,
+    })
 }
 
 /// 校验并打开可执行文件，返回持有 inode 引用的句柄。
-pub fn open_executable(ctx: &Context, path: &str) -> Result<ExecutableFile, Errno> {
-    open_executable_at(ctx, (-100isize) as usize, path, 0).map(|(file, _)| file)
+pub fn open_executable(
+    ctx: &Context,
+    path: &str,
+    credentials: Option<&crate::task::Credentials>,
+) -> Result<ExecutableFile, Errno> {
+    open_executable_at(ctx, (-100isize) as usize, path, 0, credentials).map(|(file, _)| file)
 }
 
 /// execveat(2) 流式可执行句柄加载：支持 dirfd、AT_EMPTY_PATH 与 AT_SYMLINK_NOFOLLOW。
@@ -3686,6 +3739,7 @@ pub fn open_executable_at(
     dirfd: usize,
     path: &str,
     flags: u32,
+    credentials: Option<&crate::task::Credentials>,
 ) -> Result<(ExecutableFile, String), Errno> {
     const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
     const AT_EMPTY_PATH: u32 = 0x1000;
@@ -3714,7 +3768,7 @@ pub fn open_executable_at(
                 _ => return Err(Errno::Access),
             }
         };
-        let file = open_executable_inode(ino)?;
+        let file = open_executable_inode(ino, credentials)?;
         return Ok((file, resolved_path));
     }
     // /proc/self/exe 指向当前进程的可执行文件（proc(5)）。
@@ -3734,14 +3788,14 @@ pub fn open_executable_at(
     if info.mode & 0xf000 == 0xa000 {
         return Err(Errno::Loop);
     }
-    let file = open_executable_inode(info.inode_handle())?;
+    let file = open_executable_inode(info.inode_handle(), credentials)?;
     Ok((file, resolved))
 }
 
 /// 读取可执行文件完整字节内容。
 #[allow(dead_code)]
 pub fn executable(ctx: &Context, path: &str) -> Result<Vec<u8>, Errno> {
-    let file = open_executable(ctx, path)?;
+    let file = open_executable(ctx, path, None)?;
     let len = file.size();
     let mut data = Vec::new();
     data.try_reserve_exact(len).map_err(|_| Errno::NoMem)?;
