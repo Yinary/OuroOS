@@ -524,26 +524,23 @@ impl UserAddressSpace {
             no_fork: false,
             wipe_on_fork: false,
         });
+        let drop_range = self.page_range(start, end);
         self.pt
             .borrow_mut()
-            .unmap_pages(self.pages.iter().filter_map(|p| {
-                if start <= p.va && p.va < end {
-                    if let Backing::File(file) = &*p.backing() {
-                        file.discard();
-                    }
-                    Some(p.va)
-                } else {
-                    None
+            .unmap_pages(self.pages[drop_range.clone()].iter().map(|p| {
+                if let Backing::File(file) = &*p.backing() {
+                    file.discard();
                 }
+                p.va
             }));
-        self.pages.retain(|p| p.va < start || p.va >= end);
+        self.pages.drain(drop_range);
         self.areas = areas;
         self.coalesce();
         Ok(())
     }
 
-    /// 查找包含 va 的已排序区域。
-    fn area_at(&self, va: usize) -> Option<&VmArea> {
+    /// 查找包含 va 的已排序区域（O(log M) 二分查找）。
+    pub(crate) fn area_at(&self, va: usize) -> Option<&VmArea> {
         self.areas
             .binary_search_by(|a| {
                 if va < a.start {
@@ -556,6 +553,26 @@ impl UserAddressSpace {
             })
             .ok()
             .map(|i| &self.areas[i])
+    }
+
+    /// 定位与 `[start, end)` 相交的已排序区域下标范围（O(log M)）。
+    fn area_range(&self, start: usize, end: usize) -> core::ops::Range<usize> {
+        if start >= end {
+            return 0..0;
+        }
+        let first = self.areas.partition_point(|a| a.end <= start);
+        let last = first + self.areas[first..].partition_point(|a| a.start < end);
+        first..last
+    }
+
+    /// 定位落在 `[start, end)` 内的已排序驻留页下标范围（O(log N)）。
+    fn page_range(&self, start: usize, end: usize) -> core::ops::Range<usize> {
+        if start >= end {
+            return 0..0;
+        }
+        let first = self.pages.partition_point(|p| p.va < start);
+        let last = first + self.pages[first..].partition_point(|p| p.va < end);
+        first..last
     }
 
     /// 定位可读映射中的等待字。查询别名时无需调入页面，也不触发写时复制。
@@ -1018,21 +1035,27 @@ impl UserAddressSpace {
         if !discard {
             return Ok(());
         }
+        let target = self.page_range(start, end);
         self.pt
             .borrow_mut()
-            .unmap_pages(self.pages.iter().filter_map(|page| {
-                if page.va >= start && page.va < end {
-                    if let Backing::File(file) = &*page.backing() {
-                        file.discard();
-                    }
-                    Some(page.va)
-                } else {
-                    None
+            .unmap_pages(self.pages[target.clone()].iter().map(|page| {
+                if let Backing::File(file) = &*page.backing() {
+                    file.discard();
                 }
+                page.va
             }));
-        self.pages.retain(|p| {
-            p.va < start || p.va >= end || !matches!(&*p.backing(), Backing::Private(_))
-        });
+        let mut write_idx = target.start;
+        for read_idx in target.clone() {
+            if !matches!(&*self.pages[read_idx].backing(), Backing::Private(_)) {
+                if write_idx != read_idx {
+                    self.pages.swap(write_idx, read_idx);
+                }
+                write_idx += 1;
+            }
+        }
+        if write_idx < target.end {
+            self.pages.drain(write_idx..target.end);
+        }
         super::fence_icache();
         self.sync_rss();
         Ok(())
@@ -1350,9 +1373,9 @@ impl UserAddressSpace {
         {
             return Err(MapError::UnsupportedPermissions);
         }
-        let inplace = end_of(start, new_count).ok().filter(|&end| {
-            end <= GUARD_BOTTOM && !self.areas.iter().any(|a| a.start < end && a.end > old_end)
-        });
+        let inplace = end_of(start, new_count)
+            .ok()
+            .filter(|&end| end <= GUARD_BOTTOM && self.area_range(old_end, end).is_empty());
         let dest = if let Some(dest) = fixed {
             if !may_move {
                 return Err(MapError::InvalidPermissions);
@@ -1479,11 +1502,8 @@ impl UserAddressSpace {
                 &mut self.pages,
                 extra.checked_add(old_count).ok_or(MapError::OutOfMemory)?,
             )?;
-            for page in self
-                .pages
-                .iter()
-                .filter(|p| start <= p.va && p.va < old_end)
-            {
+            let src_range = self.page_range(start, old_end);
+            for page in &self.pages[src_range] {
                 let frame = match &*page.backing() {
                     Backing::AnonymousShared(p) => Backing::AnonymousShared(p.clone()),
                     Backing::File(f) => Backing::File(f.following(0)?),
@@ -1493,19 +1513,14 @@ impl UserAddressSpace {
             }
         }
         let mut pt = UserPageTable::new()?;
-        for p in &self.pages {
+        for entry in self.pages_with_areas() {
+            let (p, a) = entry?;
             if start <= p.va && p.va < old_end {
                 if p.va < keep_end {
                     p.install(&mut pt, dest + (p.va - start), area.flags)?;
                 }
             } else if p.va < dest || p.va >= end {
-                let flags = self
-                    .areas
-                    .iter()
-                    .find(|a| a.start <= p.va && p.va < a.end)
-                    .ok_or(MapError::NotMapped)?
-                    .flags;
-                p.install(&mut pt, p.va, flags)?;
+                p.install(&mut pt, p.va, a.flags)?;
             }
         }
         for p in &fresh {
@@ -1639,7 +1654,7 @@ impl UserAddressSpace {
         if end > GUARD_BOTTOM {
             return Err(MapError::HitsStack);
         }
-        if !fixed && self.areas.iter().any(|a| start < a.end && a.start < end) {
+        if !fixed && !self.area_range(start, end).is_empty() {
             return Err(MapError::Overlap);
         }
         let mut frames = Vec::new();
@@ -1720,7 +1735,7 @@ impl UserAddressSpace {
         if end > GUARD_BOTTOM {
             return Err(MapError::HitsStack);
         }
-        if !fixed && self.areas.iter().any(|a| start < a.end && a.start < end) {
+        if !fixed && !self.area_range(start, end).is_empty() {
             return Err(MapError::Overlap);
         }
         let mut areas = self.split(start, end, None)?;
@@ -1740,15 +1755,11 @@ impl UserAddressSpace {
         let mut fresh = Vec::new();
         reserve(&mut fresh, frames.len())?;
         let mut pt = UserPageTable::new()?;
-        for p in &self.pages {
+        for entry in self.pages_with_areas() {
+            let (p, area) = entry?;
             if p.va >= start && p.va < end {
                 continue;
             }
-            let area = self
-                .areas
-                .iter()
-                .find(|a| a.start <= p.va && p.va < a.end)
-                .ok_or(MapError::NotMapped)?;
             p.install(&mut pt, p.va, area.flags)?;
         }
         for (i, frame) in frames.into_iter().enumerate() {
@@ -1773,7 +1784,8 @@ impl UserAddressSpace {
             self.pt.borrow_mut().activate();
         }
         drop(pt);
-        self.pages.retain(|p| p.va < start || p.va >= end);
+        let drop_range = self.page_range(start, end);
+        self.pages.drain(drop_range);
         let ordered = self.pages.last().is_none_or(|p| p.va < start);
         self.append_pages(fresh, ordered);
         self.areas = areas;
@@ -1939,13 +1951,11 @@ impl UserAddressSpace {
         self.collect_pending()?;
         let end = end_of_unmap(start, count)?;
         let next = self.split(start, end, None)?;
-        self.pt.borrow_mut().unmap_pages(
-            self.pages
-                .iter()
-                .filter(|p| start <= p.va && p.va < end)
-                .map(|p| p.va),
-        );
-        self.pages.retain(|p| p.va < start || p.va >= end);
+        let drop_range = self.page_range(start, end);
+        self.pt
+            .borrow_mut()
+            .unmap_pages(self.pages[drop_range.clone()].iter().map(|p| p.va));
+        self.pages.drain(drop_range);
         self.areas = next;
         self.coalesce();
         Ok(())
@@ -1962,10 +1972,7 @@ impl UserAddressSpace {
         let end = end_of(start, count)?;
         check_flags(flags)?;
         let mut cursor = start;
-        for a in &self.areas {
-            if a.end <= cursor {
-                continue;
-            }
+        for a in &self.areas[self.area_range(start, end)] {
             if a.start > cursor || cursor >= end {
                 break;
             }
@@ -1974,31 +1981,25 @@ impl UserAddressSpace {
         if cursor != end {
             return Err(MapError::NotMapped);
         }
+        let target_pages = self.page_range(start, end);
         if flags.contains(MappingFlags::W)
-            && self.pages.iter().any(|p| {
-                if p.va < start || p.va >= end {
-                    return false;
-                }
-                match &*p.backing() {
+            && self.pages[target_pages.clone()]
+                .iter()
+                .any(|p| match &*p.backing() {
                     Backing::File(f) => f.mode == Mode::Shared { writable: false },
                     Backing::AnonymousShared(p) => !p.writable(),
                     _ => false,
-                }
-            })
+                })
         {
             return Err(MapError::PermissionDenied);
         }
         let next = self.split(start, end, Some(flags))?;
         self.check_data_layout(&next)?;
-        self.pt
-            .borrow_mut()
-            .protect_pages(self.pages.iter().filter_map(|p| {
-                if start <= p.va && p.va < end {
-                    p.addr().map(|pa| (p.va, pa, p.leaf_flags(flags)))
-                } else {
-                    None
-                }
-            }));
+        self.pt.borrow_mut().protect_pages(
+            self.pages[target_pages]
+                .iter()
+                .filter_map(|p| p.addr().map(|pa| (p.va, pa, p.leaf_flags(flags)))),
+        );
         self.areas = next;
         self.coalesce();
         Ok(())

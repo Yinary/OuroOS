@@ -185,7 +185,8 @@ pub fn load_elf_source(
     Ok(info)
 }
 
-/// 内存切片版本的 [`load_elf_source`]。
+/// 内存切片版本的 [`load_elf_source`]（自检使用）。
+#[cfg(debug_assertions)]
 pub fn load_elf(space: &mut UserAddressSpace, elf: &[u8]) -> Result<ImageInfo, ElfError> {
     load_elf_source(space, &elf)
 }
@@ -386,18 +387,23 @@ fn load_image_source(
     let phnum = header.phnum;
     let phend = e_phoff + phnum * PHENTSIZE as usize;
 
+    // 优先尝试复用 64 KiB 可失败流式读缓冲以减少文件系统调用次数；
+    // 堆余量不足时优雅降级为栈上 4 KiB 单页流式缓冲，确保大镜像装载零大块堆峰值。
     let buf_cap = src.size().clamp(PAGE_SIZE, ELF_LOAD_CHUNK);
-    let mut chunk_buf = Vec::new();
-    chunk_buf
-        .try_reserve_exact(buf_cap)
-        .map_err(|_| ElfError::OutOfMemory)?;
-    chunk_buf.resize(buf_cap, 0);
+    let mut heap_buf = Vec::new();
+    let mut stack_buf = [0u8; PAGE_SIZE];
+    let chunk_buf: &mut [u8] = if heap_buf.try_reserve_exact(buf_cap).is_ok() {
+        heap_buf.resize(buf_cap, 0);
+        &mut heap_buf
+    } else {
+        &mut stack_buf
+    };
 
     for i in 0..phnum {
         let ph = i * PHENTSIZE as usize;
         let p_type = read_u32(&header.phdrs, ph);
         if p_type == PT_LOAD {
-            load_segment_source(space, src, &header.phdrs, ph, bias, &mut chunk_buf)?;
+            load_segment_source(space, src, &header.phdrs, ph, bias, chunk_buf)?;
         }
         // PT_INTERP 已在 parse_header_source 收集；PT_NOTE / PT_GNU_* 等与加载无关
     }
@@ -415,15 +421,14 @@ fn load_image_source(
     if !entry_in_segment {
         return Err(ElfError::EntryInvalid);
     }
-    // 入口必须落在可执行的用户映射中
+    // 入口必须落在可执行的用户映射中（O(log M) 二分查找）
     let Some((_, flags)) = space.translate(entry) else {
         return Err(ElfError::EntryInvalid);
     };
     if !flags.contains(MappingFlags::U)
         || !space
-            .areas()
-            .iter()
-            .any(|a| a.start <= entry && entry < a.end && a.flags.contains(MappingFlags::X))
+            .area_at(entry)
+            .is_some_and(|a| a.flags.contains(MappingFlags::X))
     {
         return Err(ElfError::EntryInvalid);
     }
