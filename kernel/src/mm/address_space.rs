@@ -2137,4 +2137,9 @@ impl LocalSpace {
     pub fn ptr_eq(&self, other: &Self) -> bool {
         alloc::sync::Arc::ptr_eq(&self.0, &other.0)
     }
+
+    /// 返回底层地址空间实例的稳定内核对象标识（供 `kcmp(KCMP_VM)` 使用）。
+    pub fn id(&self) -> usize {
+        alloc::sync::Arc::as_ptr(&self.0) as usize
+    }
 }

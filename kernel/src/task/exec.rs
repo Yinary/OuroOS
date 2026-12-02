@@ -390,8 +390,9 @@ pub fn exec_at(
     }
     space.sync_rss();
     let new_local_space = LocalSpace::try_new(space).map_err(|_| Errno::NoMem)?;
+    let fresh_dispositions = super::signal::prepare_exec_dispositions()?;
     let mut exec_garbage = context::prepare_close_exec(fd_slots)?;
-    let (old_space, old_creds, old_proc_kr, old_thread_kr, old_auth_kr) = {
+    let (old_space, old_dispositions, old_creds, old_proc_kr, old_thread_kr, old_auth_kr) = {
         let mut locked = REGISTRY.lock();
         let reg = &mut *locked;
         let index = reg.group_index(pid).ok_or(Errno::Invalid)?;
@@ -410,7 +411,7 @@ pub fn exec_at(
         // —— 提交段：发布备齐对象，无分配、无失败路径、无锁内 Drop ——
         let old_space = rec.space.replace(new_local_space);
         let old_creds = core::mem::replace(&mut rec.creds, new_creds);
-        rec.signal.reset_for_exec();
+        let old_dispositions = rec.signal.reset_for_exec_with(fresh_dispositions);
         let had_posix_timers = !rec.posix_timers.is_empty();
         rec.posix_timers.clear();
         rec.dumpable = new_dumpable;
@@ -459,14 +460,16 @@ pub fn exec_at(
         *frame = next;
         (
             old_space,
+            old_dispositions,
             old_creds,
             old_proc_kr,
             old_thread_kr,
             old_auth_kr,
         )
     };
-    // 锁外析构旧地址空间、旧凭证、已关闭的 CLOEXEC 描述符/AIO 上下文与旧密钥环，避免持 REGISTRY 触发释放锁。
+    // 锁外析构旧地址空间、旧处置表、旧凭证、已关闭的 CLOEXEC 描述符/AIO 上下文与旧密钥环，避免持 REGISTRY 触发释放锁。
     drop(old_space);
+    drop(old_dispositions);
     drop(old_creds);
     drop(exec_garbage);
     super::keyring::release_exec_rings(old_proc_kr, old_thread_kr, old_auth_kr);

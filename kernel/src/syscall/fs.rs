@@ -249,6 +249,9 @@ pub fn dispatch(
             if flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 {
                 return Err(Errno::Invalid);
             }
+            if flags & CLOSE_RANGE_UNSHARE != 0 {
+                ctx.unshare_files()?;
+            }
             ctx.close_range(first, last, flags & CLOSE_RANGE_CLOEXEC != 0, tgid)
         }
         sysnr::LSEEK => {
