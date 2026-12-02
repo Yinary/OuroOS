@@ -1,6 +1,6 @@
 //! JBD2 transaction commit and replay logic.
 
-use alloc::{collections::BTreeSet, vec::Vec};
+use alloc::{collections::BTreeMap, vec::Vec};
 
 use log::{debug, info, warn};
 
@@ -35,6 +35,7 @@ fn commit_buffer() -> Ext4Result<Vec<u8>> {
 struct ReplayTag {
     block: AbsoluteBN,
     flags: u32,
+    checksum: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -49,24 +50,29 @@ pub(crate) enum ReplayStatus {
     Incomplete,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReplayScan {
+struct ScannedTransaction {
+    tid: u32,
+    next_rel: u32,
+    payloads: Vec<ReplayPayload>,
+}
+
+enum ScanStep {
+    Committed {
+        tx: ScannedTransaction,
+        revoked: Vec<AbsoluteBN>,
+        records: u32,
+    },
     CleanEnd {
         records: u32,
     },
-    Incomplete {
-        restart_rel: u32,
+    IoError {
         records: u32,
     },
-    Applied {
-        next_rel: u32,
-        next_seq: u32,
-        records: u32,
-        payloads: usize,
-        applied_payloads: usize,
-        journal_read_ops: usize,
-        home_write_ops: usize,
-    },
+}
+
+#[inline]
+fn seq_le(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) <= 0
 }
 
 struct ReplayRing<'a> {
@@ -160,16 +166,71 @@ impl JBD2DEVSYSTEM {
         }
     }
 
+    fn use_csum_v3(&self) -> bool {
+        self.has_incompat_feature(JBD2_FEATURE_INCOMPAT_CSUM_V3)
+            && self.jbd2_super_block.s_checksum_type == JBD2_CRC32C_CHKSUM
+    }
+
+    fn csum_seed(&self) -> u32 {
+        crc32c_append(crc32c_init(), &self.jbd2_super_block.s_uuid)
+    }
+
+    fn verify_descriptor_v3(&self, desc_buf: &[u8; BLOCK_SIZE]) -> bool {
+        let tail = BLOCK_SIZE - core::mem::size_of::<Jbd2JournalBlockTail>();
+        let stored = Jbd2JournalBlockTail::from_disk_bytes(&desc_buf[tail..BLOCK_SIZE]).t_checksum;
+        let mut copy = *desc_buf;
+        copy[tail..BLOCK_SIZE].fill(0);
+        crc32c_append(self.csum_seed(), &copy) == stored
+    }
+
+    fn verify_revoke_v3(&self, revoke_buf: &[u8; BLOCK_SIZE]) -> bool {
+        let tail = BLOCK_SIZE - core::mem::size_of::<Jbd2JournalRevokeTail>();
+        let stored =
+            Jbd2JournalRevokeTail::from_disk_bytes(&revoke_buf[tail..BLOCK_SIZE]).r_checksum;
+        let mut copy = *revoke_buf;
+        copy[tail..BLOCK_SIZE].fill(0);
+        crc32c_append(self.csum_seed(), &copy) == stored
+    }
+
+    fn verify_commit_v3(&self, commit_buf: &[u8; BLOCK_SIZE]) -> bool {
+        let stored = u32::from_be_bytes([
+            commit_buf[16],
+            commit_buf[17],
+            commit_buf[18],
+            commit_buf[19],
+        ]);
+        let mut copy = *commit_buf;
+        copy[12] = 0;
+        copy[13] = 0;
+        copy[16..20].fill(0);
+        crc32c_append(self.csum_seed(), &copy) == stored
+    }
+
+    fn verify_payload_v3(&self, tid: u32, payload: &[u8], expected: u32) -> bool {
+        let mut csum = crc32c_append(self.csum_seed(), &tid.to_be_bytes());
+        csum = crc32c_append(csum, payload);
+        csum == expected
+    }
+
     fn parse_replay_tags(&self, desc_buf: &[u8; BLOCK_SIZE], tid: u32) -> Option<Vec<ReplayTag>> {
         let has_csum_v3 = self.has_incompat_feature(JBD2_FEATURE_INCOMPAT_CSUM_V3);
         let has_64bit = self.has_incompat_feature(JBD2_FEATURE_INCOMPAT_64BIT);
+        if self.use_csum_v3() && !self.verify_descriptor_v3(desc_buf) {
+            warn!("[JBD2 replay] descriptor block v3 checksum mismatch: tid={tid}");
+            return None;
+        }
+        let tag_limit = if has_csum_v3 {
+            BLOCK_SIZE - core::mem::size_of::<Jbd2JournalBlockTail>()
+        } else {
+            BLOCK_SIZE
+        };
         let mut tags = Vec::new();
         let mut off = JBD2_DESCRIPTOR_HEADER_SIZE;
         let mut tag_idx = 0usize;
 
-        while off < BLOCK_SIZE {
+        while off < tag_limit {
             let parsed = if has_csum_v3 {
-                if off + JBD2_TAG3_SIZE > BLOCK_SIZE {
+                if off + JBD2_TAG3_SIZE > tag_limit {
                     debug!("[JBD2 replay] descriptor tag3 truncated: tid={tid} tag_idx={tag_idx}");
                     return None;
                 }
@@ -180,9 +241,9 @@ impl JBD2DEVSYSTEM {
                     && tag.t_blocknr_high == 0
                     && tag.t_checksum == 0;
                 off += JBD2_TAG3_SIZE;
-                (block, tag.t_flags, all_zero)
+                (block, tag.t_flags, tag.t_checksum, all_zero)
             } else {
-                if off + JBD2_TAG_SIZE > BLOCK_SIZE {
+                if off + JBD2_TAG_SIZE > tag_limit {
                     debug!("[JBD2 replay] descriptor tag truncated: tid={tid} tag_idx={tag_idx}");
                     return None;
                 }
@@ -191,7 +252,7 @@ impl JBD2DEVSYSTEM {
 
                 let mut block_high = 0u32;
                 if has_64bit {
-                    if off + JBD2_TAG_BLOCKNR_HIGH_SIZE > BLOCK_SIZE {
+                    if off + JBD2_TAG_BLOCKNR_HIGH_SIZE > tag_limit {
                         debug!(
                             "[JBD2 replay] descriptor tag high block truncated: tid={tid} \
                              tag_idx={tag_idx}"
@@ -210,11 +271,11 @@ impl JBD2DEVSYSTEM {
                     && tag.t_checksum == 0
                     && tag.t_flags == 0
                     && block_high == 0;
-                (block, u32::from(tag.t_flags), all_zero)
+                (block, u32::from(tag.t_flags), u32::from(tag.t_checksum), all_zero)
             };
 
-            let (block, flags, all_zero) = parsed;
-            if all_zero && desc_buf[off..].iter().all(|b| *b == 0) {
+            let (block, flags, checksum, all_zero) = parsed;
+            if all_zero && desc_buf[off..tag_limit].iter().all(|b| *b == 0) {
                 break;
             }
 
@@ -225,13 +286,15 @@ impl JBD2DEVSYSTEM {
 
             let last = (flags & u32::from(JBD2_FLAG_LAST_TAG)) != 0;
             let same_uuid = (flags & u32::from(JBD2_FLAG_SAME_UUID)) != 0;
+            tags.try_reserve(1).ok()?;
             tags.push(ReplayTag {
                 block: AbsoluteBN::new(block),
                 flags,
+                checksum,
             });
 
             if !same_uuid {
-                if off + JBD2_UUID_SIZE > BLOCK_SIZE {
+                if off + JBD2_UUID_SIZE > tag_limit {
                     debug!(
                         "[JBD2 replay] descriptor uuid truncated: tid={} tag_idx={}",
                         tid, tag_idx
@@ -255,9 +318,18 @@ impl JBD2DEVSYSTEM {
         revoke_buf: &[u8; BLOCK_SIZE],
         tid: u32,
     ) -> Option<Vec<AbsoluteBN>> {
+        if self.use_csum_v3() && !self.verify_revoke_v3(revoke_buf) {
+            warn!("[JBD2 replay] revoke block v3 checksum mismatch: tid={tid}");
+            return None;
+        }
+        let max_count = if self.has_incompat_feature(JBD2_FEATURE_INCOMPAT_CSUM_V3) {
+            BLOCK_SIZE - core::mem::size_of::<Jbd2JournalRevokeTail>()
+        } else {
+            BLOCK_SIZE
+        };
         let revoke = Jbd2JournalRevokeHeadS::from_disk_bytes(&revoke_buf[0..16]);
         let count = usize::try_from(revoke.r_count).ok()?;
-        if !(16..=BLOCK_SIZE).contains(&count) {
+        if !(16..=max_count).contains(&count) {
             debug!("[JBD2 replay] revoke block has invalid count: tid={tid} count={count}");
             return None;
         }
@@ -282,6 +354,7 @@ impl JBD2DEVSYSTEM {
                 let raw: [u8; 4] = revoke_buf[off..off + 4].try_into().ok()?;
                 u64::from(u32::from_be_bytes(raw))
             };
+            blocks.try_reserve(1).ok()?;
             blocks.push(AbsoluteBN::new(block));
             off += entry_size;
         }
@@ -616,29 +689,25 @@ impl JBD2DEVSYSTEM {
         Ok(true)
     }
 
-    fn replay_one_transaction<B: BlockDevice>(
+    /// Pass 1: 扫描并校验单个完整已提交事务（含 v3 描述符/撤销/提交块校验和）。
+    fn scan_one_transaction<B: BlockDevice>(
         &self,
         block_dev: &mut B,
         ring: &ReplayRing<'_>,
         start_rel: u32,
         expect_seq: u32,
-    ) -> ReplayScan {
+        remaining_budget: u32,
+    ) -> ScanStep {
         let mut record_rel = start_rel;
         let mut payloads: Vec<ReplayPayload> = Vec::new();
-        let mut revoked_blocks = BTreeSet::new();
-        let max_records = ring.last_rel - ring.first_rel + 1;
+        let mut revoked: Vec<AbsoluteBN> = Vec::new();
         let mut records = 0u32;
 
-        for _ in 0..max_records {
+        while records < remaining_budget {
             records = records.saturating_add(1);
             let record_phys = match ring.phys(record_rel) {
                 Ok(block) => block,
-                Err(_) => {
-                    return ReplayScan::Incomplete {
-                        restart_rel: start_rel,
-                        records,
-                    };
-                }
+                Err(_) => return ScanStep::IoError { records },
             };
             let mut record_buf = [0u8; BLOCK_SIZE];
             if let Err(e) = block_dev.read(&mut record_buf, record_phys, 1) {
@@ -646,43 +715,35 @@ impl JBD2DEVSYSTEM {
                     "[JBD2 replay] read record failed at rel_block={record_rel} \
                      phys_block={record_phys} err={e:?}"
                 );
-                return ReplayScan::Incomplete {
-                    restart_rel: start_rel,
-                    records,
-                };
+                return ScanStep::IoError { records };
             }
 
             let hdr = JournalHeaderS::from_disk_bytes(&record_buf[0..JBD2_DESCRIPTOR_HEADER_SIZE]);
             debug!(
-                "[JBD2 replay] record: phys_block={} h_magic=0x{:x} h_blocktype={} h_sequence={} \
+                "[JBD2 replay] scan: phys_block={} h_magic=0x{:x} h_blocktype={} h_sequence={} \
                  expect_seq={}",
                 record_phys, hdr.h_magic, hdr.h_blocktype, hdr.h_sequence, expect_seq
             );
 
             if hdr.h_magic != JBD2_MAGIC || hdr.h_sequence != expect_seq {
-                return ReplayScan::CleanEnd { records };
+                return ScanStep::CleanEnd { records };
             }
 
             match hdr.h_blocktype {
                 JBD2_BLOCKTYPE_DESCRIPTOR => {
-                    let tags = match self.parse_replay_tags(&record_buf, expect_seq) {
-                        Some(tags) if !tags.is_empty() => tags,
-                        Some(tags) => tags,
-                        None => {
-                            return ReplayScan::Incomplete {
-                                restart_rel: start_rel,
-                                records,
-                            };
-                        }
+                    let Some(tags) = self.parse_replay_tags(&record_buf, expect_seq) else {
+                        // 描述符截断或 v3 校验失败视为尾事务未完整落盘，停止在上一已提交事务边界。
+                        return ScanStep::CleanEnd { records };
                     };
 
                     for tag in tags {
                         ring.advance(&mut record_rel);
-                        if ring.phys(record_rel).is_err() {
-                            return ReplayScan::Incomplete {
-                                restart_rel: start_rel,
-                                records,
-                            };
+                        records = records.saturating_add(1);
+                        if records > remaining_budget || ring.phys(record_rel).is_err() {
+                            return ScanStep::CleanEnd { records };
+                        }
+                        if payloads.try_reserve(1).is_err() {
+                            return ScanStep::IoError { records };
                         }
                         payloads.push(ReplayPayload {
                             tag,
@@ -691,159 +752,149 @@ impl JBD2DEVSYSTEM {
                     }
                 }
                 JBD2_BLOCKTYPE_COMMIT => {
-                    let mut committed: Vec<(usize, ReplayPayload, AbsoluteBN)> = Vec::new();
-                    for (idx, payload) in payloads.iter().copied().enumerate() {
-                        let phys = payload.tag.block;
-                        if revoked_blocks.contains(&phys) {
-                            debug!(
-                                "[JBD2 replay] tid={expect_seq} skip revoked meta_idx={idx} \
-                                 phys_block={phys}"
-                            );
-                            continue;
-                        }
-
-                        let meta_phys = match ring.phys(payload.journal_rel) {
-                            Ok(block) => block,
-                            Err(_) => {
-                                return ReplayScan::Incomplete {
-                                    restart_rel: start_rel,
-                                    records,
-                                };
-                            }
-                        };
-                        committed.push((idx, payload, meta_phys));
+                    if self.use_csum_v3() && !self.verify_commit_v3(&record_buf) {
+                        warn!("[JBD2 replay] commit block v3 checksum mismatch: tid={expect_seq}");
+                        return ScanStep::CleanEnd { records };
                     }
-
-                    let mut applied_payloads = 0usize;
-                    let mut journal_read_ops = 0usize;
-                    let mut home_write_ops = 0usize;
-                    let mut pos = 0usize;
-                    while pos < committed.len() {
-                        let run_start = pos;
-                        let mut run_end = pos + 1;
-                        const MAX_REPLAY_RUN_BLOCKS: usize = 16;
-                        while run_end < committed.len()
-                            && run_end - run_start < MAX_REPLAY_RUN_BLOCKS
-                            && committed[run_end].2.raw()
-                                == committed[run_end - 1].2.raw().saturating_add(1)
-                        {
-                            run_end += 1;
-                        }
-
-                        let run_len = run_end - run_start;
-                        let first_journal = committed[run_start].2;
-                        let Ok(mut data) = crate::error::try_vec_zeroed(run_len * BLOCK_SIZE)
-                        else {
-                            return ReplayScan::Incomplete {
-                                restart_rel: start_rel,
-                                records,
-                            };
-                        };
-                        if let Err(e) = block_dev.read(&mut data, first_journal, run_len as u32) {
-                            debug!(
-                                "[JBD2 replay] read committed meta run failed: start_idx={} \
-                                 phys_block={} count={} err={e:?}",
-                                committed[run_start].0, first_journal, run_len
-                            );
-                            return ReplayScan::Incomplete {
-                                restart_rel: start_rel,
-                                records,
-                            };
-                        }
-                        journal_read_ops = journal_read_ops.saturating_add(1);
-
-                        let mut write_start = 0usize;
-                        while write_start < run_len {
-                            let first = run_start + write_start;
-                            let first_home = committed[first].1.tag.block;
-                            let mut write_end = write_start + 1;
-                            while write_end < run_len {
-                                let prev = run_start + write_end - 1;
-                                let next = run_start + write_end;
-                                let prev_home = committed[prev].1.tag.block.raw();
-                                let next_home = committed[next].1.tag.block.raw();
-                                if next_home != prev_home.saturating_add(1) {
-                                    break;
-                                }
-                                write_end += 1;
-                            }
-
-                            for rel_idx in write_start..write_end {
-                                let absolute_idx = run_start + rel_idx;
-                                let (idx, payload, _) = committed[absolute_idx];
-                                let off = rel_idx * BLOCK_SIZE;
-                                if (payload.tag.flags & u32::from(JOURNAL_ESCAPE)) != 0 {
-                                    data[off..off + 4].copy_from_slice(&JBD2_MAGIC.to_be_bytes());
-                                    debug!(
-                                        "[JBD2 replay] restored escaped journal magic for block {}",
-                                        payload.tag.block
-                                    );
-                                }
-                                debug!(
-                                    "[JBD2 replay] tid={expect_seq} apply meta_idx={idx} \
-                                     phys_block={}",
-                                    payload.tag.block
-                                );
-                            }
-
-                            let off = write_start * BLOCK_SIZE;
-                            let bytes = &data[off..write_end * BLOCK_SIZE];
-                            let write_count = write_end - write_start;
-                            if let Err(e) = block_dev.write(bytes, first_home, write_count as u32) {
-                                debug!(
-                                    "[JBD2 replay] write meta run failed: start_idx={} \
-                                     home_block={} count={} err={e:?}",
-                                    committed[first].0, first_home, write_count
-                                );
-                                return ReplayScan::Incomplete {
-                                    restart_rel: start_rel,
-                                    records,
-                                };
-                            }
-                            home_write_ops = home_write_ops.saturating_add(1);
-                            applied_payloads = applied_payloads.saturating_add(write_count);
-                            write_start = write_end;
-                        }
-
-                        pos = run_end;
-                    }
-
                     let mut next_rel = record_rel;
                     ring.advance(&mut next_rel);
-                    return ReplayScan::Applied {
-                        next_rel,
-                        next_seq: expect_seq.wrapping_add(1),
+                    return ScanStep::Committed {
+                        tx: ScannedTransaction {
+                            tid: expect_seq,
+                            next_rel,
+                            payloads,
+                        },
+                        revoked,
                         records,
-                        payloads: payloads.len(),
-                        applied_payloads,
-                        journal_read_ops,
-                        home_write_ops,
                     };
                 }
                 JBD2_BLOCKTYPE_REVOKE => {
-                    let blocks = match self.parse_revoke_blocks(&record_buf, expect_seq) {
-                        Some(blocks) => blocks,
-                        None => {
-                            return ReplayScan::Incomplete {
-                                restart_rel: start_rel,
-                                records,
-                            };
-                        }
+                    let Some(blocks) = self.parse_revoke_blocks(&record_buf, expect_seq) else {
+                        return ScanStep::CleanEnd { records };
                     };
-                    revoked_blocks.extend(blocks);
+                    if revoked.try_reserve(blocks.len()).is_err() {
+                        return ScanStep::IoError { records };
+                    }
+                    revoked.extend(blocks);
                 }
                 _ => {
-                    return ReplayScan::CleanEnd { records };
+                    return ScanStep::CleanEnd { records };
                 }
             }
 
             ring.advance(&mut record_rel);
         }
 
-        ReplayScan::Incomplete {
-            restart_rel: start_rel,
-            records,
+        ScanStep::CleanEnd { records }
+    }
+
+    /// Pass 2: 将已提交事务中未被后续 revoke 撤销的载荷校验后写回 home 块。
+    fn apply_transaction<B: BlockDevice>(
+        &self,
+        block_dev: &mut B,
+        ring: &ReplayRing<'_>,
+        tx: &ScannedTransaction,
+        revoke_map: &BTreeMap<AbsoluteBN, u32>,
+    ) -> Option<(usize, usize, usize)> {
+        let use_v3 = self.use_csum_v3();
+        let mut committed: Vec<(usize, ReplayPayload, AbsoluteBN)> = Vec::new();
+        for (idx, payload) in tx.payloads.iter().copied().enumerate() {
+            let phys = payload.tag.block;
+            if revoke_map
+                .get(&phys)
+                .is_some_and(|&rev_tid| seq_le(tx.tid, rev_tid))
+            {
+                debug!(
+                    "[JBD2 replay] tid={} skip revoked meta_idx={} phys_block={}",
+                    tx.tid, idx, phys
+                );
+                continue;
+            }
+            let meta_phys = ring.phys(payload.journal_rel).ok()?;
+            committed.try_reserve(1).ok()?;
+            committed.push((idx, payload, meta_phys));
         }
+
+        let mut applied_payloads = 0usize;
+        let mut journal_read_ops = 0usize;
+        let mut home_write_ops = 0usize;
+        let mut pos = 0usize;
+        while pos < committed.len() {
+            let run_start = pos;
+            let mut run_end = pos + 1;
+            const MAX_REPLAY_RUN_BLOCKS: usize = 16;
+            while run_end < committed.len()
+                && run_end - run_start < MAX_REPLAY_RUN_BLOCKS
+                && committed[run_end].2.raw() == committed[run_end - 1].2.raw().saturating_add(1)
+            {
+                run_end += 1;
+            }
+
+            let run_len = run_end - run_start;
+            let first_journal = committed[run_start].2;
+            let mut data = crate::error::try_vec_zeroed(run_len * BLOCK_SIZE).ok()?;
+            block_dev.read(&mut data, first_journal, run_len as u32).ok()?;
+            journal_read_ops = journal_read_ops.saturating_add(1);
+
+            if use_v3 {
+                for rel_idx in 0..run_len {
+                    let (_, payload, _) = committed[run_start + rel_idx];
+                    let off = rel_idx * BLOCK_SIZE;
+                    if !self.verify_payload_v3(
+                        tx.tid,
+                        &data[off..off + BLOCK_SIZE],
+                        payload.tag.checksum,
+                    ) {
+                        warn!(
+                            "[JBD2 replay] payload v3 checksum mismatch: tid={} block={}",
+                            tx.tid, payload.tag.block
+                        );
+                        return None;
+                    }
+                }
+            }
+
+            let mut write_start = 0usize;
+            while write_start < run_len {
+                let first = run_start + write_start;
+                let first_home = committed[first].1.tag.block;
+                let mut write_end = write_start + 1;
+                while write_end < run_len {
+                    let prev = run_start + write_end - 1;
+                    let next = run_start + write_end;
+                    let prev_home = committed[prev].1.tag.block.raw();
+                    let next_home = committed[next].1.tag.block.raw();
+                    if next_home != prev_home.saturating_add(1) {
+                        break;
+                    }
+                    write_end += 1;
+                }
+
+                for rel_idx in write_start..write_end {
+                    let (idx, payload, _) = committed[run_start + rel_idx];
+                    let off = rel_idx * BLOCK_SIZE;
+                    if (payload.tag.flags & u32::from(JOURNAL_ESCAPE)) != 0 {
+                        data[off..off + 4].copy_from_slice(&JBD2_MAGIC.to_be_bytes());
+                    }
+                    debug!(
+                        "[JBD2 replay] tid={} apply meta_idx={} phys_block={}",
+                        tx.tid, idx, payload.tag.block
+                    );
+                }
+
+                let off = write_start * BLOCK_SIZE;
+                let bytes = &data[off..write_end * BLOCK_SIZE];
+                let write_count = write_end - write_start;
+                block_dev.write(bytes, first_home, write_count as u32).ok()?;
+                home_write_ops = home_write_ops.saturating_add(1);
+                applied_payloads = applied_payloads.saturating_add(write_count);
+                write_start = write_end;
+            }
+
+            pos = run_end;
+        }
+
+        Some((applied_payloads, journal_read_ops, home_write_ops))
     }
 
     /// Replays committed transactions using the journal inode logical-block map.
@@ -857,18 +908,13 @@ impl JBD2DEVSYSTEM {
             return ReplayStatus::Complete;
         }
 
-        // If s_start points beyond the physical journal extent the on-disk
-        // journal superblock is inconsistent (e.g. corrupted by a crash that
-        // also mangled s_maxlen). There are no valid transactions to replay.
         if !journal_blocks.is_empty() && journal_rel as usize >= journal_blocks.len() {
             warn!(
-                "[JBD2] s_start={} >= journal_blocks.len()={}: journal superblock is \
-                 inconsistent, treating journal as clean",
+                "[JBD2] s_start={} >= journal_blocks.len()={}: invalid journal start",
                 journal_rel,
                 journal_blocks.len()
             );
-            self.jbd2_super_block.s_start = 0;
-            return ReplayStatus::Complete;
+            return ReplayStatus::Incomplete;
         }
 
         let maxlen = self.jbd2_super_block.s_maxlen;
@@ -878,7 +924,13 @@ impl JBD2DEVSYSTEM {
         let Some(ring) = ReplayRing::new(self, journal_blocks) else {
             return ReplayStatus::Incomplete;
         };
+        if journal_rel < ring.first_rel || journal_rel > ring.last_rel {
+            return ReplayStatus::Incomplete;
+        }
+
         let mut expect_seq = self.jbd2_super_block.s_sequence;
+        let ring_len = ring.last_rel - ring.first_rel + 1;
+        let mut remaining_budget = ring_len;
 
         debug!(
             "[JBD2 replay] begin: journal_sb_phys={} first_rel={} last_rel={} s_start(rel)={} \
@@ -886,86 +938,110 @@ impl JBD2DEVSYSTEM {
             self.start_block, ring.first_rel, ring.last_rel, journal_rel, maxlen, expect_seq,
         );
 
-        let mut total_transactions = 0usize;
+        // Pass 1: 收集所有已提交事务及其跨事务 revoke 表。
+        let mut scanned: Vec<ScannedTransaction> = Vec::new();
+        let mut revoke_map: BTreeMap<AbsoluteBN, u32> = BTreeMap::new();
         let mut total_records = 0u64;
+        let mut scan_failed = false;
+
+        while remaining_budget > 0 {
+            match self.scan_one_transaction(
+                block_dev,
+                &ring,
+                journal_rel,
+                expect_seq,
+                remaining_budget,
+            ) {
+                ScanStep::Committed {
+                    tx,
+                    revoked,
+                    records,
+                } => {
+                    total_records = total_records.saturating_add(u64::from(records));
+                    remaining_budget = remaining_budget.saturating_sub(records);
+                    for blk in revoked {
+                        revoke_map.insert(blk, tx.tid);
+                    }
+                    journal_rel = tx.next_rel;
+                    expect_seq = tx.tid.wrapping_add(1);
+                    if scanned.try_reserve(1).is_err() {
+                        scan_failed = true;
+                        break;
+                    }
+                    scanned.push(tx);
+                }
+                ScanStep::CleanEnd { records } => {
+                    total_records = total_records.saturating_add(u64::from(records));
+                    break;
+                }
+                ScanStep::IoError { records } => {
+                    total_records = total_records.saturating_add(u64::from(records));
+                    scan_failed = true;
+                    break;
+                }
+            }
+        }
+
+        if scan_failed {
+            return ReplayStatus::Incomplete;
+        }
+
+        // Pass 2: 按提交顺序应用全部非撤销块，并校验 v3 载荷校验和。
+        let mut total_transactions = 0usize;
         let mut total_payloads = 0usize;
         let mut total_applied_payloads = 0usize;
         let mut total_journal_read_ops = 0usize;
         let mut total_home_write_ops = 0usize;
 
-        let status = loop {
-            match self.replay_one_transaction(block_dev, &ring, journal_rel, expect_seq) {
-                ReplayScan::Applied {
-                    next_rel,
-                    next_seq,
-                    records,
-                    payloads,
-                    applied_payloads,
-                    journal_read_ops,
-                    home_write_ops,
-                } => {
-                    total_transactions = total_transactions.saturating_add(1);
-                    total_records = total_records.saturating_add(u64::from(records));
-                    total_payloads = total_payloads.saturating_add(payloads);
-                    total_applied_payloads =
-                        total_applied_payloads.saturating_add(applied_payloads);
-                    total_journal_read_ops =
-                        total_journal_read_ops.saturating_add(journal_read_ops);
-                    total_home_write_ops = total_home_write_ops.saturating_add(home_write_ops);
-                    journal_rel = next_rel;
-                    expect_seq = next_seq;
-                    self.jbd2_super_block.s_start = journal_rel;
-                    self.jbd2_super_block.s_sequence = expect_seq;
-                    self.sequence = expect_seq;
-                    debug!(
-                        "[JBD2 replay] transaction applied: new_sequence={} new_s_start(rel)={}",
-                        self.jbd2_super_block.s_sequence, self.jbd2_super_block.s_start
-                    );
-                }
-                ReplayScan::CleanEnd { records } => {
-                    total_records = total_records.saturating_add(u64::from(records));
-                    self.jbd2_super_block.s_start = 0;
-                    self.jbd2_super_block.s_sequence = expect_seq;
-                    self.sequence = expect_seq;
-                    break ReplayStatus::Complete;
-                }
-                ReplayScan::Incomplete {
-                    restart_rel,
-                    records,
-                } => {
-                    total_records = total_records.saturating_add(u64::from(records));
-                    self.jbd2_super_block.s_start = restart_rel;
-                    self.jbd2_super_block.s_sequence = expect_seq;
-                    self.sequence = expect_seq;
-                    break ReplayStatus::Incomplete;
-                }
-            }
-        };
+        for tx in &scanned {
+            let Some((applied, reads, writes)) =
+                self.apply_transaction(block_dev, &ring, tx, &revoke_map)
+            else {
+                return ReplayStatus::Incomplete;
+            };
+            total_transactions = total_transactions.saturating_add(1);
+            total_payloads = total_payloads.saturating_add(tx.payloads.len());
+            total_applied_payloads = total_applied_payloads.saturating_add(applied);
+            total_journal_read_ops = total_journal_read_ops.saturating_add(reads);
+            total_home_write_ops = total_home_write_ops.saturating_add(writes);
+            self.jbd2_super_block.s_start = tx.next_rel;
+            self.jbd2_super_block.s_sequence = tx.tid.wrapping_add(1);
+            self.sequence = self.jbd2_super_block.s_sequence;
+        }
 
+        if block_dev.flush().is_err() {
+            return ReplayStatus::Incomplete;
+        }
+
+        self.jbd2_super_block.s_start = 0;
+        self.jbd2_super_block.s_sequence = expect_seq;
+        self.sequence = expect_seq;
         self.head = 0;
 
-        // Write back the updated journal superblock without disturbing the rest
-        // of the containing block.
         let sb_block = self
             .journal_phys_block(journal_blocks, 0)
             .unwrap_or(self.start_block);
-        if sb_block.raw() != 0 {
-            debug!(
-                "[JBD2 replay] write journal superblock to block={} (sequence={} s_start={})",
-                sb_block, self.jbd2_super_block.s_sequence, self.jbd2_super_block.s_start
-            );
-            if self
+        if sb_block.raw() != 0
+            && (self
                 .write_journal_superblock_with_mapping(block_dev, journal_blocks)
                 .is_err()
-                || block_dev.flush().is_err()
-            {
-                return ReplayStatus::Incomplete;
-            }
+                || block_dev.flush().is_err())
+        {
+            return ReplayStatus::Incomplete;
+        }
+
+        if total_transactions > 0 {
+            info!(
+                "[JBD2 replay] recovered {} transaction(s), applied {}/{} blocks (next_seq={})",
+                total_transactions,
+                total_applied_payloads,
+                total_payloads,
+                self.jbd2_super_block.s_sequence
+            );
         }
         debug!(
-            "[JBD2 replay] end: status={status:?} transactions={} records={} payloads={} \
-             applied_payloads={} journal_read_ops={} home_write_ops={} final_sequence={} \
-             final_s_start={}",
+            "[JBD2 replay] end: transactions={} records={} payloads={} applied_payloads={} \
+             journal_read_ops={} home_write_ops={} final_sequence={} final_s_start={}",
             total_transactions,
             total_records,
             total_payloads,
@@ -976,7 +1052,7 @@ impl JBD2DEVSYSTEM {
             self.jbd2_super_block.s_start
         );
 
-        status
+        ReplayStatus::Complete
     }
 }
 

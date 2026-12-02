@@ -63,3 +63,6 @@ Cargo 清单移除了随上游测试程序提供的目标。内核默认启用�
   1. 目录完整性：`loopfile.rs` 线性目录扫描与 `dir/read.rs`（`getdents64`）在目录块校验和失败时统一返回 `EUCLEAN` 而非继续解析；`entries/iterator.rs` 校验 `rec_len` 4 字节对齐且不小于 `8 + name_len`；
   2. 消除用户可达路径的 `unwrap`/`expect`/`unreachable!`：`dir/mkdir.rs`、`extents_tree/insert.rs`、`jbd2/jbd2.rs` 与 `jbd2/jbdstruct.rs` 改用受控错误返回与边界安全解码；
   3. 统一可失败堆分配：`error/mod.rs` 提供 `try_vec_zeroed`/`try_vec_with_capacity`，收口 `cache/{data_block,bitmap,inode_table}.rs`、`blockdev/traits.rs`、`file/io.rs`、`api/io.rs`、`ext4/alloc.rs`、`extents_tree/parse.rs`、`hashtree/parse.rs` 及 `jbd2/jbd2.rs` 重放连续块缓冲（上限 16 块）的不可失败分配。
+- JBD2 日志自动恢复与两阶段重放（`fs/jbd2-recovery`）：
+  1. `jbd2/jbd2.rs` 改为两阶段恢复（Pass 1 顺序扫描完整已提交事务并汇总跨事务 `revoke_map`，遇到未落盘 commit 块或 v3 校验不匹配时安全截断于上一已提交事务边界；Pass 2 按 `seq_le` 跳过被后续事务撤销的块，逐块校验 v3 tag crc32c 后恢复 `JOURNAL_ESCAPE` 并写回 home 块、刷盘并清零 `s_start`）；
+  2. `ext4/mount.rs` 在重放与干净挂载路径统一校验 journal 超级块结构、crc32c 校验和及特性白名单，重放完成后重新加载元数据并重新持久化当前可写挂载会话的 `EXT4_FEATURE_INCOMPAT_RECOVER` 标志；只读降级路径放行 `INCOMPAT_RECOVER`（不重放）。

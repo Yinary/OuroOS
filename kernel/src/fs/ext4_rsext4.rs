@@ -14,6 +14,19 @@ use rsext4::{
 
 static ROOT: DebugMutex<Option<Volume>> = DebugMutex::new("ROOT", None);
 const WRITABLE: bool = !cfg!(feature = "rsext4-readonly");
+/// 运行期根卷可写状态：允许在脏卷/日志恢复失败时降级为只读挂载。
+static ROOT_WRITABLE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(WRITABLE);
+
+#[inline]
+fn is_writable() -> bool {
+    WRITABLE && ROOT_WRITABLE.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// 查询当前已挂载根卷是否处于只读模式（含编译期只读或恢复失败降级只读）。
+pub(super) fn is_readonly() -> bool {
+    !is_writable()
+}
 
 struct Partition {
     /// 所在块设备号（drivers 的 DISKS 下标）
@@ -21,6 +34,7 @@ struct Partition {
     start: usize,
     len: usize,
     time_base: i64,
+    readonly: bool,
 }
 
 const DCACHE_SLOTS: usize = 256;
@@ -121,7 +135,7 @@ impl BlockDevice for Partition {
     }
 
     fn write(&mut self, data: &[u8], block: AbsoluteBN, count: u32) -> Ext4Result<()> {
-        if !WRITABLE {
+        if self.readonly || !WRITABLE {
             return Err(Ext4Error::read_only());
         }
         let range = self.range(block, count)?;
@@ -130,7 +144,7 @@ impl BlockDevice for Partition {
     }
 
     fn flush(&mut self) -> Ext4Result<()> {
-        if WRITABLE {
+        if !self.readonly && WRITABLE {
             drivers::flush(self.disk).map_err(|_| Ext4Error::io())?;
         }
         Ok(())
@@ -149,7 +163,7 @@ impl BlockDevice for Partition {
         BLOCK_SIZE as u32
     }
     fn is_readonly(&self) -> bool {
-        !WRITABLE
+        self.readonly || !WRITABLE
     }
     fn current_time(&self) -> Ext4Result<Ext4Timestamp> {
         let now = crate::time::realtime();
@@ -236,13 +250,51 @@ fn try_mount(id: usize, start: usize, len: usize) -> Result<(), Errno> {
         return Err(Errno::Invalid);
     }
     let u32at = |n: usize| u32::from_le_bytes([sb[n], sb[n + 1], sb[n + 2], sb[n + 3]]);
-    let journal = WRITABLE && u32at(92) & Ext4Superblock::EXT4_FEATURE_COMPAT_HAS_JOURNAL != 0;
-    if WRITABLE {
+    let has_journal = u32at(92) & Ext4Superblock::EXT4_FEATURE_COMPAT_HAS_JOURNAL != 0;
+    let time_base = i64::from(u32at(48));
+
+    let try_open = |readonly: bool, use_journal: bool, replay: bool| -> Result<Volume, Errno> {
+        let partition = Partition {
+            disk: id,
+            start,
+            len,
+            time_base,
+            readonly,
+        };
+        let mut device = Jbd2Dev::initial_jbd2dev(0, BlockCache::new(partition), use_journal);
+        let options = MountOptions {
+            readonly,
+            replay_journal: replay,
+        };
+        let mut fs = rsext4::mount_with_options(&mut device, options).map_err(error)?;
+        if !fs.get_root(&mut device).map_err(error)?.is_dir() {
+            return Err(Errno::Invalid);
+        }
+        let mut dcache = Vec::new();
+        dcache
+            .try_reserve_exact(DCACHE_SLOTS)
+            .map_err(|_| Errno::NoMem)?;
+        dcache.resize_with(DCACHE_SLOTS, || None);
+        Ok(Volume {
+            fs,
+            device,
+            opens: Vec::new(),
+            dcache,
+            failed: false,
+        })
+    };
+
+    let mut rw_admissible = WRITABLE;
+    let mut rw_reason: Option<&'static str> = None;
+    if rw_admissible {
         use Ext4Superblock as Sb;
-        let supported_incompat = Sb::EXT4_FEATURE_INCOMPAT_FILETYPE
+        let mut supported_incompat = Sb::EXT4_FEATURE_INCOMPAT_FILETYPE
             | Sb::EXT4_FEATURE_INCOMPAT_EXTENTS
             | Sb::EXT4_FEATURE_INCOMPAT_64BIT
             | Sb::EXT4_FEATURE_INCOMPAT_FLEX_BG;
+        if has_journal {
+            supported_incompat |= Sb::EXT4_FEATURE_INCOMPAT_RECOVER;
+        }
         let supported_ro = Sb::EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER
             | Sb::EXT4_FEATURE_RO_COMPAT_LARGE_FILE
             | Sb::EXT4_FEATURE_RO_COMPAT_HUGE_FILE
@@ -250,43 +302,45 @@ fn try_mount(id: usize, start: usize, len: usize) -> Result<(), Errno> {
             | Sb::EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE
             | Sb::EXT4_FEATURE_RO_COMPAT_METADATA_CSUM;
         let state = u16::from_le_bytes([sb[58], sb[59]]);
-        if u32at(96) & !supported_incompat != 0
-            || u32at(100) & !supported_ro != 0
-            || state != Sb::EXT4_VALID_FS
-            || (journal && (u32at(224) != 8 || u32at(228) != 0 || blocks > u64::from(u32::MAX) + 1))
+        let has_error = state & Sb::EXT4_ERROR_FS != 0;
+        let is_clean = state & Sb::EXT4_VALID_FS != 0;
+        if u32at(96) & !supported_incompat != 0 || u32at(100) & !supported_ro != 0 {
+            rw_admissible = false;
+            rw_reason = Some("unsupported rw features");
+        } else if has_error {
+            rw_admissible = false;
+            rw_reason = Some("EXT4_ERROR_FS set");
+        } else if !is_clean && !has_journal {
+            rw_admissible = false;
+            rw_reason = Some("unclean non-journaled volume");
+        } else if has_journal
+            && (u32at(224) != 8 || u32at(228) != 0 || blocks > u64::from(u32::MAX) + 1)
         {
-            return Err(Errno::NotSupported);
+            rw_admissible = false;
+            rw_reason = Some("unsupported journal geometry");
         }
     }
-    // 当前无 RTC，从卷上次写入时间起算。
-    let partition = Partition {
-        disk: id,
-        start,
-        len,
-        time_base: i64::from(u32at(48)),
+
+    let (volume, mounted_writable) = if rw_admissible {
+        match try_open(false, has_journal, has_journal) {
+            Ok(v) => (v, true),
+            Err(err) => {
+                log::warn!(
+                    "EXT4 writable mount/journal recovery failed ({err:?}); falling back to read-only"
+                );
+                (try_open(true, false, false)?, false)
+            }
+        }
+    } else {
+        if let Some(reason) = rw_reason {
+            log::warn!("EXT4 writable mount skipped ({reason}); mounting read-only");
+        }
+        (try_open(true, false, false)?, false)
     };
-    let mut device = Jbd2Dev::initial_jbd2dev(0, BlockCache::new(partition), journal);
-    let options = MountOptions {
-        readonly: !WRITABLE,
-        replay_journal: false,
-    };
-    let mut fs = rsext4::mount_with_options(&mut device, options).map_err(error)?;
-    if !fs.get_root(&mut device).map_err(error)?.is_dir() {
-        return Err(Errno::Invalid);
-    }
-    let mut dcache = Vec::new();
-    dcache
-        .try_reserve_exact(DCACHE_SLOTS)
-        .map_err(|_| Errno::NoMem)?;
-    dcache.resize_with(DCACHE_SLOTS, || None);
-    *ROOT.lock() = Some(Volume {
-        fs,
-        device,
-        opens: Vec::new(),
-        dcache,
-        failed: false,
-    });
-    log::info!("EXT4 root mounted (rsext4, writable={WRITABLE})");
+
+    ROOT_WRITABLE.store(mounted_writable, core::sync::atomic::Ordering::Release);
+    *ROOT.lock() = Some(volume);
+    log::info!("EXT4 root mounted (rsext4, writable={mounted_writable})");
     Ok(())
 }
 
@@ -427,7 +481,7 @@ pub(super) fn metadata(ino: u32) -> Result<super::Metadata, Errno> {
 
 /// 更新 inode 时间，保留后端的时间编码、校验和与日志写回流程。
 pub(super) fn update_times(ino: u32, times: [super::TimeUpdate; 2]) -> Result<(), Errno> {
-    if !WRITABLE {
+    if !is_writable() {
         return Err(Errno::ReadOnly);
     }
     access(|v| {
@@ -464,7 +518,7 @@ pub(super) fn update_times(ino: u32, times: [super::TimeUpdate; 2]) -> Result<()
 
 /// 按 inode 更新属主和属组，写入只读卷时返回 EROFS。
 pub(super) fn set_owner(ino: u32, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
-    if !WRITABLE {
+    if !is_writable() {
         return Err(Errno::ReadOnly);
     }
     access(|v| {
@@ -494,7 +548,7 @@ pub(super) fn filesystem_stats() -> Result<super::FileSystemStats, Errno> {
             files: stats.total_inodes as u64,
             free_files: stats.free_inodes as u64,
             id: u64::from_le_bytes([u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]]),
-            flags: 0x20 | u64::from(!WRITABLE),
+            flags: 0x20 | u64::from(!is_writable()),
         })
     })
 }
@@ -565,7 +619,7 @@ pub(super) fn create_with_owner(
     mode: u16,
     owner: (u32, u32),
 ) -> Result<u32, Errno> {
-    if !WRITABLE {
+    if !is_writable() {
         return Err(Errno::ReadOnly);
     }
     if mode & 0xf000 == 0x4000 {
@@ -599,7 +653,7 @@ pub(super) fn create_node(
     rdev: u64,
     owner: (u32, u32),
 ) -> Result<u32, Errno> {
-    if !WRITABLE {
+    if !is_writable() {
         return Err(Errno::ReadOnly);
     }
     access(|v| {
@@ -629,7 +683,7 @@ pub(super) fn create_fifo(
     mode: u16,
     owner: (u32, u32),
 ) -> Result<(), Errno> {
-    if !WRITABLE {
+    if !is_writable() {
         return Err(Errno::ReadOnly);
     }
     access(|v| {
@@ -724,7 +778,7 @@ pub(super) fn write_raw_with_old_size(
     offset: usize,
     data: &[u8],
 ) -> Result<(usize, u64), Errno> {
-    if !WRITABLE {
+    if !is_writable() {
         return Err(Errno::ReadOnly);
     }
     offset.checked_add(data.len()).ok_or(Errno::Invalid)?;
@@ -743,7 +797,7 @@ pub(super) fn write_raw_with_old_size(
 
 /// 按 inode 调整普通文件长度，I/O 或结构错误后停止访问卷。
 pub(super) fn truncate(ino: u32, length: u64) -> Result<(), Errno> {
-    if !WRITABLE {
+    if !is_writable() {
         return Err(Errno::ReadOnly);
     }
     access(|v| {
@@ -771,6 +825,9 @@ fn regular_inode(v: &mut Volume, ino: u32) -> Ext4Result<InodeNumber> {
 /// 同步 Ext4 缓存和分区设备。
 #[cfg(not(feature = "rsext4-readonly"))]
 pub(super) fn sync() -> Result<(), Errno> {
+    if !is_writable() {
+        return Ok(());
+    }
     access(|v| v.fs.sync_filesystem(&mut v.device))
 }
 
@@ -783,7 +840,9 @@ pub(super) fn unmount() -> Result<(), Errno> {
         if !v.opens.is_empty() {
             return Err(Errno::Busy);
         }
-        v.fs.umount(&mut v.device).map_err(error)?;
+        if is_writable() {
+            v.fs.umount(&mut v.device).map_err(error)?;
+        }
         *root = None;
     }
     Ok(())
@@ -791,7 +850,7 @@ pub(super) fn unmount() -> Result<(), Errno> {
 
 /// chmod(2) 底层：按 inode 身份更新权限位（保留类型位），经日志事务提交。
 pub fn chmod_by_ino(ino: u32, mode: u16) -> Result<(), Errno> {
-    if !WRITABLE {
+    if !is_writable() {
         return Err(Errno::ReadOnly);
     }
     access(|v| {
@@ -806,7 +865,7 @@ pub fn chmod_by_ino(ino: u32, mode: u16) -> Result<(), Errno> {
 
 /// 从父目录移除空目录，最后一个引用释放后回收 inode。
 pub(super) fn rmdir(parent: u32, ino: u32, name: &str) -> Result<(), Errno> {
-    if !WRITABLE {
+    if !is_writable() {
         return Err(Errno::ReadOnly);
     }
     access(|v| {
@@ -838,7 +897,7 @@ pub(super) fn symlink(
     uid: u32,
     gid: u32,
 ) -> Result<(), Errno> {
-    if !WRITABLE {
+    if !is_writable() {
         return Err(Errno::ReadOnly);
     }
     access(|v| {
@@ -863,7 +922,7 @@ pub(super) fn symlink(
 
 /// 在父目录中添加指向已有 inode 的名称。
 pub(super) fn link(ino: u32, parent: u32, name: &str) -> Result<(), Errno> {
-    if !WRITABLE {
+    if !is_writable() {
         return Err(Errno::ReadOnly);
     }
     access(|v| {
@@ -886,7 +945,7 @@ pub(super) fn link(ino: u32, parent: u32, name: &str) -> Result<(), Errno> {
 
 /// 移除非目录 inode 的名称，无链接和打开引用时回收，返回是否已当场回收。
 pub(super) fn unlink(parent: u32, ino: u32, name: &str) -> Result<bool, Errno> {
-    if !WRITABLE {
+    if !is_writable() {
         return Err(Errno::ReadOnly);
     }
     access(|v| {
@@ -921,7 +980,7 @@ pub(super) fn rename(
     target: &str,
     no_replace: bool,
 ) -> Result<Option<u32>, Errno> {
-    if !WRITABLE {
+    if !is_writable() {
         return Err(Errno::ReadOnly);
     }
     access(|v| {
@@ -961,7 +1020,7 @@ fn reclaim_unlinked(v: &mut Volume, ino: u32) -> Ext4Result<()> {
 
 /// 持有打开文件或共享映射的 inode 引用。
 pub(super) fn retain(ino: u32) -> Result<(), Errno> {
-    if !WRITABLE {
+    if !is_writable() {
         return Ok(());
     }
     let mut root = ROOT.lock();
@@ -978,7 +1037,7 @@ pub(super) fn retain(ino: u32) -> Result<(), Errno> {
 
 /// 释放引用，最后一个引用关闭时检查 inode 是否可回收；返回是否回收了已断链 inode。
 pub(super) fn release(ino: u32) -> bool {
-    if !WRITABLE {
+    if !is_writable() {
         return false;
     }
     let mut root = ROOT.lock();
