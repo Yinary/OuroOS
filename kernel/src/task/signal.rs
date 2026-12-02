@@ -16,6 +16,10 @@ pub type SignalSet = u64;
 pub const SIG_DFL: usize = 0;
 /// 忽略处置。
 pub const SIG_IGN: usize = 1;
+/// SIGHUP：终端挂断或孤儿进程组通知信号。
+pub const SIGHUP: u8 = 1;
+/// signalfd 专用定向唤醒键（高位标签 `1 << 60`，避免信号入队广播惊群无关管道/多路复用等待者）。
+pub const SIGNALFD_WAKE_ID: u64 = 1u64 << 60;
 
 /// SIGILL：非法指令。
 pub const SIGILL: u8 = 4;
@@ -411,7 +415,7 @@ impl SignalGroup {
         }
         self.try_queue(sig, slot)?;
         super::sched::request_signal_wake();
-        super::sched::request_pipe_wake();
+        super::sched::request_pipe_id_wake(SIGNALFD_WAKE_ID);
         Ok(())
     }
 
@@ -855,7 +859,7 @@ pub fn try_generate_thread(
     }
     thread.try_queue(sig, slot)?;
     super::sched::request_signal_wake();
-    super::sched::request_pipe_wake();
+    super::sched::request_pipe_id_wake(SIGNALFD_WAKE_ID);
     Ok(())
 }
 

@@ -148,6 +148,11 @@ pub struct PosixMQueue {
 }
 
 impl PosixMQueue {
+    /// 返回该消息队列的定向唤醒对象 ID（供 poll/select/epoll 精确订阅）。
+    pub fn poll_id(&self) -> u64 {
+        self.poll_id
+    }
+
     /// poll/epoll 就绪事件计算：非空可读，未满可写。
     pub fn poll_events(&self, requested: u16) -> u16 {
         let mut ev = 0u16;

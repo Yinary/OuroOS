@@ -398,7 +398,14 @@ fn wait_with_timeout(
         *sleep_deadline = None;
         NetFlow::Done(Err(Errno::Again))
     } else {
-        NetFlow::Wait(WaitReason::PollUntil(deadline))
+        let watch = wake_id.map_or(
+            crate::task::PollWatch::wildcard(),
+            crate::task::PollWatch::single,
+        );
+        NetFlow::Wait(WaitReason::Poll {
+            watch,
+            deadline: Some(deadline),
+        })
     }
 }
 
@@ -1067,7 +1074,10 @@ fn do_recvmmsg(
                         *sleep_deadline = None;
                         return NetFlow::Done(Ok(0));
                     }
-                    return NetFlow::Wait(WaitReason::PollUntil(dl));
+                    return NetFlow::Wait(WaitReason::Poll {
+                        watch: crate::task::PollWatch::single(id.wake_id()),
+                        deadline: Some(dl),
+                    });
                 }
                 return wait_with_timeout(Some(id.wake_id()), net::rcv_timeout(id), sleep_deadline);
             }

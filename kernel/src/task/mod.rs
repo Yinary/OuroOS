@@ -31,7 +31,7 @@ use signal::{
 
 pub use futex::{futex_call, FutexStep};
 pub use sched::yield_now;
-pub use task::{Pid, WaitReason};
+pub use task::{Pid, PollWatch, WaitReason};
 pub use user_task::{spawn_user, SpawnError};
 
 /// 一次任务终止的完整记录。
@@ -222,6 +222,11 @@ impl PidFdState {
     /// 返回该进程句柄绑定的进程号。
     pub fn pid(&self) -> Pid {
         self.pid
+    }
+
+    /// 返回该 pidfd 对应的定向唤醒键（高位标签 `1 << 61`，避免广播惊群）。
+    pub fn wake_id(&self) -> u64 {
+        (1u64 << 61) | (self.pid as u64)
     }
 
     /// 返回绑定进程是否已退出。
@@ -512,10 +517,11 @@ pub(super) fn deliver_jobctl_side_effects(reg: &mut Registry, group_index: usize
             reg.records[group_index].jobctl.stop_pending = false;
             reg.records[group_index].jobctl.cont_pending = true;
             let parent_pid = reg.records[group_index].parent;
+            let parent_tgid = reg.thread(parent_pid).map_or(parent_pid, |t| t.tgid);
             proc_table_set_state(tgid, b'R');
             notify_parent_jobctl(reg, tgid, parent_pid, CLD_CONTINUED, SIGCONT);
             sched::request_stopped_wake();
-            sched::request_children_wake();
+            sched::request_child_wake_for(parent_tgid);
         }
     } else if STOP_SIGNALS_MASK.has(sig) {
         let cont_mask = 1u64 << (SIGCONT - 1);
@@ -547,11 +553,78 @@ pub(super) fn mark_group_stopped(reg: &mut Registry, pid: Pid, sig: u8) -> bool 
         reg.records[idx].jobctl.stop_sig = sig;
         reg.records[idx].jobctl.stop_pending = true;
         reg.records[idx].jobctl.cont_pending = false;
+        let parent_tgid = reg.thread(parent_pid).map_or(parent_pid, |t| t.tgid);
         proc_table_set_state(tgid, b'T');
         notify_parent_jobctl(reg, tgid, parent_pid, CLD_STOPPED, sig);
-        sched::request_children_wake();
+        sched::request_child_wake_for(parent_tgid);
     }
     true
+}
+
+/// 判断进程组 `(pgid, sid)` 是否已成为孤儿进程组（POSIX.1-2008）：
+/// 当且仅当组内存在至少一个存活成员，且没有任何存活成员的存活父进程位于同会话的不同进程组。
+fn is_orphaned_pgrp(reg: &Registry, pgid: Pid, sid: Pid) -> bool {
+    let mut has_live_member = false;
+    for r in &reg.records {
+        if r.exit.is_some() || r.pgid != pgid || r.sid != sid {
+            continue;
+        }
+        has_live_member = true;
+        let parent_tgid = reg.thread(r.parent).map_or(r.parent, |t| t.tgid);
+        if let Some(p) = reg
+            .records
+            .iter()
+            .find(|p| p.pid == parent_tgid && p.exit.is_none())
+        {
+            if p.sid == sid && p.pgid != pgid {
+                return false;
+            }
+        }
+    }
+    has_live_member
+}
+
+/// 若进程组 `(pgid, sid)` 为孤儿进程组且组内存在处于作业控制停止态的成员，
+/// 按 POSIX 语义向组内全部存活成员依次发送 `SIGHUP` 与 `SIGCONT` 并唤醒。
+pub(super) fn check_orphaned_pgrp(reg: &mut Registry, pgid: Pid, sid: Pid) {
+    if pgid == 0 || sid == 0 || !is_orphaned_pgrp(reg, pgid, sid) {
+        return;
+    }
+    let has_stopped = reg
+        .records
+        .iter()
+        .any(|r| r.exit.is_none() && r.pgid == pgid && r.sid == sid && r.jobctl.stopped);
+    if !has_stopped {
+        return;
+    }
+    let mut woke_any = false;
+    let len = reg.records.len();
+    for idx in 0..len {
+        if reg.records[idx].exit.is_some()
+            || reg.records[idx].pgid != pgid
+            || reg.records[idx].sid != sid
+        {
+            continue;
+        }
+        let tgid = reg.records[idx].pid;
+        let blocked = reg
+            .threads
+            .iter()
+            .find(|t| t.tgid == tgid)
+            .map_or(0, |t| t.signal.blocked());
+        reg.records[idx]
+            .signal
+            .generate(signal::SIGHUP, SigInfoSlot::default(), blocked);
+        deliver_jobctl_side_effects(reg, idx, signal::SIGCONT);
+        reg.records[idx]
+            .signal
+            .generate(signal::SIGCONT, SigInfoSlot::default(), blocked);
+        woke_any = true;
+    }
+    if woke_any {
+        sched::request_signal_wake();
+        sched::request_stopped_wake();
+    }
 }
 
 /// 注册表本体。pid 0 保留（"无任务"标识）。
@@ -1493,7 +1566,7 @@ mod registry {
             rec.jobctl = JobControlState::default();
             if let Some(ref state) = rec.pidfd_state {
                 state.mark_exited();
-                sched::request_pipe_wake();
+                sched::request_pipe_id_wake(state.wake_id());
             }
             let had_itimer = rec.itimer_real.take().is_some()
                 || rec.itimer_virtual.take().is_some()
@@ -1515,6 +1588,8 @@ mod registry {
             let orphan = rec.parent == init;
             // 先复制出后续要用的字段，避免与 rec 借用重叠。
             let parent_pid = rec.parent;
+            let exiting_pgid = rec.pgid;
+            let exiting_sid = rec.sid;
             let exiting_total = rec.total_rusage();
             let chld_slot = SigInfoSlot {
                 code: match exit {
@@ -1571,6 +1646,12 @@ mod registry {
             if let Some(parent_tgid) = sync_parent {
                 proc_sync_stats_holding(&reg, parent_tgid);
             }
+            let notify_parent_tgid = if orphan {
+                init
+            } else {
+                reg.thread(parent_pid).map_or(parent_pid, |t| t.tgid)
+            };
+            sched::request_child_wake_for(notify_parent_tgid);
             // 向上寻找最近的存活 child_subreaper 祖先；找不到则过继 init。
             let mut reparent_to = init;
             let mut cursor = reg.thread(parent_pid).map_or(parent_pid, |t| t.tgid);
@@ -1643,13 +1724,28 @@ mod registry {
             maybe_shrink_vec(&mut reg.threads, 32);
             proc_table_remove_all(|p| removed.contains(&p));
             let mut adopted_zombie: Option<(Pid, ExitInfo)> = None;
+            let mut child_pgrps = [(0usize, 0usize); 16];
+            let mut child_pgrp_len = 0usize;
             for child in reg.records.iter_mut().filter(|r| r.parent == pid) {
+                if child.exit.is_none()
+                    && child_pgrp_len < child_pgrps.len()
+                    && !child_pgrps[..child_pgrp_len].contains(&(child.pgid, child.sid))
+                {
+                    child_pgrps[child_pgrp_len] = (child.pgid, child.sid);
+                    child_pgrp_len += 1;
+                }
                 child.parent = reparent_to;
                 if let Some(info) = child.exit {
                     adopted_zombie = Some((child.pid, info));
                 }
             }
             proc_table_reparent(pid, reparent_to);
+            check_orphaned_pgrp(&mut reg, exiting_pgid, exiting_sid);
+            for &(cpgid, csid) in &child_pgrps[..child_pgrp_len] {
+                if (cpgid, csid) != (exiting_pgid, exiting_sid) {
+                    check_orphaned_pgrp(&mut reg, cpgid, csid);
+                }
+            }
             if reparent_to != init {
                 if let Some((zpid, zexit)) = adopted_zombie {
                     let sub_blocked = reg
@@ -1682,7 +1778,7 @@ mod registry {
                             );
                         }
                     }
-                    sched::request_children_wake();
+                    sched::request_child_wake_for(reparent_to);
                 }
             }
             // 自检：父进程退出清理或过继全部孩子，孤儿退出清理自身。
