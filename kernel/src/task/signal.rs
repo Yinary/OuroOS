@@ -63,6 +63,8 @@ pub const SIGVTALRM: u8 = 26;
 pub const SIGPROF: u8 = 27;
 /// SIGWINCH：控制终端窗口尺寸变化。
 pub const SIGWINCH: u8 = 28;
+/// SIGIO：异步 I/O 就绪通知（O_ASYNC/F_SETOWN）。
+pub const SIGIO: u8 = 29;
 /// SIGSYS：非法系统调用（同步信号）。
 pub const SIGSYS: u8 = 31;
 /// SIGRTMIN：POSIX 实时信号起始编号（32..=64 按 FIFO 排队）。
@@ -259,6 +261,10 @@ pub struct SigInfoSlot {
     pub timer_id: i32,
     /// POSIX 定时器溢出次数（SI_TIMER 用）。
     pub overrun: i32,
+    /// 异步 I/O 事件掩码（`_sigpoll.si_band`，F_SETSIG 用）。
+    pub band: i64,
+    /// 异步 I/O 描述符提示（`_sigpoll.si_fd`，F_SETSIG 用）。
+    pub fd: Option<i32>,
     /// 硬件异常细节（force 投递填写）。
     pub fault: Option<UserFault>,
 }

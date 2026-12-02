@@ -160,6 +160,8 @@ pub fn user_task_entry() -> ! {
     let mut wait_uncompleted = false;
 
     loop {
+        // 排空系统调用期间入队的异步 I/O 通知（无锁投递 SIGIO/F_SETSIG，赶在本轮信号检查点前生效）。
+        crate::fs::fasync::drain_pending();
         // 一轮 = 激活页表 + 投递检查点 → 进用户态 → 消费一次逃逸。
         let kernel_start;
         let action = {
@@ -2259,6 +2261,7 @@ fn process_call(
                     _ => crate::syscall::net::NetFlow::Done(Err(Errno::NoProcess)),
                 }
             };
+            crate::fs::fasync::drain_pending();
             match flow {
                 crate::syscall::net::NetFlow::Done(res) => res,
                 crate::syscall::net::NetFlow::Wait(reason) => return ProcessResult::Wait(reason),
@@ -2371,6 +2374,7 @@ fn process_call(
                 };
                 f
             };
+            crate::fs::fasync::drain_pending();
             match flow {
                 crate::ipc::IpcFlow::Done(res) => {
                     *ipc_wait = None;
@@ -2535,6 +2539,7 @@ fn process_call(
                 };
                 f
             };
+            crate::fs::fasync::drain_pending();
             match flow {
                 crate::ipc::IpcFlow::Done(res) => {
                     *ipc_wait = None;

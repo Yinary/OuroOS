@@ -50,6 +50,10 @@ pub(super) fn fill_siginfo(out: &mut [u8], sig: u8, slot: &SigInfoSlot) {
             out[20..24].copy_from_slice(&slot.uid.to_ne_bytes());
             out[24..28].copy_from_slice(&slot.status.to_ne_bytes());
         }
+        c if (1..=6).contains(&c) && slot.fd.is_some() => {
+            out[16..24].copy_from_slice(&slot.band.to_ne_bytes());
+            out[24..28].copy_from_slice(&slot.fd.unwrap_or(-1).to_ne_bytes());
+        }
         c if c > 0 => {
             out[16..24].copy_from_slice(&slot.addr.to_ne_bytes());
         }
