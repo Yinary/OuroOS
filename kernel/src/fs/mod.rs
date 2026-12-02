@@ -1025,19 +1025,34 @@ pub(crate) fn link(source: &Metadata, parent: u32, name: &str) -> Result<(), Err
     Ok(())
 }
 
-/// 在同一挂载内改名；FAT 暂不支持，跨挂载返回 EXDEV。返回被当场回收的覆盖目标 inode。
+/// Linux `renameat2(2)` 标志位。
+pub(crate) const RENAME_NOREPLACE: u32 = 1;
+pub(crate) const RENAME_EXCHANGE: u32 = 2;
+pub(crate) const RENAME_WHITEOUT: u32 = 4;
+
+/// 在同一挂载内改名（支持普通移动、`RENAME_NOREPLACE`、`RENAME_EXCHANGE` 与 `RENAME_WHITEOUT`）；
+/// 跨挂载返回 EXDEV。返回被当场回收的覆盖目标 inode。
 pub(crate) fn rename(
     old: u32,
     name: &str,
     new: u32,
     target: &str,
-    no_replace: bool,
+    flags: u32,
+    owner: (u32, u32),
 ) -> Result<Option<u32>, Errno> {
     if metadata::metadata(old)?.dev != metadata::metadata(new)?.dev {
         return Err(Errno::CrossDevice);
     }
     if !vfs::is_ext4(old) || !vfs::is_ext4(new) {
         return Err(Errno::NotSupported);
+    }
+    if flags & RENAME_EXCHANGE != 0 {
+        ext4::rename_exchange(old, name, new, target)?;
+        return Ok(None);
+    }
+    let no_replace = flags & RENAME_NOREPLACE != 0;
+    if flags & RENAME_WHITEOUT != 0 {
+        return ext4::rename_whiteout(old, name, new, target, no_replace, owner);
     }
     ext4::rename(old, name, new, target, no_replace)
 }

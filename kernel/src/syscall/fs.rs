@@ -70,7 +70,7 @@ pub fn dispatch(
         sysnr::UTIMENSAT => utimensat(ctx, space, a, credentials),
         sysnr::TRUNCATE | sysnr::FTRUNCATE => truncate(nr, ctx, space, a),
         sysnr::FALLOCATE => fallocate_call(ctx, a),
-        sysnr::RENAMEAT | sysnr::RENAMEAT2 => renameat(nr, ctx, space, a),
+        sysnr::RENAMEAT | sysnr::RENAMEAT2 => renameat(nr, ctx, space, a, credentials),
         sysnr::GETCWD => {
             let cwd = ctx.cwd()?;
             if a[1] < cwd.len() + 1 {
@@ -1339,21 +1339,19 @@ fn linkat(
     Ok(0)
 }
 
-/// Linux renameat/renameat2：支持普通改名及 NOREPLACE；交换和 whiteout 暂不支持。
+/// Linux renameat/renameat2：支持普通改名、`RENAME_NOREPLACE`、`RENAME_EXCHANGE` 与 `RENAME_WHITEOUT`。
 fn renameat(
     nr: usize,
     ctx: &Context,
     space: &UserAddressSpace,
     a: [usize; 6],
+    credentials: &Credentials,
 ) -> Result<usize, Errno> {
     let flags = if nr == sysnr::RENAMEAT2 {
         a[4] as u32
     } else {
         0
     };
-    if flags & !1 != 0 {
-        return Err(Errno::Invalid);
-    }
     let old = user_string(space, a[1])?;
     let new = user_string(space, a[3])?;
     ctx.rename(
@@ -1361,7 +1359,8 @@ fn renameat(
         &old,
         a[2] as u32 as i32 as isize as usize,
         &new,
-        flags & 1 != 0,
+        flags,
+        credentials,
     )?;
     Ok(0)
 }

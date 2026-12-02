@@ -1019,6 +1019,79 @@ pub(super) fn rename(
     })
 }
 
+/// 原子交换同一 Ext4 卷内的两个目录项（`RENAME_EXCHANGE`）。
+pub(super) fn rename_exchange(old: u32, name: &str, new: u32, target: &str) -> Result<(), Errno> {
+    if !is_writable() {
+        return Err(Errno::ReadOnly);
+    }
+    access(|v| {
+        rsext4::file::exchange_entries(
+            &mut v.fs,
+            &mut v.device,
+            InodeNumber::new(old)?,
+            name,
+            InodeNumber::new(new)?,
+            target,
+        )
+        .inspect_err(|e| {
+            if matches!(e.code, rsext4::Errno::EIO | rsext4::Errno::EUCLEAN) {
+                v.failed = true;
+            }
+        })?;
+        v.invalidate_dcache();
+        Ok(())
+    })
+}
+
+/// 移动对象并在原位置放置 `(0, 0)` 字符设备 whiteout 节点（`RENAME_WHITEOUT`）。
+pub(super) fn rename_whiteout(
+    old: u32,
+    name: &str,
+    new: u32,
+    target: &str,
+    no_replace: bool,
+    owner: (u32, u32),
+) -> Result<Option<u32>, Errno> {
+    if !is_writable() {
+        return Err(Errno::ReadOnly);
+    }
+    access(|v| {
+        let old_ino = InodeNumber::new(old)?;
+        let new_ino = InodeNumber::new(new)?;
+        let replaced = rsext4::file::rename_entry(
+            &mut v.fs,
+            &mut v.device,
+            old_ino,
+            name,
+            new_ino,
+            target,
+            no_replace,
+        )
+        .inspect_err(|e| {
+            if matches!(e.code, rsext4::Errno::EIO | rsext4::Errno::EUCLEAN) {
+                v.failed = true;
+            }
+        })?;
+        rsext4::file::create_special_inode(
+            &mut v.device,
+            &mut v.fs,
+            old_ino,
+            name,
+            rsext4::disknode::Ext4Inode::S_IFCHR,
+            0,
+            owner,
+        )?;
+        v.invalidate_dcache();
+        if let Some(ino) = replaced {
+            if !v.opens.iter().any(|&(id, _)| id == ino.raw()) {
+                reclaim_unlinked(v, ino.raw())?;
+                return Ok(Some(ino.raw()));
+            }
+        }
+        Ok(None)
+    })
+}
+
 fn reclaim_unlinked(v: &mut Volume, ino: u32) -> Ext4Result<()> {
     let result =
         rsext4::file::reclaim_unlinked_inode(&mut v.fs, &mut v.device, InodeNumber::new(ino)?);

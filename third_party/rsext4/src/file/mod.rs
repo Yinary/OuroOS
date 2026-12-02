@@ -54,4 +54,6 @@ pub use link::{link, link_entry};
 pub use rename::{mv, rename};
 // OuroOS patch: 按 inode 更新目录项并延迟回收。
 pub use rename::reclaim_unlinked_inode as reclaim_rename_target;
-pub use rename::{reclaim_unlinked_inode, rename_entry, unlink_empty_directory};
+pub use rename::{
+    exchange_entries, reclaim_unlinked_inode, rename_entry, unlink_empty_directory,
+};

@@ -24,7 +24,7 @@ impl Undo {
         let mut blocks = Vec::new();
         let mut inodes = Vec::new();
         blocks
-            .try_reserve(3)
+            .try_reserve(4)
             .map_err(|_| Ext4Error::new(Errno::ENOMEM))?;
         inodes
             .try_reserve(4)
@@ -291,6 +291,145 @@ pub fn rename_entry<B: BlockDevice>(
             let entry = find_named_entry_in_parent(fs, dev, new, &parent, target.as_bytes())?;
             remove_named_entry_at(fs, dev, new, &parent, entry.phys, target.as_bytes())?;
         }
+    }
+    result
+}
+
+/// 原子交换两个目录项（Linux `RENAME_EXCHANGE`）：两者必须均存在，支持不同类型（如文件与目录互换）。
+pub fn exchange_entries<B: BlockDevice>(
+    fs: &mut Ext4FileSystem,
+    dev: &mut Jbd2Dev<B>,
+    old: InodeNumber,
+    name: &str,
+    new: InodeNumber,
+    target: &str,
+) -> Ext4Result<()> {
+    fs.directory_index = None;
+    if fs.readonly {
+        return Err(Ext4Error::read_only());
+    }
+    valid_name(name)?;
+    valid_name(target)?;
+    let old_inode = fs.get_inode_by_num(dev, old)?;
+    let new_inode = fs.get_inode_by_num(dev, new)?;
+    let source = find_named_entry_in_parent(fs, dev, old, &old_inode, name.as_bytes())?;
+    let destination = find_named_entry_in_parent(fs, dev, new, &new_inode, target.as_bytes())?;
+    if source.ino == fs.root_inode || destination.ino == fs.root_inode {
+        return Err(Ext4Error::busy());
+    }
+    if source.ino == destination.ino {
+        return Ok(());
+    }
+    let src = fs.get_inode_by_num(dev, source.ino)?;
+    let dst = fs.get_inode_by_num(dev, destination.ino)?;
+
+    let check_not_ancestor = |fs: &mut Ext4FileSystem,
+                              dev: &mut Jbd2Dev<B>,
+                              candidate_parent: InodeNumber,
+                              moving_dir: InodeNumber|
+     -> Ext4Result<()> {
+        let mut cursor = candidate_parent;
+        let mut visited = 0;
+        while cursor != fs.root_inode {
+            if cursor == moving_dir {
+                return Err(Ext4Error::invalid_input());
+            }
+            visited += 1;
+            if visited > fs.superblock.s_inodes_count {
+                return Err(Ext4Error::corrupted());
+            }
+            let dir = fs.get_inode_by_num(dev, cursor)?;
+            cursor = find_named_entry_in_parent(fs, dev, cursor, &dir, b"..")?.ino;
+        }
+        Ok(())
+    };
+
+    let (src_dotdot, dst_dotdot, old_links, new_links) = if old != new {
+        if src.is_dir() {
+            check_not_ancestor(fs, dev, new, source.ino)?;
+        }
+        if dst.is_dir() {
+            check_not_ancestor(fs, dev, old, destination.ino)?;
+        }
+        let s_dd = if src.is_dir() {
+            Some(find_named_entry_in_parent(fs, dev, source.ino, &src, b"..")?.phys)
+        } else {
+            None
+        };
+        let d_dd = if dst.is_dir() {
+            Some(find_named_entry_in_parent(fs, dev, destination.ino, &dst, b"..")?.phys)
+        } else {
+            None
+        };
+        let old_delta = i32::from(dst.is_dir()) - i32::from(src.is_dir());
+        let new_delta = i32::from(src.is_dir()) - i32::from(dst.is_dir());
+        let ol = i32::from(old_inode.i_links_count) + old_delta;
+        let nl = i32::from(new_inode.i_links_count) + new_delta;
+        if !(0..=u16::MAX as i32).contains(&ol) || !(0..=u16::MAX as i32).contains(&nl) {
+            return Err(Ext4Error::new(Errno::EMLINK));
+        }
+        (s_dd, d_dd, Some(ol as u16), Some(nl as u16))
+    } else {
+        (None, None, None, None)
+    };
+
+    let mut undo = Undo::new()?;
+    let result = (|| {
+        undo.block(fs, dev, source.phys)?;
+        undo.block(fs, dev, destination.phys)?;
+        if let Some(b) = src_dotdot {
+            undo.block(fs, dev, b)?;
+        }
+        if let Some(b) = dst_dotdot {
+            undo.block(fs, dev, b)?;
+        }
+        for ino in [old, new, source.ino, destination.ino] {
+            undo.inode(fs, dev, ino)?;
+        }
+        replace_entry(
+            fs,
+            dev,
+            old,
+            source.phys,
+            name,
+            destination.ino,
+            destination.file_type,
+        )?;
+        replace_entry(
+            fs,
+            dev,
+            new,
+            destination.phys,
+            target,
+            source.ino,
+            source.file_type,
+        )?;
+        if let Some(b) = src_dotdot {
+            replace_entry(fs, dev, source.ino, b, "..", new, 2)?;
+        }
+        if let Some(b) = dst_dotdot {
+            replace_entry(fs, dev, destination.ino, b, "..", old, 2)?;
+        }
+        if let Some(ol) = old_links {
+            if ol != old_inode.i_links_count {
+                fs.set_inode_links_count(dev, old, ol)?;
+            }
+        }
+        if let Some(nl) = new_links {
+            if nl != new_inode.i_links_count {
+                fs.set_inode_links_count(dev, new, nl)?;
+            }
+        }
+        fs.touch_inode_ctime_for_link_change(dev, source.ino)?;
+        fs.touch_inode_ctime_for_link_change(dev, destination.ino)?;
+        fs.touch_parent_dir_for_entry_change(dev, old)?;
+        if old != new {
+            fs.touch_parent_dir_for_entry_change(dev, new)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        undo.restore(fs, dev)?;
     }
     result
 }
