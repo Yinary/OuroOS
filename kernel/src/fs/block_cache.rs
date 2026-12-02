@@ -10,14 +10,18 @@ use rsext4::{bmalloc::AbsoluteBN, BlockDevice, Ext4Error, Ext4Result, Ext4Timest
 
 const _: () = assert!(BLOCK_SIZE == PAGE_SIZE);
 
-/// 单卷块缓存上限：4096 块 = 16 MiB（数据存放于物理页帧，不占内核堆）。
-const MAX_BLOCKS: usize = 4096;
+/// 单卷块缓存上限：16384 块 = 64 MiB（数据存放于物理页帧，不占内核堆）。
+const MAX_BLOCKS: usize = 16384;
+/// 物理内存紧张时仍保留的最小块缓存基线（512 块 = 2 MiB）。
+const MIN_BLOCKS: usize = 512;
+/// 扩增块缓存槽位前要求保留的空闲物理内存水位（32 MiB）。
+const BLOCK_CACHE_FREE_RESERVE_KIB: usize = 32 * 1024;
 /// 开放寻址哈希表桶数（2 倍负载余量，2 的幂便于位掩码取模）。
 const HASH_BUCKETS: usize = MAX_BLOCKS * 2;
 const HASH_MASK: usize = HASH_BUCKETS - 1;
 const EMPTY_SLOT: u16 = u16::MAX;
-/// `flush` 合并连续脏块写回时的单次最大批大小（16 块 = 64 KiB）。
-const FLUSH_RUN_MAX: usize = 16;
+/// `flush` 合并连续脏块写回时的单次最大批大小（64 块 = 256 KiB）。
+const FLUSH_RUN_MAX: usize = 64;
 
 /// 全系统块缓存当前持有的物理页帧总数（用于任务退出帧守恒自检与 `/proc/meminfo`）。
 static BLOCK_CACHE_FRAMES: AtomicUsize = AtomicUsize::new(0);
@@ -180,7 +184,10 @@ impl<B: BlockDevice> BlockCache<B> {
         if !self.enabled() {
             return Ok(None);
         }
-        if self.slots.len() < MAX_BLOCKS && self.slots.try_reserve(1).is_ok() {
+        let allow_grow = self.slots.len() < MAX_BLOCKS
+            && (self.slots.len() < MIN_BLOCKS
+                || crate::mm::frame::memory_snapshot().free_kib >= BLOCK_CACHE_FREE_RESERVE_KIB);
+        if allow_grow && self.slots.try_reserve(1).is_ok() {
             if let Ok(frame) = OwnedFrame::new() {
                 let slot_idx = self.slots.len();
                 self.slots.push(Slot {

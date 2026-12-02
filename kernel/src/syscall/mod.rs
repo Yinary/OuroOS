@@ -73,6 +73,7 @@ pub mod sysnr {
     pub const FALLOCATE: usize = 47;
     pub const CHDIR: usize = 49;
     pub const FCHDIR: usize = 50;
+    pub const CHROOT: usize = 51;
     pub const OPENAT: usize = 56;
     pub const CLOSE: usize = 57;
     pub const PIPE2: usize = 59;
@@ -103,6 +104,8 @@ pub mod sysnr {
     pub const TIMERFD_GETTIME: usize = 87;
     pub const UTIMENSAT: usize = 88;
     pub const UMASK: usize = 166;
+    pub const NAME_TO_HANDLE_AT: usize = 264;
+    pub const OPEN_BY_HANDLE_AT: usize = 265;
     pub const SYNCFS: usize = 267;
     pub const RENAMEAT2: usize = 276;
     pub const MEMFD_CREATE: usize = 279;
@@ -116,6 +119,10 @@ pub mod sysnr {
     pub const EPOLL_PWAIT2: usize = 441;
     // 进程
     pub const EXIT: usize = 93;
+    pub const UNSHARE: usize = 97;
+    pub const REBOOT: usize = 142;
+    pub const ADJTIMEX: usize = 171;
+    pub const CLOCK_ADJTIME: usize = 266;
     pub const EXIT_GROUP: usize = 94;
     pub const SYSINFO: usize = 179;
     pub const PSELECT6: usize = 72;
@@ -383,6 +390,11 @@ pub enum Errno {
     DeadLk,
     /// EBADMSG: 畸形载荷（如非法 X.509 DER 证书）。
     BadMsg,
+    /// EOVERFLOW: 数值或文件句柄缓冲区溢出。
+    Overflow,
+    /// ESTALE: 过期文件句柄（目标 inode 已失效）。
+    TxtBsy,
+    Stale,
     /// EDQUOT: 超出用户配额。
     DQuot,
     /// ECANCELED: 操作已被取消（如 timerfd TFD_TIMER_CANCEL_ON_SET）。
@@ -459,6 +471,9 @@ impl Errno {
             Self::InProgress => 115,
             Self::DeadLk => 35,
             Self::BadMsg => 74,
+            Self::Overflow => 75,
+            Self::TxtBsy => 26,
+            Self::Stale => 116,
             Self::DQuot => 122,
             Self::Canceled => 125,
             Self::NoKey => 126,
@@ -527,6 +542,9 @@ pub fn needs_unlocked_io(nr: usize) -> bool {
             | sysnr::FALLOCATE
             | sysnr::CHDIR
             | sysnr::FCHDIR
+            | sysnr::CHROOT
+            | sysnr::NAME_TO_HANDLE_AT
+            | sysnr::OPEN_BY_HANDLE_AT
             | sysnr::OPENAT
             | sysnr::OPENAT2
             | sysnr::MEMFD_CREATE
@@ -678,6 +696,7 @@ pub fn dispatch_unlocked(
                 a1,
                 nr != sysnr::MUNLOCK,
                 if nr == sysnr::MLOCK2 { a2 } else { 0 },
+                credentials.has_cap(crate::task::CAP_IPC_LOCK),
             ));
             Flow::Continue
         }
@@ -1029,6 +1048,10 @@ pub fn dispatch(
         | sysnr::SCHED_GETATTR
         | sysnr::SETPRIORITY
         | sysnr::GETPRIORITY
+        | sysnr::UNSHARE
+        | sysnr::REBOOT
+        | sysnr::ADJTIMEX
+        | sysnr::CLOCK_ADJTIME
         | sysnr::IOPRIO_SET
         | sysnr::IOPRIO_GET
         | sysnr::PERSONALITY
@@ -1099,9 +1122,20 @@ pub fn dispatch(
         }
         sysnr::SYSLOG => {
             // syslog(2)/klogctl 按 man 2 的 action 编码分发到 dmesg 环；
+            // 除 SIZE_BUFFER(10) 外均要求 CAP_SYSLOG 或 CAP_SYS_ADMIN。
+            if a0 != 10
+                && !credentials.has_cap(crate::task::CAP_SYSLOG)
+                && !credentials.has_cap(crate::task::CAP_SYS_ADMIN)
+            {
+                cx[TrapFrameArgs::RET] = to_abi(Err(Errno::Perm));
+                return Flow::Continue;
+            }
             // 0/1、6/7 无实际设备句柄，返回 0（串口直通）
             // 交付到用户缓冲的公共尾段；环分配失败转 ENOMEM
             let deliver = |t: Option<alloc::string::String>, n_limit: usize| {
+                if a1 == 0 || (n_limit as isize) < 0 {
+                    return Err(Errno::Invalid);
+                }
                 let t = t.ok_or(Errno::NoMem)?;
                 let n = n_limit.min(t.len());
                 user_access::copy_to_user(space, a1, t.as_bytes()[..n].as_ref())
@@ -1111,23 +1145,27 @@ pub fn dispatch(
             let ret = match a0 {
                 0 | 1 => Ok(0),
                 2 => {
-                    // READ：先交付成功再推进游标（交付失败游标不动，
-                    // 下次 READ 重取同一段）
-                    let Some((text, new_cursor)) = crate::dmesg::read_consume_peek(a2) else {
-                        return {
-                            cx[TrapFrameArgs::RET] = to_abi(Err(Errno::NoMem));
-                            Flow::Continue
+                    if a1 == 0 || (a2 as isize) < 0 {
+                        Err(Errno::Invalid)
+                    } else {
+                        // READ：先交付成功再推进游标（交付失败游标不动，
+                        // 下次 READ 重取同一段）
+                        let Some((text, new_cursor)) = crate::dmesg::read_consume_peek(a2) else {
+                            return {
+                                cx[TrapFrameArgs::RET] = to_abi(Err(Errno::NoMem));
+                                Flow::Continue
+                            };
                         };
-                    };
-                    let n = text.len().min(a2);
-                    let delivered =
-                        user_access::copy_to_user(space, a1, text.as_bytes()[..n].as_ref())
-                            .map(|_| n)
-                            .map_err(|_| Errno::Fault);
-                    if delivered.is_ok() {
-                        crate::dmesg::read_consume_commit(new_cursor);
+                        let n = text.len().min(a2);
+                        let delivered =
+                            user_access::copy_to_user(space, a1, text.as_bytes()[..n].as_ref())
+                                .map(|_| n)
+                                .map_err(|_| Errno::Fault);
+                        if delivered.is_ok() {
+                            crate::dmesg::read_consume_commit(new_cursor);
+                        }
+                        delivered
                     }
-                    delivered
                 }
                 3 => deliver(crate::dmesg::read_all(), a2),
                 4 => {

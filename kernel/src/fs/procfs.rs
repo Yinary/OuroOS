@@ -118,10 +118,18 @@ pub(super) const SYSVIPC_SHM: u32 = u32::MAX - 49;
 pub(super) const SYS_SHMMAX: u32 = u32::MAX - 50;
 pub(super) const SYS_SHMALL: u32 = u32::MAX - 51;
 pub(super) const SYS_SHMMNI: u32 = u32::MAX - 52;
+/// /proc/cmdline、/proc/sys/vm/overcommit_memory 与 /proc/sys/fs/lease-break-time。
+pub(super) const CMDLINE: u32 = u32::MAX - 53;
+pub(super) const SYS_VM_DIR: u32 = u32::MAX - 54;
+pub(super) const SYS_VM_OVERCOMMIT: u32 = u32::MAX - 55;
+pub(super) const SYS_FS_LEASE_BREAK: u32 = u32::MAX - 56;
+pub(super) const SYS_FS_PIPE_USER_PAGES_SOFT: u32 = u32::MAX - 57;
+pub(super) const SYS_KERNEL_PRINTK: u32 = u32::MAX - 58;
+pub(super) const SYS_KERNEL_THREADS_MAX: u32 = u32::MAX - 59;
 
 /// 判断 inode 是否属于虚拟节点区间（固定虚拟节点或 /proc/<pid> 派生节点）。
 pub(crate) fn is_virtual_ino(ino: u32) -> bool {
-    ino >= SYS_SHMMNI || pid_ino_parts(ino).is_some()
+    ino >= SYS_KERNEL_THREADS_MAX || pid_ino_parts(ino).is_some()
 }
 
 /// 返回虚拟节点对应的文件系统魔数（`/dev/*` 与 `/boot/*` 为 TMPFS_MAGIC，`/proc/*` 为 PROC_SUPER_MAGIC）。
@@ -244,6 +252,36 @@ pub(super) fn version() -> &'static str {
     "Linux version 6.1.0-OuroOS (ouroos@build) (rustc) #1 SMP\n"
 }
 
+/// /proc/cmdline 内容（内核启动命令行）。
+pub(super) fn cmdline() -> &'static str {
+    "console=ttyS0 root=/dev/vda rw\n"
+}
+
+/// /proc/sys/vm/overcommit_memory 内容（0 = 启发式过量提交）。
+pub(super) fn vm_overcommit_memory() -> &'static str {
+    "0\n"
+}
+
+/// /proc/sys/fs/lease-break-time 内容（默认 45 秒）。
+pub(super) fn fs_lease_break_time() -> &'static str {
+    "45\n"
+}
+
+/// /proc/sys/fs/pipe-user-pages-soft 内容（默认 16384 页）。
+pub(super) fn pipe_user_pages_soft() -> &'static str {
+    "16384\n"
+}
+
+/// /proc/sys/kernel/printk 内容（控制台/默认/最低/启动默认日志级别）。
+pub(super) fn kernel_printk() -> &'static str {
+    "4\t4\t1\t7\n"
+}
+
+/// /proc/sys/kernel/threads-max 内容。
+pub(super) fn kernel_threads_max() -> &'static str {
+    "4096\n"
+}
+
 /// 生成当前进程的 /proc/self/maps 快照（proc(5) 标准行格式，地址按 Linux %08lx 排版）。
 pub(crate) fn format_maps(
     space: &crate::mm::address_space::UserAddressSpace,
@@ -254,17 +292,14 @@ pub(crate) fn format_maps(
     out.try_reserve(areas.len().saturating_mul(64))
         .map_err(|_| Errno::NoMem)?;
     for area in areas {
-        let r = if area.flags.contains(F::R) { 'r' } else { '-' };
+        let r = if area.flags.contains(F::R) && !area.write_only {
+            'r'
+        } else {
+            '-'
+        };
         let w = if area.flags.contains(F::W) { 'w' } else { '-' };
         let x = if area.flags.contains(F::X) { 'x' } else { '-' };
-        let s = if matches!(
-            area.kind,
-            crate::mm::address_space::AreaKind::SharedAnonymous
-        ) {
-            's'
-        } else {
-            'p'
-        };
+        let s = if area.is_shared() { 's' } else { 'p' };
         let _ = writeln!(
             out,
             "{:08x}-{:08x} {}{}{}{} 00000000 00:00 0",
@@ -420,17 +455,44 @@ pub(super) fn pid_status(pid: u32) -> Result<String, Errno> {
         .filter(|s| !s.is_empty())
         .unwrap_or(name);
     let nnp = u8::from(crate::task::proc_table_no_new_privs(pid));
+    let seccomp = crate::task::proc_table_seccomp(pid);
+    let stats = crate::task::proc_table_stats(pid).unwrap_or_default();
+    let vm_size_kib = stats.vsize / 1024;
+    let vm_rss_kib = (stats.rss as u64).saturating_mul(4);
+    let threads = stats.num_threads.max(1);
     let mut out = String::new();
-    out.try_reserve(224).map_err(|_| Errno::NoMem)?;
+    out.try_reserve(448).map_err(|_| Errno::NoMem)?;
     let state_text = match state {
         b'R' => "R (running)",
         b'Z' => "Z (zombie)",
+        b'T' => "T (stopped)",
         _ => "S (sleeping)",
     };
     let _ = write!(
         out,
-        "Name:\t{}\nState:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nNoNewPrivs:\t{}\n",
-        comm, state_text, pid, ppid, ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7], nnp
+        "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmLck:\t{:8} kB\nVmHWM:\t{:8} kB\nVmRSS:\t{:8} kB\nVmSwap:\t{:8} kB\nThreads:\t{}\nNoNewPrivs:\t{}\nSeccomp:\t{}\n",
+        comm,
+        state_text,
+        pid,
+        pid,
+        ppid,
+        ids[0],
+        ids[1],
+        ids[2],
+        ids[3],
+        ids[4],
+        ids[5],
+        ids[6],
+        ids[7],
+        vm_size_kib,
+        vm_size_kib,
+        stats.vmlck_kib,
+        vm_rss_kib,
+        vm_rss_kib,
+        0u64,
+        threads,
+        nnp,
+        seccomp
     );
     Ok(out)
 }

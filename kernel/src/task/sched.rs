@@ -234,16 +234,18 @@ pub fn resume_check() {
         let mut slot = SCHED.lock();
         let s = slot.as_mut().expect("scheduler not initialized");
         let now = monotonic();
-        let before = s.ready.len();
         if has_pending_wake() {
             s.drain_wake_requests();
         }
         let events = timer::events();
-        if s.last_timer_event != events || timer::deadline_reached(now) {
+        let timer_woke = if s.last_timer_event != events || timer::deadline_reached(now) {
             s.last_timer_event = events;
+            let before = s.ready.len();
             s.wake_expired();
-        }
-        let woke = s.ready.len() > before;
+            s.ready.len() > before
+        } else {
+            false
+        };
         let outranked = match s.current.as_ref() {
             Some(cur) => s.ready.iter().any(|task| rank(task) > rank(cur)),
             None => false,
@@ -276,7 +278,7 @@ pub fn resume_check() {
             }
         } else if fifo {
             ResumeAction::Continue
-        } else if expired || (woke && !rt) {
+        } else if expired || (timer_woke && !rt) {
             ResumeAction::Rotate
         } else {
             ResumeAction::Continue

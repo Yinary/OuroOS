@@ -161,6 +161,9 @@ fn mmap_region(
             .reserve_region(start, n, f, AreaKind::Anonymous)
             .map_err(error)?,
     }
+    if prot & 1 == 0 && prot & 2 != 0 {
+        space.set_write_only(start, n, true);
+    }
     Ok(start)
 }
 
@@ -195,7 +198,9 @@ pub(super) fn mprotect(
     if len == 0 {
         return Ok(0);
     }
-    space.protect(addr, pages(len)?, f).map_err(error)?;
+    let n = pages(len)?;
+    space.protect(addr, n, f).map_err(error)?;
+    space.set_write_only(addr, n, prot & 1 == 0 && prot & 2 != 0);
     Ok(0)
 }
 
@@ -358,6 +363,7 @@ pub(super) fn mlock(
     len: usize,
     lock: bool,
     flags: usize,
+    capable_ipc_lock: bool,
 ) -> Result<usize, Errno> {
     if flags & !1 != 0 {
         return Err(Errno::Invalid);
@@ -368,8 +374,11 @@ pub(super) fn mlock(
     let start = addr / PAGE_SIZE * PAGE_SIZE;
     let span = len.checked_add(addr - start).ok_or(Errno::Invalid)?;
     space
-        .lock_range(start, pages(span)?, lock, flags & 1 != 0)
-        .map_err(error)?;
+        .lock_range(start, pages(span)?, lock, flags & 1 != 0, capable_ipc_lock)
+        .map_err(|e| match e {
+            MapError::PermissionDenied => Errno::Perm,
+            other => error(other),
+        })?;
     Ok(0)
 }
 

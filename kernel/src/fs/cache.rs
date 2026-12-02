@@ -7,8 +7,12 @@ use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use polyhal::PhysAddr;
 
-/// 干净且无外部映射的读缓存页上限（512 页 = 2 MiB），超出时按 LRU 淘汰。
-const MAX_CLEAN_IDLE_PAGES: usize = 512;
+/// 干净且无外部映射的读缓存页上限（16384 页 = 64 MiB），超出或物理内存低于水位时批量淘汰。
+const MAX_CLEAN_IDLE_PAGES: usize = 16384;
+/// 为用户进程与内核运行保留的最小空闲物理内存水位（KiB），低于该值不再扩增干净读缓存。
+const CACHE_FREE_RESERVE_KIB: usize = 32 * 1024;
+/// 单次批量淘汰的干净闲置页数量，摊薄 `BTreeMap` 扫描开销。
+const EVICT_BATCH: usize = 64;
 
 static PAGES: DebugMutex<BTreeMap<(u32, usize), Arc<SharedPage>>> =
     DebugMutex::new("PAGES", BTreeMap::new());
@@ -236,17 +240,54 @@ fn evict_one_clean_locked(pages: &mut BTreeMap<(u32, usize), Arc<SharedPage>>) -
     }
 }
 
-/// 将干净闲置页总量控制在 `limit` 以内。
+/// 将干净闲置页总量控制在 `limit` 以内；条目数未超限时 O(1) 返回，超限时单遍批量淘汰。
 fn trim_clean_idle_locked(pages: &mut BTreeMap<(u32, usize), Arc<SharedPage>>, limit: usize) {
-    let mut clean_idle = pages
-        .values()
-        .filter(|p| Arc::strong_count(p) == 1 && (!p.is_valid() || p.is_evictable_clean()))
-        .count();
-    while clean_idle > limit {
+    if pages.len() <= limit {
+        return;
+    }
+    let mut clean_idle = 0usize;
+    let mut batch: [((u32, usize), u64); EVICT_BATCH] = [((0, 0), u64::MAX); EVICT_BATCH];
+    let mut batch_len = 0usize;
+    let mut worst_idx = 0usize;
+    let mut worst_tick = 0u64;
+    for (&k, p) in pages.iter() {
+        if Arc::strong_count(p) == 1 && (!p.is_valid() || p.is_evictable_clean()) {
+            clean_idle += 1;
+            let tick = p.last_use.load(Ordering::Relaxed);
+            if batch_len < EVICT_BATCH {
+                batch[batch_len] = (k, tick);
+                if tick >= worst_tick {
+                    worst_tick = tick;
+                    worst_idx = batch_len;
+                }
+                batch_len += 1;
+            } else if tick < worst_tick {
+                batch[worst_idx] = (k, tick);
+                worst_tick = 0;
+                for (i, &(_, t)) in batch.iter().enumerate() {
+                    if t >= worst_tick {
+                        worst_tick = t;
+                        worst_idx = i;
+                    }
+                }
+            }
+        }
+    }
+    if clean_idle <= limit {
+        return;
+    }
+    let need = (clean_idle - limit).min(batch_len);
+    batch[..batch_len].sort_unstable_by_key(|&(_, t)| t);
+    for &(key, _) in &batch[..need] {
+        pages.remove(&key);
+    }
+    sync_entries_count(pages);
+    let mut remaining = clean_idle - need;
+    while remaining > limit {
         if !evict_one_clean_locked(pages) {
             break;
         }
-        clean_idle -= 1;
+        remaining -= 1;
     }
 }
 
@@ -485,7 +526,14 @@ fn load_page_locked(
         sync_entries_count(pages);
     }
     if !writable_mapped {
-        trim_clean_idle_locked(pages, MAX_CLEAN_IDLE_PAGES.saturating_sub(1));
+        if pages.len() >= MAX_CLEAN_IDLE_PAGES {
+            trim_clean_idle_locked(pages, MAX_CLEAN_IDLE_PAGES.saturating_sub(EVICT_BATCH));
+        }
+        if crate::mm::frame::memory_snapshot().free_kib < CACHE_FREE_RESERVE_KIB
+            && !evict_one_clean_locked(pages)
+        {
+            return Err(Errno::NoMem);
+        }
     }
     let frame = match OwnedFrame::new() {
         Ok(f) => f,
@@ -507,9 +555,23 @@ fn insert_fresh_page(
     ino: u32,
     offset: usize,
     writable_mapped: bool,
-    frame: OwnedFrame,
+    mut frame: OwnedFrame,
 ) -> Result<Arc<SharedPage>, Errno> {
-    let mut data = [0u8; 256];
+    // `OwnedFrame::new` 已清零全页，在包装进 `Arc` 前直接整页读入，避免 16 次 256 字节小读。
+    {
+        let buf = frame.as_mut_slice();
+        let mut done = 0;
+        while done < 4096 {
+            let n = super::read_raw(ino, offset + done, &mut buf[done..])?;
+            if n == 0 {
+                break;
+            }
+            if n > 4096 - done {
+                return Err(Errno::Io);
+            }
+            done += n;
+        }
+    }
     let mut page = crate::fs::try_arc(SharedPage {
         frame,
         ino,
@@ -521,20 +583,6 @@ fn insert_fresh_page(
         writable_mapped: AtomicBool::new(writable_mapped),
         last_use: AtomicU64::new(next_tick()),
     })?;
-    let mut done = 0;
-    while done < 4096 {
-        let k = (4096 - done).min(data.len());
-        data[..k].fill(0);
-        let n = super::read_raw(ino, offset + done, &mut data[..k])?;
-        if n > k {
-            return Err(Errno::Io);
-        }
-        page.store(done, &data[..k])?;
-        done += k;
-        if n < k {
-            break;
-        }
-    }
     super::retain(ino)?;
     let page_ref = Arc::get_mut(&mut page).ok_or(Errno::Io)?;
     page_ref.retained = true;
@@ -557,42 +605,45 @@ pub fn page(ino: u32, offset: usize) -> Result<Arc<SharedPage>, Errno> {
     page_for_mapping(ino, offset, true)
 }
 
-/// 经统一页缓存读取普通文件数据：命中直接拷贝，未命中加载干净缓存页（内存不足时退回直读）。
-pub(super) fn read_cached(ino: u32, offset: usize, out: &mut [u8]) -> Result<usize, Errno> {
+/// 经统一页缓存读取普通文件数据：整段复用一次 `PAGES` 锁，命中直接拷贝，未命中整页加载。
+pub(super) fn read_cached(
+    ino: u32,
+    file_len: usize,
+    offset: usize,
+    out: &mut [u8],
+) -> Result<usize, Errno> {
     if out.is_empty() {
         return Ok(0);
     }
-    let file_len = super::stat(ino)?.1 as usize;
     let avail = file_len.saturating_sub(offset).min(out.len());
     if avail == 0 {
         return Ok(0);
     }
     let mut done = 0;
+    let mut pages = PAGES.lock();
     while done < avail {
         let pos = offset + done;
         let page_off = pos & !4095usize;
         let within = pos & 4095usize;
         let take = (avail - done).min(4096 - within);
-        let page_res = {
-            let mut pages = PAGES.lock();
-            load_page_locked(&mut pages, ino, page_off, false)
-        };
-        match page_res {
+        match load_page_locked(&mut pages, ino, page_off, false) {
             Ok(page) => {
                 page.load(within, &mut out[done..done + take])?;
                 done += take;
             }
             Err(Errno::NoMem) => {
-                // 物理页极度紧张时安全回退直读，同时仍与已有共享页保持一致。
+                // 物理页极度紧张时释放缓存锁后安全回退直读，同时仍与已有共享页保持一致。
+                drop(pages);
                 let n = super::read_raw(ino, pos, &mut out[done..done + take])?;
                 if n == 0 {
-                    break;
+                    return Ok(done);
                 }
                 coherent_read_checked(ino, pos, &mut out[done..done + n])?;
                 done += n;
                 if n < take {
-                    break;
+                    return Ok(done);
                 }
+                pages = PAGES.lock();
             }
             Err(e) => return Err(e),
         }

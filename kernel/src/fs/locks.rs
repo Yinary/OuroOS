@@ -48,10 +48,26 @@ struct RecordWaiter {
     end: u64,
 }
 
+#[derive(Clone, Copy)]
+struct FileLease {
+    ino: u32,
+    ofd_id: u64,
+    lease_type: i32,
+}
+
+#[derive(Clone, Copy)]
+struct InodeOpenCount {
+    ino: u32,
+    total: u32,
+    writers: u32,
+}
+
 struct LockTable {
     flocks: Vec<FlockEntry>,
     records: Vec<RecordLock>,
     waiters: Vec<RecordWaiter>,
+    leases: Vec<FileLease>,
+    open_inodes: Vec<InodeOpenCount>,
 }
 
 impl LockTable {
@@ -60,6 +76,8 @@ impl LockTable {
             flocks: Vec::new(),
             records: Vec::new(),
             waiters: Vec::new(),
+            leases: Vec::new(),
+            open_inodes: Vec::new(),
         }
     }
 
@@ -433,11 +451,114 @@ pub(crate) fn release_ofd(ofd_id: u64) {
     let r_before = tbl.records.len();
     tbl.flocks.retain(|e| e.ofd_id != ofd_id);
     tbl.records.retain(|l| l.owner != LockOwner::Ofd(ofd_id));
+    tbl.leases.retain(|l| l.ofd_id != ofd_id);
     let removed = tbl.flocks.len() != f_before || tbl.records.len() != r_before;
     drop(tbl);
     if removed {
         wake_waiters();
     }
+}
+
+/// 记录非目录且非 `O_PATH` 打开文件描述对 inode 的打开计数（供 `F_SETLEASE` 冲突判定）。
+pub(crate) fn note_inode_open(ino: u32, writable: bool) {
+    let mut tbl = LOCKS.lock();
+    if let Some(entry) = tbl.open_inodes.iter_mut().find(|e| e.ino == ino) {
+        entry.total = entry.total.saturating_add(1);
+        if writable {
+            entry.writers = entry.writers.saturating_add(1);
+        }
+    } else if tbl.open_inodes.try_reserve(1).is_ok() {
+        tbl.open_inodes.push(InodeOpenCount {
+            ino,
+            total: 1,
+            writers: u32::from(writable),
+        });
+    }
+}
+
+/// 扣减 inode 的活跃打开计数。
+pub(crate) fn note_inode_close(ino: u32, writable: bool) {
+    let mut tbl = LOCKS.lock();
+    if let Some(pos) = tbl.open_inodes.iter().position(|e| e.ino == ino) {
+        let entry = &mut tbl.open_inodes[pos];
+        entry.total = entry.total.saturating_sub(1);
+        if writable {
+            entry.writers = entry.writers.saturating_sub(1);
+        }
+        if entry.total == 0 {
+            tbl.open_inodes.swap_remove(pos);
+        }
+    }
+}
+
+/// 查询指定 inode 当前是否存在活跃的可写打开文件描述（供 `execve` 的 `ETXTBSY` 检查）。
+pub(crate) fn has_open_writers(ino: u32) -> bool {
+    LOCKS
+        .lock()
+        .open_inodes
+        .iter()
+        .any(|e| e.ino == ino && e.writers > 0)
+}
+
+/// `fcntl(F_SETLEASE)`：按打开计数与已有租约检查冲突并登记/解除文件租约。
+pub(crate) fn set_lease(ino: u32, ofd_id: u64, lease_type: i32) -> Result<(), Errno> {
+    const F_RDLCK: i32 = 0;
+    const F_WRLCK: i32 = 1;
+    const F_UNLCK: i32 = 2;
+
+    if !matches!(lease_type, F_RDLCK | F_WRLCK | F_UNLCK) {
+        return Err(Errno::Invalid);
+    }
+    let mut tbl = LOCKS.lock();
+    if lease_type == F_UNLCK {
+        tbl.leases.retain(|l| l.ofd_id != ofd_id);
+        return Ok(());
+    }
+    let (total, writers) = tbl
+        .open_inodes
+        .iter()
+        .find(|e| e.ino == ino)
+        .map(|e| (e.total, e.writers))
+        .unwrap_or((1, 0));
+    if lease_type == F_RDLCK {
+        if writers > 0
+            || tbl
+                .leases
+                .iter()
+                .any(|l| l.ino == ino && l.ofd_id != ofd_id && l.lease_type == F_WRLCK)
+        {
+            return Err(Errno::Again);
+        }
+    } else if total > 1
+        || tbl
+            .leases
+            .iter()
+            .any(|l| l.ino == ino && l.ofd_id != ofd_id)
+    {
+        return Err(Errno::Again);
+    }
+    if let Some(existing) = tbl.leases.iter_mut().find(|l| l.ofd_id == ofd_id) {
+        existing.lease_type = lease_type;
+    } else {
+        tbl.leases.try_reserve(1).map_err(|_| Errno::NoMem)?;
+        tbl.leases.push(FileLease {
+            ino,
+            ofd_id,
+            lease_type,
+        });
+    }
+    Ok(())
+}
+
+/// `fcntl(F_GETLEASE)`：查询当前打开文件描述持有的租约类型（无租约返回 `F_UNLCK = 2`）。
+pub(crate) fn get_lease(ofd_id: u64) -> i32 {
+    const F_UNLCK: i32 = 2;
+    let tbl = LOCKS.lock();
+    tbl.leases
+        .iter()
+        .find(|l| l.ofd_id == ofd_id)
+        .map(|l| l.lease_type)
+        .unwrap_or(F_UNLCK)
 }
 
 /// POSIX fcntl(2) 语义：进程关闭指向某文件的任意 FD 时，释放该进程在该文件上的全部 POSIX 记录锁。

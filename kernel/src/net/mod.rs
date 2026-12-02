@@ -81,7 +81,7 @@ pub const SHUT_RDWR: i32 = 2;
 
 const EPHEMERAL_START: u16 = 49152;
 const EPHEMERAL_END: u16 = 65535;
-const STREAM_BUF_DEFAULT: usize = 131_072;
+const STREAM_BUF_DEFAULT: usize = 262_144;
 const UNIX_BUF_DEFAULT: usize = 131_072;
 const TCP_DEFAULT_MSS: i32 = 1460;
 const MAX_UDP_PAYLOAD: usize = 65507;
@@ -200,6 +200,13 @@ struct SocketOptions {
     rcv_timeout: Option<Duration>,
     snd_timeout: Option<Duration>,
     pending_error: i32,
+    peer_cred: [u32; 3],
+}
+
+fn current_ucred() -> [u32; 3] {
+    let pid = crate::task::sched::current_tgid().unwrap_or(0);
+    let (_, _, ids) = crate::task::proc_table_identity(pid).unwrap_or((0, 0, [0; 8]));
+    [pid, ids[1], ids[5]]
 }
 
 impl Default for SocketOptions {
@@ -228,6 +235,7 @@ impl Default for SocketOptions {
             rcv_timeout: None,
             snd_timeout: None,
             pending_error: 0,
+            peer_cred: [0, u32::MAX, u32::MAX],
         }
     }
 }
@@ -528,6 +536,7 @@ pub fn create_unix(sock_type: SockType) -> Result<SocketId, Errno> {
 
 /// 创建一对已互连的匿名 AF_UNIX 套接字（支持 SOCK_STREAM 与 SOCK_DGRAM）。
 pub fn create_unix_pair(sock_type: SockType) -> Result<(SocketId, SocketId), Errno> {
+    let cred = current_ucred();
     let mut net = NET.lock();
     let id0 = net.alloc_id();
     let id1 = net.alloc_id();
@@ -553,6 +562,7 @@ pub fn create_unix_pair(sock_type: SockType) -> Result<(SocketId, SocketId), Err
         opts: SocketOptions {
             snd_buf: UNIX_BUF_DEFAULT,
             rcv_buf: UNIX_BUF_DEFAULT,
+            peer_cred: cred,
             ..SocketOptions::default()
         },
         shut_rd: false,
@@ -637,6 +647,18 @@ pub fn is_unix(id: SocketId) -> Result<bool, Errno> {
         entry.kind,
         SockKind::UnixStream { .. } | SockKind::UnixDgram { .. }
     ))
+}
+
+/// 判断 AF_UNIX 套接字是否已经绑定了本地路径。
+pub fn is_unix_bound(id: SocketId) -> Result<bool, Errno> {
+    let net = NET.lock();
+    let entry = net.sockets.get(&id).ok_or(Errno::BadF)?;
+    match &entry.kind {
+        SockKind::UnixStream { local_path, .. } | SockKind::UnixDgram { local_path, .. } => {
+            Ok(local_path.is_some())
+        }
+        _ => Err(Errno::Invalid),
+    }
 }
 
 /// 关闭套接字并通知对端或清理待接收队列；将待释放的条目移出 NET 锁外析构，避免 SCM_RIGHTS 嵌套加锁死锁。
@@ -778,6 +800,7 @@ pub fn bind_unix(id: SocketId, path: Vec<u8>) -> Result<(), Errno> {
 
 /// 将 TCP 或已绑定 AF_UNIX 流式套接字置为监听状态；TCP 未绑定时自动绑定临时端口。
 pub fn listen(id: SocketId, backlog: i32) -> Result<(), Errno> {
+    let caller_cred = current_ucred();
     let mut net = NET.lock();
     let backlog = backlog.clamp(1, 128) as usize;
     let needs_bind = match &net.sockets.get(&id).ok_or(Errno::BadF)?.kind {
@@ -829,10 +852,13 @@ pub fn listen(id: SocketId, backlog: i32) -> Result<(), Errno> {
             }
             TcpState::Connected { .. } => return Err(Errno::Invalid),
         },
-        SockKind::UnixStream { accept_queue, .. } => match accept_queue {
-            Some((current, _)) => *current = backlog,
-            None => *accept_queue = Some((backlog, VecDeque::new())),
-        },
+        SockKind::UnixStream { accept_queue, .. } => {
+            entry.opts.peer_cred = caller_cred;
+            match accept_queue {
+                Some((current, _)) => *current = backlog,
+                None => *accept_queue = Some((backlog, VecDeque::new())),
+            }
+        }
         SockKind::Udp(_) | SockKind::UnixDgram { .. } | SockKind::Netlink { .. } => {
             return Err(Errno::NotSupported)
         }
@@ -842,6 +868,7 @@ pub fn listen(id: SocketId, backlog: i32) -> Result<(), Errno> {
 
 /// 发起连接；支持 AF_INET UDP/TCP 与 AF_UNIX 路径/抽象名连接。
 pub fn connect(id: SocketId, dst: Option<SocketAddr>, nonblock: bool) -> Result<(), Errno> {
+    let caller_cred = current_ucred();
     let mut net = NET.lock();
     if matches!(
         net.sockets.get(&id).ok_or(Errno::BadF)?.kind,
@@ -903,6 +930,11 @@ pub fn connect(id: SocketId, dst: Option<SocketAddr>, nonblock: bool) -> Result<
                 });
             }
         }
+        let listener_cred = net
+            .sockets
+            .get(&listener_id)
+            .map(|e| e.opts.peer_cred)
+            .unwrap_or([0, u32::MAX, u32::MAX]);
         let server_id = net.alloc_id();
         let server_entry = SocketEntry {
             kind: SockKind::UnixStream {
@@ -916,18 +948,18 @@ pub fn connect(id: SocketId, dst: Option<SocketAddr>, nonblock: bool) -> Result<
             opts: SocketOptions {
                 snd_buf: UNIX_BUF_DEFAULT,
                 rcv_buf: UNIX_BUF_DEFAULT,
+                peer_cred: caller_cred,
                 ..SocketOptions::default()
             },
             shut_rd: false,
             shut_wr: false,
         };
         net.sockets.insert(server_id, server_entry);
-        if let Some(SocketEntry {
-            kind: SockKind::UnixStream { peer_id, .. },
-            ..
-        }) = net.sockets.get_mut(&id)
-        {
-            *peer_id = Some(server_id);
+        if let Some(entry) = net.sockets.get_mut(&id) {
+            if let SockKind::UnixStream { peer_id, .. } = &mut entry.kind {
+                *peer_id = Some(server_id);
+            }
+            entry.opts.peer_cred = listener_cred;
         }
         if let Some(SocketEntry {
             kind:
@@ -1881,6 +1913,10 @@ pub fn setsockopt(id: SocketId, level: i32, optname: i32, optval: &[u8]) -> Resu
         (SOL_SOCKET, SO_REUSEPORT) => entry.opts.reuse_port = parse_i32(optval)? != 0,
         (SOL_SOCKET, SO_KEEPALIVE) => entry.opts.keep_alive = parse_i32(optval)? != 0,
         (SOL_SOCKET, SO_DONTROUTE) => entry.opts.dont_route = parse_i32(optval)? != 0,
+        (SOL_SOCKET, 10) => {
+            // SO_OOBINLINE：校验整型参数长度。
+            let _ = parse_i32(optval)?;
+        }
         (SOL_SOCKET, SO_LINGER) => {
             if optval.len() < 8 {
                 return Err(Errno::Invalid);
@@ -1980,6 +2016,14 @@ pub fn getsockopt(id: SocketId, level: i32, optname: i32, buf: &mut [u8]) -> Res
         buf[..n].copy_from_slice(&bytes[..n]);
         Ok(n)
     };
+    if level != SOL_SOCKET
+        && level != IPPROTO_IP
+        && level != IPPROTO_TCP
+        && level != IPPROTO_UDP
+        && level != inet::LEVEL
+    {
+        return Err(Errno::NotSupported);
+    }
     if (level == IPPROTO_IP || level == IPPROTO_TCP) && !entry.is_inet() {
         return Err(Errno::NoProtoOpt);
     }
@@ -2012,6 +2056,19 @@ pub fn getsockopt(id: SocketId, level: i32, optname: i32, buf: &mut [u8]) -> Res
             let err = entry.opts.pending_error;
             entry.opts.pending_error = 0;
             write_i32(buf, err)
+        }
+        (SOL_SOCKET, 17) => {
+            // SO_PEERCRED：仅 AF_UNIX 支持，返回 struct ucred { pid, uid, gid }（12 字节）。
+            if entry.is_inet() {
+                return Err(Errno::NoProtoOpt);
+            }
+            let mut bytes = [0u8; 12];
+            bytes[0..4].copy_from_slice(&entry.opts.peer_cred[0].to_ne_bytes());
+            bytes[4..8].copy_from_slice(&entry.opts.peer_cred[1].to_ne_bytes());
+            bytes[8..12].copy_from_slice(&entry.opts.peer_cred[2].to_ne_bytes());
+            let n = buf.len().min(12);
+            buf[..n].copy_from_slice(&bytes[..n]);
+            Ok(n)
         }
         (SOL_SOCKET, SO_SNDBUF) => write_i32(buf, entry.opts.snd_buf as i32),
         (SOL_SOCKET, SO_RCVBUF) => write_i32(buf, entry.opts.rcv_buf as i32),
@@ -2095,6 +2152,7 @@ pub fn getsockopt(id: SocketId, level: i32, optname: i32, buf: &mut [u8]) -> Res
             buf[..n].copy_from_slice(&info[..n]);
             Ok(n)
         }
+        (IPPROTO_UDP, _) => Err(Errno::NotSupported),
         _ => Err(Errno::NoProtoOpt),
     }
 }

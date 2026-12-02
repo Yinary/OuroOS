@@ -305,6 +305,21 @@ pub fn user_task_entry() -> ! {
                         // 文件/磁盘/网络/内存映射类调用经 ProcessLease 在 REGISTRY 锁外执行；
                         // 仅纯内存信号/元信息与 read(signalfd) 在短 REGISTRY 锁内分发。
                         let syscall_nr = frame[TrapFrameArgs::SYSCALL];
+                        let seccomp_strict = REGISTRY
+                            .lock()
+                            .thread(pid)
+                            .is_some_and(|t| t.seccomp_mode == 1);
+                        if seccomp_strict
+                            && !matches!(
+                                syscall_nr,
+                                sysnr::READ | sysnr::WRITE | sysnr::EXIT | sysnr::RT_SIGRETURN
+                            )
+                        {
+                            sched::exit_group_current(ExitInfo::Signaled {
+                                sig: SIGKILL,
+                                fault: None,
+                            });
+                        }
                         if syscall_nr != sysnr::RESTART_SYSCALL && syscall_nr != sysnr::RT_SIGRETURN
                         {
                             restart_block = None;
@@ -316,6 +331,11 @@ pub fn user_task_entry() -> ! {
                                 | sysnr::MUNMAP
                                 | sysnr::MREMAP
                                 | sysnr::MADVISE
+                                | sysnr::MLOCK
+                                | sysnr::MUNLOCK
+                                | sysnr::MLOCK2
+                                | sysnr::MLOCKALL
+                                | sysnr::MUNLOCKALL
                                 | sysnr::SHMAT
                                 | sysnr::SHMDT
                         );
@@ -2227,6 +2247,10 @@ fn process_call(
         sysnr::SCHED_GETATTR => sched_getattr(parent, args),
         sysnr::SETPRIORITY => setpriority(parent, args),
         sysnr::GETPRIORITY => getpriority(parent, args),
+        sysnr::UNSHARE => unshare_call(parent, args[0]),
+        sysnr::REBOOT => reboot_call(parent, args),
+        sysnr::ADJTIMEX => adjtimex_call(parent, 0, args[0]),
+        sysnr::CLOCK_ADJTIME => adjtimex_call(parent, args[0] as u32 as i32, args[1]),
         sysnr::IOPRIO_SET => ioprio_set(parent, args),
         sysnr::IOPRIO_GET => ioprio_get(parent, args),
         sysnr::PERSONALITY => personality_call(parent, args),
@@ -3938,6 +3962,7 @@ fn prctl_call(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     const PR_GET_NAME: i32 = 16;
     const PR_GET_ENDIAN: i32 = 19;
     const PR_GET_SECCOMP: i32 = 21;
+    const PR_SET_SECCOMP: i32 = 22;
     const PR_CAPBSET_READ: i32 = 23;
     const PR_CAPBSET_DROP: i32 = 24;
     const PR_GET_SECUREBITS: i32 = 27;
@@ -4040,7 +4065,20 @@ fn prctl_call(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
                 .map_err(|_| Errno::Fault)?;
             Ok(0)
         }
-        PR_GET_SECCOMP => Ok(0),
+        PR_GET_SECCOMP => Ok(usize::from(reg.threads[t_idx].seccomp_mode)),
+        PR_SET_SECCOMP => {
+            const SECCOMP_MODE_STRICT: usize = 1;
+            if arg2 == SECCOMP_MODE_STRICT {
+                reg.threads[t_idx].seccomp_mode = 1;
+                let tgid = reg.records[idx].pid;
+                if parent == tgid {
+                    super::proc_table_set_seccomp(tgid, 1);
+                }
+                Ok(0)
+            } else {
+                Err(Errno::Invalid)
+            }
+        }
         PR_CAPBSET_READ => {
             if arg2 > super::CAP_LAST_CAP as usize {
                 return Err(Errno::Invalid);
@@ -4628,11 +4666,12 @@ fn set_fs_id(parent: Pid, args: [usize; 6], gid: bool) -> Result<usize, Errno> {
     let mut reg = REGISTRY.lock();
     let rec = reg.group_mut(parent).ok_or(Errno::NoProcess)?;
     let old = IdSet::load(&rec.creds, gid);
-    if rec.creds.euid == 0
-        || value == old.real
-        || value == old.effective
-        || value == old.saved
-        || value == old.fs
+    if value != u32::MAX
+        && (rec.creds.euid == 0
+            || value == old.real
+            || value == old.effective
+            || value == old.saved
+            || value == old.fs)
     {
         IdSet { fs: value, ..old }.store(&mut rec.creds, gid);
         proc_sync_holding(&reg.records, parent);
@@ -4677,6 +4716,9 @@ fn sched_target(parent: Pid, pid_arg: usize) -> Result<usize, Errno> {
 }
 
 fn sched_getscheduler(parent: Pid, pid_arg: usize) -> Result<usize, Errno> {
+    if (pid_arg as u32 as i32) < 0 {
+        return Err(Errno::Invalid);
+    }
     let target = sched_target(parent, pid_arg)?;
     let (policy, _) = super::sched::sched_of(target).ok_or(Errno::NoProcess)?;
     Ok(policy as usize)
@@ -4772,6 +4814,9 @@ fn check_sched_rlimits(
 
 /// sched_setscheduler(2)：设置目标任务的策略与优先级。
 fn sched_setscheduler(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
+    if (args[0] as u32 as i32) < 0 {
+        return Err(Errno::Invalid);
+    }
     let target = sched_target(parent, args[0])?;
     let policy = args[1] as u32 as i32;
     let priority = read_sched_priority(parent, args[2])?;
@@ -4789,6 +4834,9 @@ fn sched_setscheduler(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
 
 /// sched_setparam(2)：只改优先级，策略沿用目标当前的策略。
 fn sched_setparam(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
+    if (args[0] as u32 as i32) < 0 {
+        return Err(Errno::Invalid);
+    }
     let target = sched_target(parent, args[0])?;
     let (policy, _, cur_nice) = super::sched::attrs_of(target).ok_or(Errno::NoProcess)?;
     let priority = read_sched_priority(parent, args[1])?;
@@ -4811,42 +4859,212 @@ fn sched_setparam(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     }
 }
 
-/// setpriority(2)：只支持 PRIO_PROCESS，谦让值范围 -20 到 19。
-fn setpriority(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
-    if (args[0] as u32 as i32) != 0 {
+/// 收集 `setpriority`/`getpriority` 目标任务列表（支持 `PRIO_PROCESS`/`PRIO_PGRP`/`PRIO_USER`）。
+fn priority_targets(
+    parent: Pid,
+    which: i32,
+    who_raw: usize,
+) -> Result<alloc::vec::Vec<Pid>, Errno> {
+    const PRIO_PROCESS: i32 = 0;
+    const PRIO_PGRP: i32 = 1;
+    const PRIO_USER: i32 = 2;
+
+    if !matches!(which, PRIO_PROCESS | PRIO_PGRP | PRIO_USER) {
         return Err(Errno::Invalid);
     }
-    let target = sched_target(parent, args[1])?;
-    let nice = args[2] as u32 as i32;
-    if !(-20..=19).contains(&nice) {
-        return Err(Errno::Invalid);
+    let who = who_raw as u32 as i32;
+    if who < 0 {
+        return Err(Errno::NoProcess);
     }
-    let (cur_policy, cur_prio, cur_nice) =
-        super::sched::attrs_of(target).ok_or(Errno::NoProcess)?;
-    check_sched_rlimits(
-        parent,
-        target,
-        cur_policy as i32,
-        cur_prio,
-        cur_nice,
-        nice,
-        true,
-    )?;
-    if super::sched::set_nice(target, nice) {
-        Ok(0)
-    } else {
-        Err(Errno::NoProcess)
+    let mut targets = alloc::vec::Vec::new();
+    match which {
+        PRIO_PROCESS => {
+            let pid = if who == 0 { parent } else { who as usize };
+            if super::sched::attrs_of(pid).is_none() {
+                return Err(Errno::NoProcess);
+            }
+            targets.try_reserve_exact(1).map_err(|_| Errno::NoMem)?;
+            targets.push(pid);
+        }
+        PRIO_PGRP => {
+            let reg = REGISTRY.lock();
+            let target_pgid = if who == 0 {
+                reg.group(parent).ok_or(Errno::NoProcess)?.pgid
+            } else {
+                who as usize
+            };
+            for rec in &reg.records {
+                if rec.exit.is_none() && rec.pgid == target_pgid {
+                    for t in &reg.threads {
+                        if t.tgid == rec.pid {
+                            targets.try_reserve(1).map_err(|_| Errno::NoMem)?;
+                            targets.push(t.tid);
+                        }
+                    }
+                }
+            }
+        }
+        PRIO_USER => {
+            let reg = REGISTRY.lock();
+            let target_uid = if who == 0 {
+                reg.group(parent).ok_or(Errno::NoProcess)?.creds.ruid
+            } else {
+                who as u32
+            };
+            for rec in &reg.records {
+                if rec.exit.is_none() && rec.creds.ruid == target_uid {
+                    for t in &reg.threads {
+                        if t.tgid == rec.pid {
+                            targets.try_reserve(1).map_err(|_| Errno::NoMem)?;
+                            targets.push(t.tid);
+                        }
+                    }
+                }
+            }
+        }
+        _ => return Err(Errno::Invalid),
     }
+    if targets.is_empty() {
+        return Err(Errno::NoProcess);
+    }
+    Ok(targets)
 }
 
-/// getpriority(2)：只支持 PRIO_PROCESS，返回 20 减谦让值。
+/// setpriority(2)：支持 PRIO_PROCESS/PRIO_PGRP/PRIO_USER，谦让值按 Linux 约定裁剪至 -20..=19。
+fn setpriority(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
+    let which = args[0] as u32 as i32;
+    let targets = priority_targets(parent, which, args[1])?;
+    let nice = (args[2] as u32 as i32).clamp(-20, 19);
+    let mut updated = 0usize;
+    let mut last_err = None;
+    for target in targets {
+        let Some((cur_policy, cur_prio, cur_nice)) = super::sched::attrs_of(target) else {
+            continue;
+        };
+        if let Err(e) = check_sched_rlimits(
+            parent,
+            target,
+            cur_policy as i32,
+            cur_prio,
+            cur_nice,
+            nice,
+            true,
+        ) {
+            last_err = Some(e);
+            continue;
+        }
+        if super::sched::set_nice(target, nice) {
+            updated += 1;
+        }
+    }
+    if let Some(e) = last_err {
+        return Err(e);
+    }
+    if updated == 0 {
+        return Err(Errno::NoProcess);
+    }
+    Ok(0)
+}
+
+/// getpriority(2)：支持 PRIO_PROCESS/PRIO_PGRP/PRIO_USER，返回匹配任务中最高优先级（20 减最小 nice）。
 fn getpriority(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
-    if (args[0] as u32 as i32) != 0 {
+    let which = args[0] as u32 as i32;
+    let targets = priority_targets(parent, which, args[1])?;
+    let mut min_nice: Option<i32> = None;
+    for target in targets {
+        if let Some(nice) = super::sched::nice_of(target) {
+            min_nice = Some(min_nice.map_or(nice, |m| m.min(nice)));
+        }
+    }
+    let nice = min_nice.ok_or(Errno::NoProcess)?;
+    Ok((20 - nice) as usize)
+}
+
+/// unshare(2)：支持解除 `CLONE_FILES`/`CLONE_FS`/`CLONE_SYSVSEM`/`CLONE_NEWNS` 共享，非法标志返回 EINVAL。
+fn unshare_call(parent: Pid, flags_raw: usize) -> Result<usize, Errno> {
+    const CLONE_VM: usize = 0x0000_0100;
+    const CLONE_FS: usize = 0x0000_0200;
+    const CLONE_FILES: usize = 0x0000_0400;
+    const CLONE_SIGHAND: usize = 0x0000_0800;
+    const CLONE_THREAD: usize = 0x0001_0000;
+    const CLONE_NEWNS: usize = 0x0002_0000;
+    const CLONE_SYSVSEM: usize = 0x0004_0000;
+    const SUPPORTED: usize = CLONE_VM
+        | CLONE_FS
+        | CLONE_FILES
+        | CLONE_SIGHAND
+        | CLONE_THREAD
+        | CLONE_NEWNS
+        | CLONE_SYSVSEM;
+
+    if flags_raw & !SUPPORTED != 0 {
         return Err(Errno::Invalid);
     }
-    let target = sched_target(parent, args[1])?;
-    let nice = super::sched::nice_of(target).ok_or(Errno::NoProcess)?;
-    Ok((20 - nice) as usize)
+    let mut flags = flags_raw;
+    if flags & CLONE_THREAD != 0 {
+        flags |= CLONE_SIGHAND | CLONE_VM;
+    }
+    if flags & CLONE_SIGHAND != 0 {
+        flags |= CLONE_VM;
+    }
+    if flags & CLONE_NEWNS != 0 {
+        flags |= CLONE_FS;
+    }
+    let mut reg = REGISTRY.lock();
+    let rec_ro = reg.group(parent).ok_or(Errno::NoProcess)?;
+    let tgid = rec_ro.pid;
+    let has_admin = rec_ro.creds.has_cap(super::CAP_SYS_ADMIN);
+    if flags & CLONE_NEWNS != 0 && !has_admin {
+        return Err(Errno::Perm);
+    }
+    if flags & (CLONE_VM | CLONE_SIGHAND | CLONE_THREAD) != 0 {
+        let single_thread = reg.threads.iter().filter(|t| t.tgid == tgid).count() <= 1;
+        if !single_thread {
+            return Err(Errno::Invalid);
+        }
+    }
+    let rec = reg.group_mut(parent).ok_or(Errno::NoProcess)?;
+    if let Some(fs) = rec.fs.as_mut() {
+        if flags & CLONE_FILES != 0 {
+            fs.unshare_files()?;
+        }
+        if flags & CLONE_FS != 0 {
+            fs.unshare_fs()?;
+        }
+    }
+    Ok(0)
+}
+
+/// reboot(2)：校验 `CAP_SYS_BOOT` 与双魔数，支持 `CAD_ON`/`CAD_OFF` 切换。
+fn reboot_call(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
+    const MAGIC1: u32 = 0xfee1_dead;
+    const MAGIC2: u32 = 672_274_793;
+    const MAGIC2A: u32 = 85_072_278;
+    const MAGIC2B: u32 = 369_367_448;
+    const MAGIC2C: u32 = 537_993_216;
+    const CMD_CAD_OFF: u32 = 0x0000_0000;
+    const CMD_CAD_ON: u32 = 0x89ab_cdef;
+
+    let has_cap = {
+        let reg = REGISTRY.lock();
+        reg.group(parent)
+            .ok_or(Errno::NoProcess)?
+            .creds
+            .has_cap(super::CAP_SYS_BOOT)
+    };
+    if !has_cap {
+        return Err(Errno::Perm);
+    }
+    let magic1 = args[0] as u32;
+    let magic2 = args[1] as u32;
+    let cmd = args[2] as u32;
+    if magic1 != MAGIC1 || !matches!(magic2, MAGIC2 | MAGIC2A | MAGIC2B | MAGIC2C) {
+        return Err(Errno::Invalid);
+    }
+    match cmd {
+        CMD_CAD_ON | CMD_CAD_OFF => Ok(0),
+        _ => Err(Errno::Invalid),
+    }
 }
 
 fn sched_priority_limit(policy_arg: usize, is_max: bool) -> Result<usize, Errno> {
@@ -4878,7 +5096,220 @@ fn sched_rr_get_interval(parent: Pid, pid_arg: usize, tp: usize) -> Result<usize
     Ok(0)
 }
 
+struct NtpState {
+    offset: i64,
+    freq: i64,
+    maxerror: i64,
+    esterror: i64,
+    status: i32,
+    constant: i64,
+    precision: i64,
+    tolerance: i64,
+    tick: i64,
+    tai: i32,
+}
+
+static NTP_STATE: spin::Mutex<NtpState> = spin::Mutex::new(NtpState {
+    offset: 0,
+    freq: 0,
+    maxerror: 500_000,
+    esterror: 500_000,
+    status: 0x0040, // STA_UNSYNC
+    constant: 2,
+    precision: 1,
+    tolerance: 32_768_000,
+    tick: 10_000,
+    tai: 0,
+});
+
+/// adjtimex(2) 与 clock_adjtime(2)：按 Linux 64 位 `struct __kernel_timex` 校验权限、模式与参数范围并读写内核时钟调校状态。
+fn adjtimex_call(parent: Pid, clockid: i32, tx_ptr: usize) -> Result<usize, Errno> {
+    const ADJ_OFFSET: u32 = 0x0001;
+    const ADJ_FREQUENCY: u32 = 0x0002;
+    const ADJ_MAXERROR: u32 = 0x0004;
+    const ADJ_ESTERROR: u32 = 0x0008;
+    const ADJ_STATUS: u32 = 0x0010;
+    const ADJ_TIMECONST: u32 = 0x0020;
+    const ADJ_TAI: u32 = 0x0080;
+    const ADJ_SETOFFSET: u32 = 0x0100;
+    const ADJ_MICRO: u32 = 0x1000;
+    const ADJ_NANO: u32 = 0x2000;
+    const ADJ_TICK: u32 = 0x4000;
+    const ADJ_ADJTIME: u32 = 0x8000;
+    const ADJ_OFFSET_SINGLESHOT: u32 = 0x8001;
+    const ADJ_OFFSET_SS_READ: u32 = 0xa001;
+    const STA_UNSYNC: i32 = 0x0040;
+    const STA_CLOCKERR: i32 = 0x1000;
+    const STA_NANO: i32 = 0x2000;
+    const STA_RONLY: i32 = 0xff00;
+    const TIME_OK: usize = 0;
+    const TIME_ERROR: usize = 5;
+
+    if clockid != 0 {
+        if (1..=11).contains(&clockid) {
+            return Err(Errno::NotSupported);
+        }
+        return Err(Errno::Invalid);
+    }
+    if tx_ptr == 0 {
+        return Err(Errno::Fault);
+    }
+    let (raw_in, privileged) = {
+        let reg = REGISTRY.lock();
+        let rec = reg.group(parent).ok_or(Errno::NoProcess)?;
+        let space = rec.space.as_ref().ok_or(Errno::NoProcess)?.as_space();
+        let mut buf = [0u8; 208];
+        user_access::copy_from_user(&space, tx_ptr, &mut buf).map_err(|_| Errno::Fault)?;
+        (buf, rec.creds.has_cap(super::CAP_SYS_TIME))
+    };
+
+    let read_i32 =
+        |off: usize| i32::from_ne_bytes(raw_in[off..off + 4].try_into().unwrap_or([0; 4]));
+    let read_u32 =
+        |off: usize| u32::from_ne_bytes(raw_in[off..off + 4].try_into().unwrap_or([0; 4]));
+    let read_i64 =
+        |off: usize| i64::from_ne_bytes(raw_in[off..off + 8].try_into().unwrap_or([0; 8]));
+
+    let modes = read_u32(0);
+    let offset = read_i64(8);
+    let freq = read_i64(16);
+    let maxerror = read_i64(24);
+    let esterror = read_i64(32);
+    let status = read_i32(40);
+    let constant = read_i64(48);
+    let tv_sec = read_i64(72);
+    let tv_usec = read_i64(80);
+    let tick = read_i64(88);
+
+    if modes & ADJ_ADJTIME != 0 {
+        if modes != ADJ_OFFSET_SINGLESHOT && modes != ADJ_OFFSET_SS_READ {
+            return Err(Errno::Invalid);
+        }
+        if modes != ADJ_OFFSET_SS_READ && !privileged {
+            return Err(Errno::Perm);
+        }
+    } else if modes != 0 && !privileged {
+        return Err(Errno::Perm);
+    }
+
+    if modes & ADJ_TICK != 0 && !(9000..=11000).contains(&tick) {
+        return Err(Errno::Invalid);
+    }
+    if modes & ADJ_MAXERROR != 0 && !(0..16_000_000).contains(&maxerror) {
+        return Err(Errno::Invalid);
+    }
+    if modes & ADJ_TAI != 0 && constant < 0 {
+        return Err(Errno::Invalid);
+    }
+
+    let mut new_realtime: Option<core::time::Duration> = None;
+    if modes & ADJ_SETOFFSET != 0 {
+        let nano = modes & ADJ_NANO != 0;
+        let max_sub = if nano { 1_000_000_000 } else { 1_000_000 };
+        if !(0..max_sub).contains(&tv_usec) {
+            return Err(Errno::Invalid);
+        }
+        let cur = crate::time::realtime().as_nanos() as i128;
+        let delta = (tv_sec as i128)
+            .checked_mul(1_000_000_000)
+            .and_then(|s| s.checked_add((tv_usec as i128) * if nano { 1 } else { 1_000 }))
+            .ok_or(Errno::Invalid)?;
+        let target = cur.checked_add(delta).ok_or(Errno::Invalid)?;
+        if target < 0 || (target / 1_000_000_000) > crate::time::MAX_SETTOD_SEC as i128 {
+            return Err(Errno::Invalid);
+        }
+        new_realtime = Some(core::time::Duration::new(
+            (target / 1_000_000_000) as u64,
+            (target % 1_000_000_000) as u32,
+        ));
+    }
+
+    if let Some(rt) = new_realtime {
+        crate::time::set_realtime(rt);
+        super::posix_timer::on_realtime_changed();
+        sched::request_realtime_wake();
+    }
+
+    let mut state = NTP_STATE.lock();
+    if modes & ADJ_NANO != 0 {
+        state.status |= STA_NANO;
+    }
+    if modes & ADJ_MICRO != 0 {
+        state.status &= !STA_NANO;
+    }
+    if modes & ADJ_STATUS != 0 {
+        state.status = (state.status & STA_RONLY) | (status & !STA_RONLY);
+    }
+    if modes & ADJ_FREQUENCY != 0 {
+        state.freq = freq.clamp(-32_768_000, 32_768_000);
+    }
+    if modes & ADJ_MAXERROR != 0 {
+        state.maxerror = maxerror;
+    }
+    if modes & ADJ_ESTERROR != 0 {
+        state.esterror = esterror;
+    }
+    if modes & ADJ_TIMECONST != 0 {
+        state.constant = constant.clamp(0, 10);
+    }
+    if modes & ADJ_TAI != 0 {
+        state.tai = constant as i32;
+    }
+    if modes & ADJ_TICK != 0 {
+        state.tick = tick;
+    }
+    if modes == ADJ_OFFSET_SINGLESHOT {
+        state.offset = offset;
+    } else if modes & ADJ_OFFSET != 0 && modes & ADJ_ADJTIME == 0 {
+        let limit = if state.status & STA_NANO != 0 {
+            500_000_000
+        } else {
+            512_000
+        };
+        state.offset = offset.clamp(-limit, limit);
+    }
+
+    let now = crate::time::realtime();
+    let out_sub = if state.status & STA_NANO != 0 {
+        now.subsec_nanos() as i64
+    } else {
+        now.subsec_micros() as i64
+    };
+    let mut raw_out = [0u8; 208];
+    raw_out[0..4].copy_from_slice(&modes.to_ne_bytes());
+    raw_out[8..16].copy_from_slice(&state.offset.to_ne_bytes());
+    raw_out[16..24].copy_from_slice(&state.freq.to_ne_bytes());
+    raw_out[24..32].copy_from_slice(&state.maxerror.to_ne_bytes());
+    raw_out[32..40].copy_from_slice(&state.esterror.to_ne_bytes());
+    raw_out[40..44].copy_from_slice(&state.status.to_ne_bytes());
+    raw_out[48..56].copy_from_slice(&state.constant.to_ne_bytes());
+    raw_out[56..64].copy_from_slice(&state.precision.to_ne_bytes());
+    raw_out[64..72].copy_from_slice(&state.tolerance.to_ne_bytes());
+    raw_out[72..80].copy_from_slice(&(now.as_secs() as i64).to_ne_bytes());
+    raw_out[80..88].copy_from_slice(&out_sub.to_ne_bytes());
+    raw_out[88..96].copy_from_slice(&state.tick.to_ne_bytes());
+    raw_out[160..164].copy_from_slice(&state.tai.to_ne_bytes());
+    let ret = if state.status & (STA_UNSYNC | STA_CLOCKERR) != 0 {
+        TIME_ERROR
+    } else {
+        TIME_OK
+    };
+    drop(state);
+
+    let reg = REGISTRY.lock();
+    let space = reg
+        .group(parent)
+        .and_then(|r| r.space.as_ref())
+        .ok_or(Errno::NoProcess)?
+        .as_space();
+    user_access::copy_to_user(&space, tx_ptr, &raw_out).map_err(|_| Errno::Fault)?;
+    Ok(ret)
+}
+
 fn sched_getaffinity(parent: Pid, pid_arg: usize, len: usize, mask: usize) -> Result<usize, Errno> {
+    if len < core::mem::size_of::<usize>() || len % core::mem::size_of::<usize>() != 0 {
+        return Err(Errno::Invalid);
+    }
     let target = sched_target(parent, pid_arg)?;
     let reg = REGISTRY.lock();
     if reg.thread(target).is_none() {
@@ -4891,9 +5322,7 @@ fn sched_getaffinity(parent: Pid, pid_arg: usize, len: usize, mask: usize) -> Re
         .as_space();
     let n = len.min(8);
     let bits = 1u64.to_ne_bytes();
-    if n > 0 {
-        crate::mm::user_access::copy_to_user(&space, mask, &bits[..n]).map_err(|_| Errno::Fault)?;
-    }
+    crate::mm::user_access::copy_to_user(&space, mask, &bits[..n]).map_err(|_| Errno::Fault)?;
     Ok(n)
 }
 
@@ -4905,6 +5334,16 @@ fn sched_setaffinity(parent: Pid, pid_arg: usize, len: usize, mask: usize) -> Re
     }
     if len == 0 {
         return Err(Errno::Invalid);
+    }
+    let (caller_euid, has_nice) = {
+        let c = &reg.group(parent).ok_or(Errno::NoProcess)?.creds;
+        (c.euid, c.has_cap(super::CAP_SYS_NICE))
+    };
+    if target != parent && !has_nice {
+        let target_creds = &reg.group(target).ok_or(Errno::NoProcess)?.creds;
+        if caller_euid != target_creds.ruid && caller_euid != target_creds.suid {
+            return Err(Errno::Perm);
+        }
     }
     let space = reg
         .group(parent)

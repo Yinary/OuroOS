@@ -424,6 +424,27 @@ pub fn lookup(path: &str) -> Result<u32, Errno> {
     if path == "/proc/version" {
         return Ok(procfs::VERSION);
     }
+    if path == "/proc/cmdline" {
+        return Ok(procfs::CMDLINE);
+    }
+    if path == "/proc/sys/vm" {
+        return Ok(procfs::SYS_VM_DIR);
+    }
+    if path == "/proc/sys/vm/overcommit_memory" {
+        return Ok(procfs::SYS_VM_OVERCOMMIT);
+    }
+    if path == "/proc/sys/fs/lease-break-time" {
+        return Ok(procfs::SYS_FS_LEASE_BREAK);
+    }
+    if path == "/proc/sys/fs/pipe-user-pages-soft" {
+        return Ok(procfs::SYS_FS_PIPE_USER_PAGES_SOFT);
+    }
+    if path == "/proc/sys/kernel/printk" {
+        return Ok(procfs::SYS_KERNEL_PRINTK);
+    }
+    if path == "/proc/sys/kernel/threads-max" {
+        return Ok(procfs::SYS_KERNEL_THREADS_MAX);
+    }
     if path == "/proc/keys" {
         return Ok(procfs::PROC_KEYS);
     }
@@ -548,7 +569,7 @@ pub fn lookup(path: &str) -> Result<u32, Errno> {
         let (pid, file) = parse_proc_pid_path(rest)?;
         let base = procfs::pid_dir_ino(pid);
         return match file {
-            "" => Ok(base),
+            "" | "task" => Ok(base),
             "stat" => Ok(base + 1),
             "cmdline" => Ok(base + 2),
             "status" => Ok(base + 3),
@@ -742,6 +763,24 @@ pub fn stat(ino: u32) -> Result<(u16, u64, u16, u64), Errno> {
     if ino == procfs::VERSION {
         return Ok((0o100444, procfs::version().len() as u64, 1, 0));
     }
+    if ino == procfs::CMDLINE {
+        return Ok((0o100444, procfs::cmdline().len() as u64, 1, 0));
+    }
+    if ino == procfs::SYS_VM_OVERCOMMIT {
+        return Ok((0o100644, procfs::vm_overcommit_memory().len() as u64, 1, 0));
+    }
+    if ino == procfs::SYS_FS_LEASE_BREAK {
+        return Ok((0o100644, procfs::fs_lease_break_time().len() as u64, 1, 0));
+    }
+    if ino == procfs::SYS_FS_PIPE_USER_PAGES_SOFT {
+        return Ok((0o100644, procfs::pipe_user_pages_soft().len() as u64, 1, 0));
+    }
+    if ino == procfs::SYS_KERNEL_PRINTK {
+        return Ok((0o100644, procfs::kernel_printk().len() as u64, 1, 0));
+    }
+    if ino == procfs::SYS_KERNEL_THREADS_MAX {
+        return Ok((0o100644, procfs::kernel_threads_max().len() as u64, 1, 0));
+    }
     if ino == procfs::PROC_KEYS {
         return Ok((0o100444, 0, 1, 0));
     }
@@ -763,6 +802,7 @@ pub fn stat(ino: u32) -> Result<(u16, u64, u16, u64), Errno> {
             | procfs::SYS_KERNEL_DIR
             | procfs::SYS_KERNEL_KEYS_DIR
             | procfs::SYS_FS_DIR
+            | procfs::SYS_VM_DIR
             | procfs::SYS_INOTIFY_DIR
             | procfs::SYS_FS_MQUEUE_DIR
             | procfs::SYSVIPC_DIR
@@ -1343,6 +1383,12 @@ pub fn is_procfs_text(path: &str) -> bool {
             | "/proc/sys/fs/inotify/max_user_watches"
             | "/proc/key-users"
             | "/proc/version"
+            | "/proc/cmdline"
+            | "/proc/sys/vm/overcommit_memory"
+            | "/proc/sys/fs/lease-break-time"
+            | "/proc/sys/fs/pipe-user-pages-soft"
+            | "/proc/sys/kernel/printk"
+            | "/proc/sys/kernel/threads-max"
     ) {
         return true;
     }
@@ -1418,6 +1464,48 @@ pub fn procfs_text(path: &str) -> Result<alloc::string::String, Errno> {
     if path == "/proc/version" {
         let mut s = alloc::string::String::new();
         let src = procfs::version();
+        s.try_reserve_exact(src.len()).map_err(|_| Errno::NoMem)?;
+        s.push_str(src);
+        return Ok(s);
+    }
+    if path == "/proc/cmdline" {
+        let mut s = alloc::string::String::new();
+        let src = procfs::cmdline();
+        s.try_reserve_exact(src.len()).map_err(|_| Errno::NoMem)?;
+        s.push_str(src);
+        return Ok(s);
+    }
+    if path == "/proc/sys/vm/overcommit_memory" {
+        let mut s = alloc::string::String::new();
+        let src = procfs::vm_overcommit_memory();
+        s.try_reserve_exact(src.len()).map_err(|_| Errno::NoMem)?;
+        s.push_str(src);
+        return Ok(s);
+    }
+    if path == "/proc/sys/fs/lease-break-time" {
+        let mut s = alloc::string::String::new();
+        let src = procfs::fs_lease_break_time();
+        s.try_reserve_exact(src.len()).map_err(|_| Errno::NoMem)?;
+        s.push_str(src);
+        return Ok(s);
+    }
+    if path == "/proc/sys/fs/pipe-user-pages-soft" {
+        let mut s = alloc::string::String::new();
+        let src = procfs::pipe_user_pages_soft();
+        s.try_reserve_exact(src.len()).map_err(|_| Errno::NoMem)?;
+        s.push_str(src);
+        return Ok(s);
+    }
+    if path == "/proc/sys/kernel/printk" {
+        let mut s = alloc::string::String::new();
+        let src = procfs::kernel_printk();
+        s.try_reserve_exact(src.len()).map_err(|_| Errno::NoMem)?;
+        s.push_str(src);
+        return Ok(s);
+    }
+    if path == "/proc/sys/kernel/threads-max" {
+        let mut s = alloc::string::String::new();
+        let src = procfs::kernel_threads_max();
         s.try_reserve_exact(src.len()).map_err(|_| Errno::NoMem)?;
         s.push_str(src);
         return Ok(s);
@@ -1546,9 +1634,9 @@ pub fn read(ino: u32, offset: usize, data: &mut [u8]) -> Result<usize, Errno> {
         vfs::classify(ino),
         vfs::BackendKind::Ext4 | vfs::BackendKind::Ext2 | vfs::BackendKind::Fat
     ) {
-        if let Ok((mode, ..)) = stat(ino) {
+        if let Ok((mode, size, ..)) = stat(ino) {
             if mode & 0xf000 == 0x8000 {
-                return cache::read_cached(ino, offset, data);
+                return cache::read_cached(ino, size as usize, offset, data);
             }
         }
     }

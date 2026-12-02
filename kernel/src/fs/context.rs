@@ -295,6 +295,9 @@ impl Drop for OpenFile {
                     fs::inotify::notify_path_event(*ino, path, directory.is_some(), mask);
                 }
                 if directory.is_none() {
+                    if self.flags & 0x200000 == 0 {
+                        fs::locks::note_inode_close(*ino, self.flags & 3 != 0);
+                    }
                     fs::release(*ino);
                 }
             }
@@ -385,9 +388,10 @@ struct Descriptor {
     cloexec: bool,
 }
 
-/// 进程文件系统属性（cwd 与 umask），经 `Arc<Mutex<_>>` 支持 `CLONE_FS` 跨进程共享。
+/// 进程文件系统属性（cwd、root 与 umask），经 `Arc<Mutex<_>>` 支持 `CLONE_FS` 跨进程共享。
 struct FsAttrs {
     cwd: Arc<DirectoryPath>,
+    root: String,
     umask: u16,
 }
 
@@ -431,6 +435,7 @@ impl Context {
         Ok(Self {
             fs_attrs: crate::fs::try_arc(Mutex::new(FsAttrs {
                 cwd: directory_path(string("/")?, None)?,
+                root: string("/")?,
                 umask: 0o022,
             }))?,
             fds: crate::fs::try_arc(Mutex::new(fds))?,
@@ -460,6 +465,7 @@ impl Context {
             let guard = self.fs_attrs.lock();
             let copy = FsAttrs {
                 cwd: guard.cwd.clone(),
+                root: string(&guard.root)?,
                 umask: guard.umask,
             };
             drop(guard);
@@ -493,6 +499,50 @@ impl Context {
         self.fds = crate::fs::try_arc(Mutex::new(copy))?;
         Ok(())
     }
+    /// 若文件系统属性（cwd/umask）与其他进程共享（`CLONE_FS`），复制为独立私有副本（`unshare(CLONE_FS)` 用）。
+    pub(crate) fn unshare_fs(&mut self) -> Result<(), Errno> {
+        if Arc::strong_count(&self.fs_attrs) <= 1 {
+            return Ok(());
+        }
+        let guard = self.fs_attrs.lock();
+        let copy = FsAttrs {
+            cwd: guard.cwd.clone(),
+            root: string(&guard.root)?,
+            umask: guard.umask,
+        };
+        drop(guard);
+        self.fs_attrs = crate::fs::try_arc(Mutex::new(copy))?;
+        Ok(())
+    }
+    /// 设置本进程根目录（chroot(2)）；新路径须为已解析的规范绝对路径。
+    pub(crate) fn set_root(&mut self, path: String) -> Result<(), Errno> {
+        self.fs_attrs.lock().root = path;
+        Ok(())
+    }
+
+    fn root_path(&self) -> Result<String, Errno> {
+        let guard = self.fs_attrs.lock();
+        string(&guard.root)
+    }
+
+    /// 将以 `/` 开头的路径拼接到当前进程根目录之下（`root == "/"` 时原样返回）。
+    fn apply_root(&self, input: &str) -> Result<String, Errno> {
+        let root = self.root_path()?;
+        if root == "/" {
+            return string(input);
+        }
+        let suffix = input.trim_start_matches('/');
+        if suffix.is_empty() {
+            return Ok(root);
+        }
+        let mut out = root;
+        out.try_reserve(1 + suffix.len())
+            .map_err(|_| Errno::NoMem)?;
+        out.push('/');
+        out.push_str(suffix);
+        Ok(out)
+    }
+
     /// 返回描述符表对象的稳定内核标识（供 `kcmp(KCMP_FILES)` 使用）。
     pub(crate) fn files_id(&self) -> usize {
         Arc::as_ptr(&self.fds) as usize
@@ -719,13 +769,15 @@ impl Context {
         if input.is_empty() {
             return Err(Errno::NoEntry);
         }
+        let root = self.root_path()?;
         let mut out = if input.starts_with('/') {
-            string("/")?
+            string(&root)?
         } else if dir as isize == -100 {
             self.cwd()?
         } else {
             self.get(dir)?.lock().directory_path()?
         };
+        let clamp_len = if root == "/" { 1 } else { root.len() };
         out.try_reserve(input.len() + 1).map_err(|_| Errno::NoMem)?;
         let mut parent_end = None;
         for component in input.split('/') {
@@ -735,8 +787,14 @@ impl Context {
                     directory(&out)?;
                     parent_end = None;
                     if component == ".." {
-                        if let Some(i) = out.rfind('/') {
-                            out.truncate(i.max(1));
+                        if root == "/" || (out.starts_with(&root) && out.len() > clamp_len) {
+                            if let Some(i) = out.rfind('/') {
+                                out.truncate(i.max(clamp_len));
+                            }
+                        } else if root != "/" && !out.starts_with(&root) {
+                            if let Some(i) = out.rfind('/') {
+                                out.truncate(i.max(1));
+                            }
                         }
                     }
                 }
@@ -811,7 +869,8 @@ impl Context {
             return Err(Errno::NoEntry);
         }
         if input.starts_with('/') {
-            return fs::query(input, follow);
+            let rooted = self.apply_root(input)?;
+            return fs::query(&rooted, follow);
         }
         let abs = self.absolute_path(dir, input)?;
         if let Some(res) = super::pty::query_dev_pty_metadata(&abs) {
@@ -848,7 +907,7 @@ impl Context {
             return Err(Errno::NoEntry);
         }
         let target = if input.starts_with('/') {
-            None
+            Some(self.apply_root(input)?)
         } else {
             Some(self.absolute_path(dir, input)?)
         };
@@ -1094,13 +1153,19 @@ impl Context {
             return Err(Errno::NoEntry);
         }
         let base = if path.starts_with('/') {
-            string("/")?
+            self.root_path()?
         } else if dir as isize == -100 {
             self.cwd()?
         } else {
             self.get(dir)?.lock().directory_path()?
         };
-        fs::metadata::resolve_with_credentials(&base, path, follow, credentials)
+        let rel = if path.starts_with('/') && base != "/" {
+            path.trim_start_matches('/')
+        } else {
+            path
+        };
+        let rel = if rel.is_empty() { "." } else { rel };
+        fs::metadata::resolve_with_credentials(&base, rel, follow, credentials)
     }
 
     /// 查询 access 权限；flags 控制身份、末项链接与空路径 FD 查询。
@@ -1117,13 +1182,19 @@ impl Context {
             self.query(dir, path, flags & 0x1000 != 0, false)?
         } else {
             let base = if path.starts_with('/') {
-                string("/")?
+                self.root_path()?
             } else if dir as isize == -100 {
                 self.cwd()?
             } else {
                 self.get(dir)?.lock().directory_path()?
             };
-            fs::metadata::resolve_with_identity(&base, path, flags & 0x100 == 0, identity)?.1
+            let rel = if path.starts_with('/') && base != "/" {
+                path.trim_start_matches('/')
+            } else {
+                path
+            };
+            let rel = if rel.is_empty() { "." } else { rel };
+            fs::metadata::resolve_with_identity(&base, rel, flags & 0x100 == 0, identity)?.1
         };
         if mode & 2 != 0 && matches!(info.mode & 0xf000, 0x4000 | 0x8000 | 0xa000) {
             fs::check_write_access(info.inode_handle())?;
@@ -1132,22 +1203,36 @@ impl Context {
         Ok(())
     }
 
-    /// 删除末项名称，符号链接按其自身的 inode 处理。
-    pub(crate) fn unlink(&self, dir: usize, input: &str) -> Result<(), Errno> {
+    /// 删除末项名称，符号链接按其自身的 inode 处理；校验父目录写/搜索权限与粘滞位。
+    pub(crate) fn unlink(
+        &self,
+        dir: usize,
+        input: &str,
+        credentials: &crate::task::Credentials,
+    ) -> Result<(), Errno> {
         let path = input.trim_end_matches('/');
         let path = if path.is_empty() && !input.is_empty() {
             "/"
         } else {
             path
         };
-        let source = self.query(dir, path, false, false)?;
+        let source = self.query_with_credentials(dir, path, false, credentials)?;
         if source.mode & 0xf000 == 0x4000 {
             return Err(Errno::IsDir);
         }
         if input.ends_with('/') {
             return Err(Errno::NotDir);
         }
-        let (_, parent, name) = self.entry_path(dir, input, None)?;
+        let (_, parent, name) = self.entry_path(dir, input, Some(credentials))?;
+        let parent_meta = fs::metadata::metadata(parent)?;
+        parent_meta.check_directory_access(credentials, 3)?;
+        if parent_meta.mode & 0o1000 != 0
+            && !credentials.has_cap(crate::task::CAP_FOWNER)
+            && credentials.fsuid != parent_meta.uid
+            && credentials.fsuid != source.uid
+        {
+            return Err(Errno::Perm);
+        }
         fs::unlink(parent, source.inode_handle(), &name)
     }
 
@@ -1157,7 +1242,7 @@ impl Context {
             return Err(Errno::NoEntry);
         }
         if input.starts_with('/') {
-            return string(input);
+            return self.apply_root(input);
         }
         let mut base = if dir as isize == -100 {
             self.cwd()?
@@ -1253,14 +1338,34 @@ impl Context {
             return Err(Errno::Perm);
         }
 
-        let (old_path, old_parent, old_name) = self.entry_path(old_dir, old, None)?;
-        let (new_path, new_parent, new_name) = self.entry_path(new_dir, new, None)?;
+        let (old_path, old_parent, old_name) = self.entry_path(old_dir, old, Some(credentials))?;
+        let (new_path, new_parent, new_name) = self.entry_path(new_dir, new, Some(credentials))?;
+        let old_parent_meta = fs::metadata::metadata(old_parent)?;
+        old_parent_meta.check_directory_access(credentials, 3)?;
+        let new_parent_meta = fs::metadata::metadata(new_parent)?;
+        new_parent_meta.check_directory_access(credentials, 3)?;
         let source = fs::query(&old_path, false)?;
         let target = match fs::query(&new_path, false) {
             Ok(info) => Some(info),
             Err(Errno::NoEntry) => None,
             Err(error) => return Err(error),
         };
+        if old_parent_meta.mode & 0o1000 != 0
+            && !credentials.has_cap(crate::task::CAP_FOWNER)
+            && credentials.fsuid != old_parent_meta.uid
+            && credentials.fsuid != source.uid
+        {
+            return Err(Errno::Perm);
+        }
+        if let Some(ref dst) = target {
+            if new_parent_meta.mode & 0o1000 != 0
+                && !credentials.has_cap(crate::task::CAP_FOWNER)
+                && credentials.fsuid != new_parent_meta.uid
+                && credentials.fsuid != dst.uid
+            {
+                return Err(Errno::Perm);
+            }
+        }
         if exchange {
             let Some(ref dst) = target else {
                 return Err(Errno::NoEntry);
@@ -1507,19 +1612,21 @@ impl Context {
         } else {
             None
         };
-        let fd = self.install(
-            fs::try_arc(Mutex::new(OpenFile {
-                ofd_id: next_ofd_id(),
-                kind: Kind::Inode {
-                    ino,
-                    path,
-                    directory,
-                },
-                offset: 0,
-                flags: flags & !OPEN_CREATION_FLAGS,
-            }))?,
-            cloexec,
-        )?;
+        let track_open = !is_directory && flags & 0x200000 == 0;
+        let file = fs::try_arc(Mutex::new(OpenFile {
+            ofd_id: next_ofd_id(),
+            kind: Kind::Inode {
+                ino,
+                path,
+                directory,
+            },
+            offset: 0,
+            flags: flags & !OPEN_CREATION_FLAGS,
+        }))?;
+        if track_open {
+            fs::locks::note_inode_open(ino, flags & 3 != 0);
+        }
+        let fd = self.install(file, cloexec)?;
         if let Some(ev_path) = open_ev_path {
             fs::inotify::notify_path_event(ino, &ev_path, is_directory, fs::inotify::IN_OPEN);
         }
@@ -1549,7 +1656,8 @@ impl Context {
                 return Err(e);
             }
         };
-        // 若 install 失败，file Drop 会调用 fs::release(ino)。
+        // 若 install 失败，file Drop 会调用 fs::release(ino) 并扣减打开计数。
+        fs::locks::note_inode_open(ino, true);
         self.install(file, cloexec)
     }
 
@@ -1914,6 +2022,9 @@ impl Context {
         const TCSETS: usize = 0x5402;
         const TCSETSW: usize = 0x5403;
         const TCSETSF: usize = 0x5404;
+        const TCGETA: usize = 0x5405;
+        const SIOCGIFNAME: usize = 0x8910;
+        const SIOCGIFINDEX: usize = 0x8933;
         const TCSBRK: usize = 0x5409;
         const TCFLSH: usize = 0x540B;
         const TIOCGPGRP: usize = 0x540F;
@@ -2021,6 +2132,23 @@ impl Context {
                         None => CONSOLE_TTY.lock().encode_termios(),
                     };
                     crate::mm::user_access::copy_to_user(space, arg, &bytes)
+                        .map_err(|_| Errno::Fault)?;
+                    return Ok(0);
+                }
+                TCGETA => {
+                    let termios = match pty_pair.as_ref() {
+                        Some(pair) => pair.lock().tty.encode_termios(),
+                        None => CONSOLE_TTY.lock().encode_termios(),
+                    };
+                    // Linux struct termio（18 字节：iflag/oflag/cflag/lflag u16 + line u8 + cc[8] + pad）
+                    let mut raw = [0u8; 18];
+                    raw[0..2].copy_from_slice(&termios[0..2]);
+                    raw[2..4].copy_from_slice(&termios[4..6]);
+                    raw[4..6].copy_from_slice(&termios[8..10]);
+                    raw[6..8].copy_from_slice(&termios[12..14]);
+                    raw[8] = termios[16];
+                    raw[9..17].copy_from_slice(&termios[17..25]);
+                    crate::mm::user_access::copy_to_user(space, arg, &raw)
                         .map_err(|_| Errno::Fault)?;
                     return Ok(0);
                 }
@@ -2317,6 +2445,37 @@ impl Context {
         }
 
         let f = file.lock();
+        if let Kind::Socket { .. } = &f.kind {
+            // Linux ifreq（40 字节：ifr_name[16] + ifr_ifindex i32 @ offset 16）
+            if cmd == SIOCGIFINDEX {
+                let mut ifreq = [0u8; 40];
+                crate::mm::user_access::copy_from_user(space, arg, &mut ifreq)
+                    .map_err(|_| Errno::Fault)?;
+                let nul = ifreq[..16].iter().position(|&b| b == 0).unwrap_or(16);
+                if &ifreq[..nul] == b"lo" {
+                    ifreq[16..20].copy_from_slice(&1i32.to_ne_bytes());
+                    crate::mm::user_access::copy_to_user(space, arg, &ifreq)
+                        .map_err(|_| Errno::Fault)?;
+                    return Ok(0);
+                }
+                return Err(Errno::NoDevice);
+            }
+            if cmd == SIOCGIFNAME {
+                let mut ifreq = [0u8; 40];
+                crate::mm::user_access::copy_from_user(space, arg, &mut ifreq)
+                    .map_err(|_| Errno::Fault)?;
+                let idx = i32::from_ne_bytes([ifreq[16], ifreq[17], ifreq[18], ifreq[19]]);
+                if idx == 1 {
+                    ifreq[..16].fill(0);
+                    ifreq[0] = b'l';
+                    ifreq[1] = b'o';
+                    crate::mm::user_access::copy_to_user(space, arg, &ifreq)
+                        .map_err(|_| Errno::Fault)?;
+                    return Ok(0);
+                }
+                return Err(Errno::NoDevice);
+            }
+        }
         if let (BLKGETSIZE64, Kind::DevBlk { len, .. }) = (cmd, &f.kind) {
             crate::mm::user_access::copy_to_user(space, arg, &len.to_ne_bytes())
                 .map_err(|_| Errno::Fault)?;
@@ -2577,7 +2736,7 @@ impl Context {
                 ino: None,
             },
             offset: 0,
-            flags: flags & 0x800,
+            flags: flags & (0x800 | 0x4000),
         }))?;
         let w = fs::try_arc(Mutex::new(OpenFile {
             ofd_id: next_ofd_id(),
@@ -2589,7 +2748,7 @@ impl Context {
                 ino: None,
             },
             offset: 0,
-            flags: (flags & 0x800) | 1,
+            flags: (flags & (0x800 | 0x4000)) | 1,
         }))?;
         let rfd = self.install(r, flags & 0x80000 != 0)?;
         let wfd = match self.install(w, flags & 0x80000 != 0) {
@@ -2766,10 +2925,13 @@ impl Context {
         self.install(file, cloexec)
     }
 
-    /// 查询 FD 对应的套接字句柄与当前 O_NONBLOCK 状态；非套接字返回 ENOTSOCK。
+    /// 查询 FD 对应的套接字句柄与当前 O_NONBLOCK 状态；O_PATH 返回 EBADF，非套接字返回 ENOTSOCK。
     pub(crate) fn socket_id(&self, fd: usize) -> Result<(crate::net::SocketId, bool), Errno> {
         let handle = self.get(fd)?;
         let f = handle.lock();
+        if f.flags & 0x200000 != 0 {
+            return Err(Errno::BadF);
+        }
         match f.kind {
             Kind::Socket(id) => Ok((id, f.flags & 0x800 != 0)),
             _ => Err(Errno::NotSock),
@@ -4572,6 +4734,9 @@ fn open_executable_inode(
         }
     }
     let len = usize::try_from(meta.size).map_err(|_| Errno::NoMem)?;
+    if fs::locks::has_open_writers(ino) {
+        return Err(Errno::TxtBsy);
+    }
     fs::retain(ino)?;
     Ok(ExecutableFile {
         ino,

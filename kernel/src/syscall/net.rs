@@ -23,7 +23,42 @@ use crate::{
 };
 
 const MAX_OPTVAL_LEN: usize = 512;
-const MAX_SENDRECV_CHUNK: usize = 65536;
+const NET_STACK_BUF: usize = 1024;
+const MAX_SENDRECV_CHUNK: usize = 262_144;
+static NET_SCRATCH: spin::Mutex<Option<Vec<u8>>> = spin::Mutex::new(None);
+
+struct NetScratchBuf(Vec<u8>);
+
+impl NetScratchBuf {
+    fn acquire(need: usize) -> Result<Self, Errno> {
+        if let Some(mut buf) = NET_SCRATCH.lock().take() {
+            if buf.len() >= need {
+                return Ok(Self(buf));
+            }
+            let target = MAX_SENDRECV_CHUNK.max(need);
+            buf.clear();
+            buf.try_reserve_exact(target).map_err(|_| Errno::NoMem)?;
+            buf.resize(target, 0);
+            return Ok(Self(buf));
+        }
+        let target = MAX_SENDRECV_CHUNK.max(need);
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(target).map_err(|_| Errno::NoMem)?;
+        buf.resize(target, 0);
+        Ok(Self(buf))
+    }
+}
+
+impl Drop for NetScratchBuf {
+    fn drop(&mut self) {
+        if self.0.len() == MAX_SENDRECV_CHUNK {
+            let mut pool = NET_SCRATCH.lock();
+            if pool.is_none() {
+                *pool = Some(core::mem::take(&mut self.0));
+            }
+        }
+    }
+}
 
 /// 阻塞型套接字调用的结果：立即完成或挂起等待。
 pub(crate) enum NetFlow {
@@ -310,23 +345,29 @@ pub(crate) fn dispatch_sync(
                         return Err(Errno::AfNoSupport);
                     }
                     if path.first() != Some(&0) {
+                        if net::is_unix_bound(id)? {
+                            return Err(Errno::Invalid);
+                        }
                         let s = core::str::from_utf8(&path).map_err(|_| Errno::Invalid)?;
                         let (canonical, parent, name) =
                             fs.resolve_parent_entry((-100isize) as usize, s, Errno::AddrInUse)?;
                         match crate::fs::query(&canonical, false) {
                             Ok(_) => return Err(Errno::AddrInUse),
                             Err(Errno::NoEntry) => {
-                                crate::fs::create_node(
+                                let ino = crate::fs::create_node(
                                     parent,
                                     &name,
                                     0xc000 | fs.creation_mode(0o777),
                                     0,
                                     (0, 0),
                                 )?;
+                                if let Err(e) = net::bind_unix(id, canonical.into_bytes()) {
+                                    let _ = crate::fs::unlink(parent, ino, &name);
+                                    return Err(e);
+                                }
                             }
                             Err(e) => return Err(e),
                         }
-                        net::bind_unix(id, canonical.into_bytes())?;
                     } else {
                         net::bind_unix(id, path)?;
                     }
@@ -499,16 +540,24 @@ pub(crate) fn dispatch_blocking(
             let flags = args[3] as u32;
             let dst = send_address(space, fs, id, args[4], args[5] as u32 as usize)?;
             let take = len.min(MAX_SENDRECV_CHUNK);
-            let mut kbuf = Vec::new();
-            if take > 0 {
+            let res = if take == 0 {
+                net::sendto(id, &[], flags, dst, nonblock)
+            } else {
                 if buf_ptr == 0 {
                     return Err(Errno::Fault);
                 }
-                kbuf.try_reserve_exact(take).map_err(|_| Errno::NoMem)?;
-                kbuf.resize(take, 0);
-                user_access::copy_from_user(space, buf_ptr, &mut kbuf).map_err(|_| Errno::Fault)?;
-            }
-            let res = net::sendto(id, &kbuf, flags, dst, nonblock);
+                if take <= NET_STACK_BUF {
+                    let mut sbuf = [0u8; NET_STACK_BUF];
+                    user_access::copy_from_user(space, buf_ptr, &mut sbuf[..take])
+                        .map_err(|_| Errno::Fault)?;
+                    net::sendto(id, &sbuf[..take], flags, dst, nonblock)
+                } else {
+                    let mut scratch = NetScratchBuf::acquire(take)?;
+                    user_access::copy_from_user(space, buf_ptr, &mut scratch.0[..take])
+                        .map_err(|_| Errno::Fault)?;
+                    net::sendto(id, &scratch.0[..take], flags, dst, nonblock)
+                }
+            };
             if res == Err(Errno::Pipe) && (flags & MSG_NOSIGNAL == 0) {
                 signal.generate(
                     SIGPIPE,
@@ -530,15 +579,7 @@ pub(crate) fn dispatch_blocking(
             let src_addr_ptr = args[4];
             let src_len_ptr = args[5];
             let take = len.min(MAX_SENDRECV_CHUNK);
-            let mut kbuf = Vec::new();
-            if take > 0 {
-                if buf_ptr == 0 {
-                    return Err(Errno::Fault);
-                }
-                kbuf.try_reserve_exact(take).map_err(|_| Errno::NoMem)?;
-                kbuf.resize(take, 0);
-            }
-            net::recvfrom(id, &mut kbuf, flags, nonblock, |data, src| {
+            let deliver = |data: &[u8], src: Option<SocketAddr>| {
                 if !data.is_empty() {
                     user_access::copy_to_user(space, buf_ptr, data).map_err(|_| Errno::Fault)?;
                 }
@@ -546,7 +587,21 @@ pub(crate) fn dispatch_blocking(
                     write_recv_addr(space, src_addr_ptr, src_len_ptr, src)?;
                 }
                 Ok(data.len())
-            })
+            };
+            if take == 0 {
+                net::recvfrom(id, &mut [], flags, nonblock, deliver)
+            } else {
+                if buf_ptr == 0 {
+                    return Err(Errno::Fault);
+                }
+                if take <= NET_STACK_BUF {
+                    let mut sbuf = [0u8; NET_STACK_BUF];
+                    net::recvfrom(id, &mut sbuf[..take], flags, nonblock, deliver)
+                } else {
+                    let mut scratch = NetScratchBuf::acquire(take)?;
+                    net::recvfrom(id, &mut scratch.0[..take], flags, nonblock, deliver)
+                }
+            }
         })(),
         sysnr::SENDMSG => do_sendmsg(
             space,

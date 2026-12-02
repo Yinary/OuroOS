@@ -75,12 +75,20 @@ pub struct VmArea {
     pub end: usize,
     /// 请求权限；不支持 NX 时实际权限还含 X，实际权限由 translate 返回。
     pub flags: MappingFlags,
+    /// 请求权限为仅写（PROT_WRITE 且不含 PROT_READ）；硬件 PTE 仍含 R，/proc/maps 按此输出 `-w`。
+    pub write_only: bool,
     pub kind: AreaKind,
     pub locked: bool,
     onfault: bool,
     shared_file: bool,
     no_fork: bool,
     wipe_on_fork: bool,
+}
+impl VmArea {
+    /// 判断该区域在 `/proc/<pid>/maps` 中是否为共享映射（`s`）。
+    pub fn is_shared(&self) -> bool {
+        matches!(self.kind, AreaKind::SharedAnonymous) || self.shared_file
+    }
 }
 /// 区域页的后备；未调入的文件页没有物理地址。
 pub(crate) enum Backing {
@@ -245,6 +253,15 @@ impl UserAddressSpace {
     /// 当前驻留物理页数（4 KiB 页，供 `/proc/<pid>/stat` 的 rss 字段）。
     pub fn rss_pages(&self) -> usize {
         self.rss_pages.get()
+    }
+
+    /// 当前已锁页映射总大小，单位 KiB（供 `/proc/<pid>/status` 的 `VmLck` 字段）。
+    pub fn locked_kib(&self) -> u64 {
+        self.areas
+            .iter()
+            .filter(|a| a.locked)
+            .map(|a| ((a.end - a.start) / 1024) as u64)
+            .sum()
     }
 
     /// 历史最大常驻集大小（KiB，对应 `getrusage` 的 `ru_maxrss`）。
@@ -477,6 +494,7 @@ impl UserAddressSpace {
             start,
             end,
             flags,
+            write_only: false,
             kind,
             locked: self.lock_future,
             onfault: self.lock_future && self.lock_onfault,
@@ -517,6 +535,7 @@ impl UserAddressSpace {
             start,
             end,
             flags,
+            write_only: false,
             kind: AreaKind::Anonymous,
             locked: self.lock_future,
             onfault: self.lock_future && self.lock_onfault,
@@ -959,6 +978,7 @@ impl UserAddressSpace {
             start,
             end,
             flags,
+            write_only: false,
             kind: AreaKind::Anonymous,
             locked: self.lock_future,
             onfault: self.lock_future && self.lock_onfault,
@@ -1130,6 +1150,23 @@ impl UserAddressSpace {
         Ok(())
     }
 
+    /// 标记区间是否为请求仅写权限（`PROT_WRITE` 不含 `PROT_READ`），供 `/proc/<pid>/maps` 输出。
+    pub fn set_write_only(&mut self, start: usize, count: usize, write_only: bool) {
+        let Ok(end) = end_of(start, count) else {
+            return;
+        };
+        let mut changed = false;
+        for a in &mut self.areas {
+            if a.start >= start && a.end <= end && a.write_only != write_only {
+                a.write_only = write_only;
+                changed = true;
+            }
+        }
+        if changed {
+            self.coalesce();
+        }
+    }
+
     /// 修改锁页属性；普通锁页先填充页面，on-fault 只记录属性。
     pub fn lock_range(
         &mut self,
@@ -1137,10 +1174,14 @@ impl UserAddressSpace {
         count: usize,
         locked: bool,
         on_fault: bool,
+        capable_ipc_lock: bool,
     ) -> Result<(), MapError> {
         let end = end_of(start, count)?;
         self.advise(start, count, false)?;
-        if locked {
+        if locked && !capable_ipc_lock {
+            if self.limits[2][0] == 0 {
+                return Err(MapError::PermissionDenied);
+            }
             let mut bytes = end - start;
             for a in &self.areas {
                 if a.locked {
@@ -1744,6 +1785,7 @@ impl UserAddressSpace {
             start,
             end,
             flags,
+            write_only: false,
             kind,
             locked: self.lock_future,
             onfault: self.lock_future && self.lock_onfault,
@@ -1863,6 +1905,7 @@ impl UserAddressSpace {
             start,
             end,
             flags,
+            write_only: false,
             kind,
             locked: self.lock_future,
             onfault: self.lock_future && self.lock_onfault,
@@ -2025,6 +2068,7 @@ impl UserAddressSpace {
             let (a, b) = (self.areas[i - 1], self.areas[i]);
             if a.end == b.start
                 && a.flags == b.flags
+                && a.write_only == b.write_only
                 && a.kind == b.kind
                 && a.no_fork == b.no_fork
                 && a.wipe_on_fork == b.wipe_on_fork

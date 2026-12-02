@@ -53,15 +53,20 @@ impl ExitInfo {
 /// Linux 能力位编号（include/uapi/linux/capability.h）。
 pub const CAP_DAC_OVERRIDE: u32 = 1;
 pub const CAP_DAC_READ_SEARCH: u32 = 2;
+pub const CAP_FOWNER: u32 = 3;
+pub const CAP_FSETID: u32 = 4;
 pub const CAP_KILL: u32 = 5;
 pub const CAP_SETPCAP: u32 = 8;
 pub const CAP_NET_BIND_SERVICE: u32 = 10;
 pub const CAP_IPC_LOCK: u32 = 14;
 pub const CAP_IPC_OWNER: u32 = 15;
+pub const CAP_SYS_CHROOT: u32 = 18;
 pub const CAP_SYS_ADMIN: u32 = 21;
+pub const CAP_SYS_BOOT: u32 = 22;
 pub const CAP_SYS_NICE: u32 = 23;
 pub const CAP_SYS_RESOURCE: u32 = 24;
 pub const CAP_SYS_TIME: u32 = 25;
+pub const CAP_SYSLOG: u32 = 34;
 pub const CAP_WAKE_ALARM: u32 = 35;
 
 /// 进程凭证：真实、有效、保存的用户号与组号，文件系统访问用的号，补充组与能力集。
@@ -281,6 +286,8 @@ pub struct ProcStatSnapshot {
     pub vsize: u64,
     /// 当前驻留物理页数（`/proc/<pid>/stat` 字段 24）。
     pub rss: usize,
+    /// 已锁页映射总大小，单位 KiB（`/proc/<pid>/status` `VmLck` 字段）。
+    pub vmlck_kib: u64,
 }
 
 /// 作业控制停止/继续状态与待向父进程上报的 wait 事件（一进程组一份）。
@@ -446,6 +453,8 @@ pub struct ThreadRecord {
     pub default_timer_slack_ns: u64,
     /// PR_SET_NO_NEW_PRIVS：置位后不可撤销，跨 fork/clone/exec 继承。
     pub no_new_privs: bool,
+    /// PR_SET_SECCOMP 模式（0 = 禁用，1 = SECCOMP_MODE_STRICT；跨 fork/clone/exec 继承）。
+    pub seccomp_mode: u8,
     /// 阻塞管道大块写入跨挂起重启时的已写字节数（仅在返回 WouldBlock 保留 syscall PC 时非零）。
     pub pipe_write_done: usize,
     /// 线程私有密钥环 serial（0 表示尚未创建，零堆分配）。
@@ -1170,6 +1179,8 @@ pub(crate) struct ProcEntry {
     pub ids: [u32; 8],
     /// PR_SET_NO_NEW_PRIVS 状态（/proc/<pid>/status 的 NoNewPrivs 字段）。
     pub no_new_privs: bool,
+    /// PR_SET_SECCOMP 模式（/proc/<pid>/status 的 Seccomp 字段）。
+    pub seccomp_mode: u8,
     /// PR_SET_TIMERSLACK 当前值（/proc/<pid>/timerslack_ns）。
     pub timer_slack_ns: u64,
     /// `/proc/<pid>/stat` 统计快照（缺页、CPU tick、线程数、虚存与常驻页）。
@@ -1200,6 +1211,7 @@ pub(crate) fn proc_table_push(pid: Pid, name: &'static str, ppid: Pid, user: boo
         sid: pid as u32,
         ids: [0; 8],
         no_new_privs: false,
+        seccomp_mode: 0,
         timer_slack_ns: DEFAULT_TIMER_SLACK_NS,
         stats: ProcStatSnapshot {
             num_threads: 1,
@@ -1231,14 +1243,14 @@ fn proc_sync_stats_holding(reg: &Registry, pid: Pid) {
         return;
     };
     let own = rec.self_rusage();
-    let (vsize, rss) = rec
+    let (vsize, rss, vmlck_kib) = rec
         .space
         .as_ref()
         .map(|s| {
             let sp = s.as_space();
-            (sp.vsize_bytes(), sp.rss_pages())
+            (sp.vsize_bytes(), sp.rss_pages(), sp.locked_kib())
         })
-        .unwrap_or((0, 0));
+        .unwrap_or((0, 0, 0));
     let num_threads = reg
         .threads
         .iter()
@@ -1259,6 +1271,7 @@ fn proc_sync_stats_holding(reg: &Registry, pid: Pid) {
             num_threads,
             vsize,
             rss,
+            vmlck_kib,
         },
     );
 }
@@ -1274,6 +1287,13 @@ pub(crate) fn proc_table_set_comm(pid: Pid, comm: [u8; 16]) {
 pub(crate) fn proc_table_set_no_new_privs(pid: Pid, value: bool) {
     if let Some(e) = PROC_TABLE.lock().iter_mut().find(|e| e.pid as Pid == pid) {
         e.no_new_privs = value;
+    }
+}
+
+/// 更新快照中的 Seccomp 模式。
+pub(crate) fn proc_table_set_seccomp(pid: Pid, mode: u8) {
+    if let Some(e) = PROC_TABLE.lock().iter_mut().find(|e| e.pid as Pid == pid) {
+        e.seccomp_mode = mode;
     }
 }
 
@@ -1310,6 +1330,15 @@ pub fn proc_table_no_new_privs(pid: u32) -> bool {
         .iter()
         .find(|e| e.pid == pid)
         .is_some_and(|e| e.no_new_privs)
+}
+
+/// FS 读接口：按 pid 取 Seccomp 模式。
+pub fn proc_table_seccomp(pid: u32) -> u8 {
+    PROC_TABLE
+        .lock()
+        .iter()
+        .find(|e| e.pid == pid)
+        .map_or(0, |e| e.seccomp_mode)
 }
 
 /// FS 读接口：按 pid 取 timer_slack_ns。
@@ -1683,6 +1712,7 @@ mod registry {
             timer_slack_ns: DEFAULT_TIMER_SLACK_NS,
             default_timer_slack_ns: DEFAULT_TIMER_SLACK_NS,
             no_new_privs: false,
+            seccomp_mode: 0,
             pipe_write_done: 0,
             thread_keyring: 0,
         });
@@ -1695,11 +1725,13 @@ mod registry {
         let mut comm = comm_from_bytes(b"thread");
         let mut timer_slack_ns = DEFAULT_TIMER_SLACK_NS;
         let mut no_new_privs = false;
+        let mut seccomp_mode = 0;
         if let Some(parent) = reg.thread(parent_tid) {
             signal.clone_thread_from(&parent.signal);
             comm = parent.comm;
             timer_slack_ns = parent.timer_slack_ns;
             no_new_privs = parent.no_new_privs;
+            seccomp_mode = parent.seccomp_mode;
         }
         reg.threads.push(ThreadRecord {
             tid,
@@ -1712,6 +1744,7 @@ mod registry {
             timer_slack_ns,
             default_timer_slack_ns: timer_slack_ns,
             no_new_privs,
+            seccomp_mode,
             pipe_write_done: 0,
             thread_keyring: 0,
         });

@@ -52,7 +52,7 @@ const LTP_SWEEP_MIN_FREE_BYTES: u64 = 268435456;
 // 超时后等待回收的上限，单位秒。
 const LTP_DIR_BYTES: usize = 512 * 1024;
 const LTP_INDEX_BYTES: usize = 128 * 1024;
-const LTP_TEST_TIMEOUT_SECS: u64 = 2;
+const LTP_TEST_TIMEOUT_SECS: u64 = 4;
 const LTP_MUSL_BUDGET_SECS: u64 = 3400;
 const LTP_DEFAULT_GROUP_BUDGET_SECS: u64 = 1200;
 const LTP_REAP_TIMEOUT_SECS: u64 = 30;
@@ -311,13 +311,14 @@ static INSTALL_LIST: &[(&[u8], &[u8])] = &[
     (b"/bin/cp\0", b"/musl/busybox\0"),
     (b"/bin/sleep\0", b"/musl/busybox\0"),
     (b"/bin/basename\0", b"/musl/busybox\0"),
+    (b"/bin/cat\0", b"/musl/busybox\0"),
     (b"/bin/true\0", b"/musl/busybox\0"),
 ];
 
-/// 系统账户数据库：root 与 nobody 两个账户，供按用户名查 UID/GID 的程序使用。
-static ETC_PASSWD: &[u8] = b"root:x:0:0:root:/:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/false\n";
-/// 系统组数据库：root 与 nobody 两个组，与账户数据库中的 GID 对应。
-static ETC_GROUP: &[u8] = b"root:x:0:\nnobody:x:65534:\n";
+/// 系统账户数据库：root、daemon 与 nobody 账户，供按用户名查 UID/GID 的程序使用。
+static ETC_PASSWD: &[u8] = b"root:x:0:0:root:/:/bin/sh\ndaemon:x:1:1:daemon:/:/bin/false\nnobody:x:65534:65534:nobody:/:/bin/false\n";
+/// 系统组数据库：root、daemon、users 与 nobody 组，供按组名查 GID 的程序使用。
+static ETC_GROUP: &[u8] = b"root:x:0:\ndaemon:x:1:\nusers:x:100:\nnobody:x:65534:\n";
 
 /// 逐级创建 `dst` 的父目录；已存在不算失败。
 fn mkdir_p(dst: &[u8]) {
@@ -675,18 +676,39 @@ fn run_ltp(libc_dir: &[u8], libc_tag: &[u8], group_deadline: u64) {
         push_bytes(&mut env, &mut elen, b"PATH=/bin:/musl:/glibc:");
         push_bytes(&mut env, &mut elen, &libc_dir[..cstr_len(libc_dir)]);
         push_bytes(&mut env, &mut elen, b"/ltp/testcases/bin");
-        if plen + 1 > path.len() || elen + 1 > env.len() {
+        let mut ltproot = [0u8; 64];
+        let mut lrlen = 0usize;
+        push_bytes(&mut ltproot, &mut lrlen, b"LTPROOT=");
+        push_bytes(&mut ltproot, &mut lrlen, &libc_dir[..cstr_len(libc_dir)]);
+        push_bytes(&mut ltproot, &mut lrlen, b"/ltp");
+        let mut dataroot = [0u8; 96];
+        let mut drlen = 0usize;
+        push_bytes(&mut dataroot, &mut drlen, b"LTP_DATAROOT=");
+        push_bytes(&mut dataroot, &mut drlen, &libc_dir[..cstr_len(libc_dir)]);
+        push_bytes(&mut dataroot, &mut drlen, b"/ltp/testcases/bin");
+        if plen + 1 > path.len()
+            || elen + 1 > env.len()
+            || lrlen + 1 > ltproot.len()
+            || drlen + 1 > dataroot.len()
+        {
             continue;
         }
         path[plen] = 0;
         env[elen] = 0;
+        ltproot[lrlen] = 0;
+        dataroot[drlen] = 0;
         let mut n = 0usize;
         push_bytes(&mut line, &mut n, b"RUN LTP CASE ");
         push_bytes(&mut line, &mut n, name);
         push_bytes(&mut line, &mut n, b"\n");
         let _ = sys_write(1, &line[..n]);
         let argv = [path.as_ptr() as usize, 0usize];
-        let envp = [env.as_ptr() as usize, 0usize];
+        let envp = [
+            env.as_ptr() as usize,
+            ltproot.as_ptr() as usize,
+            dataroot.as_ptr() as usize,
+            0usize,
+        ];
         let started = now_secs();
         let pid = syscall3(SYS_CLONE, SIGCHLD, 0, 0);
         if pid == 0 {

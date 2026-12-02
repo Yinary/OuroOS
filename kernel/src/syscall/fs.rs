@@ -68,7 +68,7 @@ pub fn dispatch(
         }
         sysnr::UMASK => Ok(ctx.set_umask(a[0])),
         sysnr::UTIMENSAT => utimensat(ctx, space, a, credentials),
-        sysnr::TRUNCATE | sysnr::FTRUNCATE => truncate(nr, ctx, space, a),
+        sysnr::TRUNCATE | sysnr::FTRUNCATE => truncate(nr, ctx, space, a, credentials),
         sysnr::FALLOCATE => fallocate_call(ctx, a),
         sysnr::RENAMEAT | sysnr::RENAMEAT2 => renameat(nr, ctx, space, a, credentials),
         sysnr::GETCWD => {
@@ -94,6 +94,7 @@ pub fn dispatch(
             a[2],
             tid,
             tgid,
+            credentials,
         ),
         sysnr::FLOCK => flock_call(ctx, a[0] as u32 as usize, a[1] as u32, tgid),
         sysnr::STATFS | sysnr::FSTATFS => statfs(nr, ctx, space, a, credentials),
@@ -107,6 +108,7 @@ pub fn dispatch(
             let input = user_string(space, a[1])?;
             let dirfd = a[0] as u32 as i32 as isize as usize;
             let (canonical, p, name) = ctx.resolve_parent_entry(dirfd, &input, Errno::Exists)?;
+            fs::metadata(p)?.check_directory_access(credentials, 3)?;
             match fs::query(&canonical, false) {
                 Ok(_) => Err(Errno::Exists),
                 Err(Errno::NoEntry) => {
@@ -165,28 +167,38 @@ pub fn dispatch(
             let input = user_string(space, a[1])?;
             let dir = a[0] as u32 as i32 as isize as usize;
             if a[2] == 0 {
-                ctx.unlink(dir, &input)?;
+                ctx.unlink(dir, &input, credentials)?;
                 return Ok(0);
             }
             let path = ctx.path(dir, &input)?;
-            let ino = fs::lookup(&path)?;
+            let target_info = ctx.query_with_credentials(dir, &input, false, credentials)?;
+            let ino = target_info.inode_handle();
             match input.trim_end_matches('/').rsplit('/').next() {
                 Some(".") => return Err(Errno::Invalid),
                 Some("..") => return Err(Errno::NotEmpty),
                 _ => {}
             }
-            if fs::stat(ino)?.0 & 0xf000 != 0x4000 {
+            if target_info.mode & 0xf000 != 0x4000 {
                 return Err(Errno::NotDir);
             }
             if path == "/" || fs::contains_mount(&path) {
                 return Err(Errno::Busy);
             }
             let (_, p, name) = ctx.resolve_parent_entry(dir, &input, Errno::Busy)?;
+            let parent_meta = fs::metadata(p)?;
+            parent_meta.check_directory_access(credentials, 3)?;
+            if parent_meta.mode & 0o1000 != 0
+                && !credentials.has_cap(crate::task::CAP_FOWNER)
+                && credentials.fsuid != parent_meta.uid
+                && credentials.fsuid != target_info.uid
+            {
+                return Err(Errno::Perm);
+            }
             fs::rmdir(p, ino, &name)?;
             Ok(0)
         }
         sysnr::PIPE2 => {
-            if a[1] & !(0x80000 | 0x800) != 0 {
+            if a[1] & !(0x80000 | 0x800 | 0x4000) != 0 {
                 return Err(Errno::Invalid);
             }
             let (rfd, wfd) = ctx.pipe(a[1])?;
@@ -269,7 +281,7 @@ pub fn dispatch(
         | sysnr::PWRITEV
         | sysnr::PREADV2
         | sysnr::PWRITEV2 => rw(nr, a, space, ctx, tgid, pipe_write_done, sigpipe),
-        sysnr::READLINKAT => readlinkat(ctx, space, a),
+        sysnr::READLINKAT => readlinkat(ctx, space, a, credentials),
         sysnr::FSTATAT | sysnr::STATX => {
             let extended = nr == sysnr::STATX;
             let flags = if extended { a[2] } else { a[3] };
@@ -284,7 +296,11 @@ pub fn dispatch(
             } else {
                 user_string(space, a[1])?
             };
-            let info = ctx.query(a[0], &path, flags & 0x1000 != 0, flags & 0x100 == 0)?;
+            let info = if path.is_empty() && flags & 0x1000 != 0 {
+                ctx.query(a[0], &path, true, flags & 0x100 == 0)?
+            } else {
+                ctx.query_with_credentials(a[0], &path, flags & 0x100 == 0, credentials)?
+            };
             if extended {
                 user_access::copy_to_user(space, a[4], &encode_statx(&info))
                     .map_err(|_| Errno::Fault)?;
@@ -330,8 +346,159 @@ pub fn dispatch(
             ctx.inotify_rm_watch(fd as usize, a[1] as u32 as i32)
         }
         sysnr::MEMFD_CREATE => memfd_create(ctx, space, a, credentials),
+        sysnr::NAME_TO_HANDLE_AT => name_to_handle_at(ctx, space, a, credentials),
+        sysnr::OPEN_BY_HANDLE_AT => open_by_handle_at(ctx, space, a, credentials),
+        sysnr::CHROOT => chroot(ctx, space, a, credentials),
         _ => Err(Errno::NoSys),
     }
+}
+
+/// chroot(2)：按 Linux 顺序先校验目录与搜索权限，再校验 `CAP_SYS_CHROOT` 并更新进程根目录。
+fn chroot(
+    ctx: &mut Context,
+    space: &UserAddressSpace,
+    a: [usize; 6],
+    credentials: &crate::task::Credentials,
+) -> Result<usize, Errno> {
+    let raw = user_string(space, a[0])?;
+    let info = ctx.query_with_credentials((-100isize) as usize, &raw, true, credentials)?;
+    if info.mode & 0xf000 != 0x4000 {
+        return Err(Errno::NotDir);
+    }
+    let has_exec = if credentials.fsuid == info.uid {
+        info.mode & 0o100 != 0
+    } else if credentials.fsgid == info.gid || credentials.groups.contains(&info.gid) {
+        info.mode & 0o010 != 0
+    } else {
+        info.mode & 0o001 != 0
+    };
+    if !has_exec
+        && !credentials.has_cap(crate::task::CAP_DAC_OVERRIDE)
+        && !credentials.has_cap(crate::task::CAP_DAC_READ_SEARCH)
+    {
+        return Err(Errno::Access);
+    }
+    if !credentials.has_cap(crate::task::CAP_SYS_CHROOT) {
+        return Err(Errno::Perm);
+    }
+    let resolved = ctx.path((-100isize) as usize, &raw)?;
+    ctx.set_root(resolved)?;
+    Ok(0)
+}
+
+/// name_to_handle_at(2)：将目标文件的 `(dev, ino)` 编码为 8 字节内核文件句柄。
+fn name_to_handle_at(
+    ctx: &Context,
+    space: &UserAddressSpace,
+    a: [usize; 6],
+    credentials: &crate::task::Credentials,
+) -> Result<usize, Errno> {
+    const AT_SYMLINK_FOLLOW: usize = 0x400;
+    const AT_EMPTY_PATH: usize = 0x1000;
+    const MAX_HANDLE_SZ: u32 = 128;
+    const HANDLE_BYTES: u32 = 8;
+    const HANDLE_TYPE_INO: i32 = 1;
+
+    let dfd = a[0];
+    let path_ptr = a[1];
+    let handle_ptr = a[2];
+    let mount_id_ptr = a[3];
+    let flags = a[4];
+
+    if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
+        return Err(Errno::Invalid);
+    }
+    if handle_ptr == 0 || mount_id_ptr == 0 || path_ptr == 0 {
+        return Err(Errno::Fault);
+    }
+    let mut hb_raw = [0u8; 4];
+    user_access::copy_from_user(space, handle_ptr, &mut hb_raw).map_err(|_| Errno::Fault)?;
+    let user_bytes = u32::from_ne_bytes(hb_raw);
+    if user_bytes > MAX_HANDLE_SZ {
+        return Err(Errno::Invalid);
+    }
+    let path = user_string(space, path_ptr)?;
+    let empty_path = flags & AT_EMPTY_PATH != 0;
+    let follow = flags & AT_SYMLINK_FOLLOW != 0;
+    let info = if empty_path && path.is_empty() {
+        ctx.query(dfd, &path, true, follow)?
+    } else {
+        ctx.query_with_credentials(dfd, &path, follow, credentials)?
+    };
+    let mount_id = info.dev as i32;
+    // 先校验 mount_id 用户指针可写，与 Linux 在返回 EOVERFLOW 前检查 EFAULT 一致。
+    user_access::copy_to_user(space, mount_id_ptr, &mount_id.to_ne_bytes())
+        .map_err(|_| Errno::Fault)?;
+    if user_bytes < HANDLE_BYTES {
+        user_access::copy_to_user(space, handle_ptr, &HANDLE_BYTES.to_ne_bytes())
+            .map_err(|_| Errno::Fault)?;
+        return Err(Errno::Overflow);
+    }
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&HANDLE_BYTES.to_ne_bytes());
+    out[4..8].copy_from_slice(&HANDLE_TYPE_INO.to_ne_bytes());
+    out[8..12].copy_from_slice(&(info.dev as u32).to_ne_bytes());
+    out[12..16].copy_from_slice(&info.inode_handle().to_ne_bytes());
+    user_access::copy_to_user(space, handle_ptr, &out).map_err(|_| Errno::Fault)?;
+    Ok(0)
+}
+
+/// open_by_handle_at(2)：校验 `CAP_DAC_READ_SEARCH` 与挂载描述符后按编码句柄重新打开 inode。
+fn open_by_handle_at(
+    ctx: &mut Context,
+    space: &UserAddressSpace,
+    a: [usize; 6],
+    credentials: &crate::task::Credentials,
+) -> Result<usize, Errno> {
+    const MAX_HANDLE_SZ: u32 = 128;
+    const HANDLE_BYTES: u32 = 8;
+    const HANDLE_TYPE_INO: i32 = 1;
+    const O_DIRECTORY: usize = 0x10000;
+    const O_CLOEXEC: usize = 0x80000;
+    const O_PATH: usize = 0x200000;
+
+    let mount_fd = a[0];
+    let handle_ptr = a[1];
+    let flags = a[2];
+
+    if !credentials.has_cap(crate::task::CAP_DAC_READ_SEARCH) {
+        return Err(Errno::Perm);
+    }
+    if (mount_fd as u32 as i32) != -100 {
+        let _ = ctx.get(mount_fd)?;
+    }
+    if handle_ptr == 0 {
+        return Err(Errno::Fault);
+    }
+    let mut hdr = [0u8; 8];
+    user_access::copy_from_user(space, handle_ptr, &mut hdr).map_err(|_| Errno::Fault)?;
+    let handle_bytes = u32::from_ne_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let handle_type = i32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if !(HANDLE_BYTES..=MAX_HANDLE_SZ).contains(&handle_bytes) || handle_type != HANDLE_TYPE_INO {
+        return Err(Errno::Invalid);
+    }
+    let mut payload = [0u8; 8];
+    user_access::copy_from_user(space, handle_ptr + 8, &mut payload).map_err(|_| Errno::Fault)?;
+    let dev = u32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let ino = u32::from_ne_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    let meta = fs::metadata(ino).map_err(|_| Errno::Stale)?;
+    if meta.dev as u32 != dev || meta.links == 0 {
+        return Err(Errno::Stale);
+    }
+    if flags & O_PATH == 0 && meta.mode & 0xf000 == 0xa000 {
+        return Err(Errno::Loop);
+    }
+    let is_dir = meta.mode & 0xf000 == 0x4000;
+    if flags & O_DIRECTORY != 0 && !is_dir {
+        return Err(Errno::NotDir);
+    }
+    if flags & O_PATH == 0 && is_dir && (flags & 3 != 0) {
+        return Err(Errno::IsDir);
+    }
+    let mut path = String::new();
+    path.try_reserve(1).map_err(|_| Errno::NoMem)?;
+    path.push('/');
+    ctx.open_inode(ino, path, flags, flags & O_CLOEXEC != 0, is_dir)
 }
 
 /// openat(2) 与 openat2(2) 共享的核心打开逻辑。
@@ -623,7 +790,7 @@ fn openat_common(
         }
         return Err(Errno::NoDevice);
     }
-    let (ino, mode) = match entry.ok_or(Errno::NoDevice)? {
+    let (ino, mode, created) = match entry.ok_or(Errno::NoDevice)? {
         fs::ResolvedEntry::Existing(info) => {
             if !path_only {
                 const O_NOATIME: usize = 0x40000;
@@ -638,16 +805,31 @@ fn openat_common(
                     info.check_open_access(credentials, flags)?;
                 }
             }
-            (info.inode_handle(), info.mode)
+            (info.inode_handle(), info.mode, false)
         }
         fs::ResolvedEntry::Missing { parent } => {
+            let parent_meta = fs::metadata(parent)?;
             if !credentials.has_cap(crate::task::CAP_DAC_OVERRIDE) {
-                fs::metadata(parent)?.check_open_access(credentials, 1)?;
+                parent_meta.check_open_access(credentials, 1)?;
             }
             let name = path.rsplit('/').next().ok_or(Errno::NoEntry)?;
-            let mode = 0x8000 | ctx.creation_mode(open_mode);
-            let owner = (credentials.fsuid, credentials.fsgid);
-            (fs::create_regular(parent, name, mode, owner)?, mode)
+            let mut perm = ctx.creation_mode(open_mode);
+            let target_gid = if parent_meta.mode & 0o2000 != 0 {
+                parent_meta.gid
+            } else {
+                credentials.fsgid
+            };
+            // Linux inode_init_owner：普通文件请求 S_ISGID 时，非 CAP_FSETID 且不在目标属组须清除。
+            if perm & 0o2000 != 0
+                && !credentials.has_cap(crate::task::CAP_FSETID)
+                && target_gid != credentials.fsgid
+                && !credentials.groups.contains(&target_gid)
+            {
+                perm &= !0o2000;
+            }
+            let mode = 0x8000 | perm;
+            let owner = (credentials.fsuid, target_gid);
+            (fs::create_regular(parent, name, mode, owner)?, mode, true)
         }
     };
     if mode & 0xf000 == 0x4000 && (flags & 3 != 0 || create) {
@@ -673,7 +855,7 @@ fn openat_common(
     if matches!(mode & 0xf000, 0x6000 | 0xc000) && !path_only {
         return Err(Errno::NxIo);
     }
-    if flags & 0x200 != 0 && flags & 3 != 0 {
+    if !created && flags & 0x200 != 0 && flags & 3 != 0 {
         fs::truncate(ino, 0)?;
     }
     ctx.open_inode(
@@ -1177,6 +1359,7 @@ fn truncate(
     ctx: &Context,
     space: &UserAddressSpace,
     a: [usize; 6],
+    credentials: &Credentials,
 ) -> Result<usize, Errno> {
     let length = a[1] as i64;
     if length < 0 {
@@ -1187,7 +1370,11 @@ fn truncate(
     }
     if nr == sysnr::TRUNCATE {
         let path = user_string(space, a[0])?;
-        let info = ctx.query((-100isize) as usize, &path, false, true)?;
+        let info = ctx.query_with_credentials((-100isize) as usize, &path, true, credentials)?;
+        if info.mode & 0xf000 == 0x4000 {
+            return Err(Errno::IsDir);
+        }
+        info.check_open_access(credentials, 1)?;
         let ino = info.inode_handle();
         fs::truncate(ino, length as u64)?;
         if fs::inotify::has_dir_watches() {
@@ -1324,7 +1511,7 @@ fn getdents64(
     }
     let ino = f.directory()?;
     if f.detached_directory() {
-        return Ok(0);
+        return Err(Errno::NoEntry);
     }
     let mut out = [0u8; 4096];
     let cap = count.min(out.len());
@@ -1610,7 +1797,12 @@ fn statfs(
 }
 
 /// Linux readlinkat：读取末项链接，不补 NUL；缓冲区不足时返回截断长度。
-fn readlinkat(ctx: &Context, space: &UserAddressSpace, a: [usize; 6]) -> Result<usize, Errno> {
+fn readlinkat(
+    ctx: &Context,
+    space: &UserAddressSpace,
+    a: [usize; 6],
+    credentials: &Credentials,
+) -> Result<usize, Errno> {
     let capacity = a[3] as u32 as i32;
     if capacity <= 0 {
         return Err(Errno::Invalid);
@@ -1648,7 +1840,11 @@ fn readlinkat(ctx: &Context, space: &UserAddressSpace, a: [usize; 6]) -> Result<
             return Ok(n);
         }
     }
-    let info = ctx.query(dir, &path, true, false)?;
+    let info = if path.is_empty() {
+        ctx.query(dir, &path, true, false)?
+    } else {
+        ctx.query_with_credentials(dir, &path, false, credentials)?
+    };
     if info.mode & 0xf000 != 0xa000 {
         return Err(if path.is_empty() {
             Errno::NoEntry
@@ -1676,7 +1872,8 @@ fn flock_call(ctx: &Context, fd: usize, operation: u32, tgid: u32) -> Result<usi
     Ok(0)
 }
 
-/// Linux fcntl：基础 FD 控制、管道容量与 POSIX/OFD 字节区间记录锁。
+/// Linux fcntl：基础 FD 控制、管道容量、文件租约与 POSIX/OFD 字节区间记录锁。
+#[allow(clippy::too_many_arguments)]
 fn fcntl(
     ctx: &mut Context,
     space: &UserAddressSpace,
@@ -1685,6 +1882,7 @@ fn fcntl(
     argument: usize,
     tid: u32,
     tgid: u32,
+    credentials: &Credentials,
 ) -> Result<usize, Errno> {
     const F_GETLK: u32 = 5;
     const F_SETLK: u32 = 6;
@@ -1692,6 +1890,8 @@ fn fcntl(
     const F_OFD_GETLK: u32 = 36;
     const F_OFD_SETLK: u32 = 37;
     const F_OFD_SETLKW: u32 = 38;
+    const F_SETLEASE: u32 = 1024;
+    const F_GETLEASE: u32 = 1025;
 
     let handle = ctx.get(fd)?;
     match command {
@@ -1799,6 +1999,37 @@ fn fcntl(
                 return Err(Errno::BadF);
             }
             Ok(usize::from(fs::fasync::get_sig(f.ofd_id())))
+        }
+        F_SETLEASE => {
+            const CAP_LEASE: u32 = 28;
+            let (ino, ofd_id, flags) = {
+                let f = handle.lock();
+                let flags = f.status_flags();
+                if flags & 0x200000 != 0 {
+                    return Err(Errno::BadF);
+                }
+                (f.inode().map_err(|_| Errno::Invalid)?, f.ofd_id(), flags)
+            };
+            let _ = flags;
+            let meta = fs::metadata(ino)?;
+            if meta.mode & 0xf000 != 0x8000 {
+                return Err(Errno::Invalid);
+            }
+            if credentials.fsuid != meta.uid && !credentials.has_cap(CAP_LEASE) {
+                return Err(Errno::Access);
+            }
+            fs::locks::set_lease(ino, ofd_id, argument as u32 as i32)?;
+            Ok(0)
+        }
+        F_GETLEASE => {
+            let ofd_id = {
+                let f = handle.lock();
+                if f.status_flags() & 0x200000 != 0 {
+                    return Err(Errno::BadF);
+                }
+                f.ofd_id()
+            };
+            Ok(fs::locks::get_lease(ofd_id) as usize)
         }
         1031 => handle.lock().set_pipe_size(argument as u32 as usize),
         1032 => handle.lock().pipe_size(),
@@ -2188,8 +2419,8 @@ fn rw(
 
 /// 小读写直接走栈上 256 字节缓冲，避免自旋锁与堆池开销。
 const STACK_IO_BUF: usize = 256;
-/// `transfer` 复用的单槽 64 KiB 堆暂存池，大幅降低大块文件/管道读写的加锁与分块次数。
-const POOL_IO_BUF: usize = 65536;
+/// `transfer` 复用的单槽 256 KiB 堆暂存池，大幅降低大块文件/管道读写的加锁与分块次数。
+const POOL_IO_BUF: usize = 262_144;
 static IO_SCRATCH: spin::Mutex<Option<Vec<u8>>> = spin::Mutex::new(None);
 
 struct ScratchBuf(Vec<u8>);

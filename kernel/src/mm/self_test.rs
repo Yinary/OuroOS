@@ -91,7 +91,7 @@ pub(super) fn run() {
             .reserve_region(0x900000, 3, F::URW, AreaKind::Anonymous)
             .expect("lock area");
         space
-            .lock_range(0x900000, 2, true, true)
+            .lock_range(0x900000, 2, true, true, true)
             .expect("onfault lock");
         assert_eq!(space.resident(0x900000), Ok(false));
         assert_eq!(
@@ -105,17 +105,17 @@ pub(super) fn run() {
         let child = space.deep_copy().expect("lock fork");
         assert!(child.areas().iter().all(|a| !a.locked));
         space
-            .lock_range(0x900000, 1, false, false)
+            .lock_range(0x900000, 1, false, false, true)
             .expect("partial unlock");
         space.advise(0x900000, 1, true).expect("unlocked discard");
         space
-            .lock_range(0x900000, 3, true, false)
+            .lock_range(0x900000, 3, true, false, true)
             .expect("populate lock");
         for va in (0x900000..0x903000).step_by(PAGE_SIZE) {
             assert_eq!(space.resident(va), Ok(true));
         }
         assert_eq!(
-            space.lock_range(0x900000, 4, false, false),
+            space.lock_range(0x900000, 4, false, false, true),
             Err(MapError::NotMapped)
         );
         assert!(space.areas().iter().all(|a| a.locked));
