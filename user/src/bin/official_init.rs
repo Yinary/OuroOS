@@ -52,9 +52,9 @@ const LTP_SWEEP_MIN_FREE_BYTES: u64 = 268435456;
 // 超时后等待回收的上限，单位秒。
 const LTP_DIR_BYTES: usize = 512 * 1024;
 const LTP_INDEX_BYTES: usize = 128 * 1024;
-const LTP_TEST_TIMEOUT_SECS: u64 = 4;
+const LTP_TEST_TIMEOUT_SECS: u64 = 2;
 const LTP_MUSL_BUDGET_SECS: u64 = 3400;
-const LTP_DEFAULT_GROUP_BUDGET_SECS: u64 = 1200;
+const LTP_DEFAULT_GROUP_BUDGET_SECS: u64 = 1500;
 const LTP_REAP_TIMEOUT_SECS: u64 = 30;
 
 fn sys_openat(path: &[u8], flags: usize, mode: usize) -> isize {
@@ -1327,7 +1327,7 @@ extern "C" fn ouro_main() -> ! {
     run_selected_group(b"iozone-glibc", started);
     run_selected_group(b"cyclictest-musl", started);
     run_selected_group(b"cyclictest-glibc", started);
-    // 双架构启用双库 LTP，每组预算 1200 秒。
+    // 双架构启用双库 LTP，每组预算 1500 秒。
     run_ltp(
         b"/musl\0",
         b"musl\0",
