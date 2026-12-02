@@ -473,6 +473,8 @@ pub fn user_task_entry() -> ! {
                                 Some(lease) => {
                                     let res = {
                                         let space = lease.space();
+                                        // 先同步文件截断失效，避免被截断的旧叶项被误判为权限违例（SIGSEGV）而非 SIGBUS。
+                                        space.refresh_files();
                                         if let Some((_, flags)) = space.translate(addr) {
                                             if flags.contains(access) {
                                                 Err(

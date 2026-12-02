@@ -381,8 +381,8 @@ impl UserAddressSpace {
         Ok(())
     }
 
-    // 单核上截断期间所有用户任务均已离开用户态。重返用户态前先撤销旧 PTE。
-    fn refresh_files(&self) {
+    // 单核上截断期间所有用户任务均已离开用户态。重返用户态或处理缺页前先撤销旧 PTE。
+    pub(crate) fn refresh_files(&self) {
         let version = file::truncations();
         if self.truncations.replace(version) != version {
             self.pt

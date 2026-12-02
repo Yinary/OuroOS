@@ -284,7 +284,12 @@ impl FilePage {
                         fs::read(self.file.ino, self.offset + i, dst).map_err(map_io)
                     })?;
                     if n == 0 {
-                        return Err(MapError::FileIo);
+                        let cur_len = fs::stat(self.file.ino).map_err(map_io)?.1;
+                        return if self.offset as u64 >= cur_len {
+                            Err(MapError::FileFault)
+                        } else {
+                            Err(MapError::FileIo)
+                        };
                     }
                     i += n;
                 }
