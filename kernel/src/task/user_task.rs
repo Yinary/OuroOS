@@ -4677,6 +4677,9 @@ fn sched_target(parent: Pid, pid_arg: usize) -> Result<usize, Errno> {
 }
 
 fn sched_getscheduler(parent: Pid, pid_arg: usize) -> Result<usize, Errno> {
+    if (pid_arg as u32 as i32) < 0 {
+        return Err(Errno::Invalid);
+    }
     let target = sched_target(parent, pid_arg)?;
     let (policy, _) = super::sched::sched_of(target).ok_or(Errno::NoProcess)?;
     Ok(policy as usize)
@@ -4772,6 +4775,9 @@ fn check_sched_rlimits(
 
 /// sched_setscheduler(2)：设置目标任务的策略与优先级。
 fn sched_setscheduler(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
+    if (args[0] as u32 as i32) < 0 {
+        return Err(Errno::Invalid);
+    }
     let target = sched_target(parent, args[0])?;
     let policy = args[1] as u32 as i32;
     let priority = read_sched_priority(parent, args[2])?;
@@ -4789,9 +4795,12 @@ fn sched_setscheduler(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
 
 /// sched_setparam(2)：只改优先级，策略沿用目标当前的策略。
 fn sched_setparam(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
+    if (args[0] as u32 as i32) < 0 || args[1] == 0 {
+        return Err(Errno::Invalid);
+    }
     let target = sched_target(parent, args[0])?;
-    let (policy, _, cur_nice) = super::sched::attrs_of(target).ok_or(Errno::NoProcess)?;
     let priority = read_sched_priority(parent, args[1])?;
+    let (policy, _, cur_nice) = super::sched::attrs_of(target).ok_or(Errno::NoProcess)?;
     if !sched_policy_valid(policy as i32, priority) {
         return Err(Errno::Invalid);
     }
@@ -4879,6 +4888,9 @@ fn sched_rr_get_interval(parent: Pid, pid_arg: usize, tp: usize) -> Result<usize
 }
 
 fn sched_getaffinity(parent: Pid, pid_arg: usize, len: usize, mask: usize) -> Result<usize, Errno> {
+    if len < core::mem::size_of::<usize>() || len % core::mem::size_of::<usize>() != 0 {
+        return Err(Errno::Invalid);
+    }
     let target = sched_target(parent, pid_arg)?;
     let reg = REGISTRY.lock();
     if reg.thread(target).is_none() {
@@ -4889,28 +4901,30 @@ fn sched_getaffinity(parent: Pid, pid_arg: usize, len: usize, mask: usize) -> Re
         .and_then(|r| r.space.as_ref())
         .ok_or(Errno::NoProcess)?
         .as_space();
-    let n = len.min(8);
     let bits = 1u64.to_ne_bytes();
-    if n > 0 {
-        crate::mm::user_access::copy_to_user(&space, mask, &bits[..n]).map_err(|_| Errno::Fault)?;
-    }
-    Ok(n)
+    crate::mm::user_access::copy_to_user(&space, mask, &bits).map_err(|_| Errno::Fault)?;
+    Ok(bits.len())
 }
 
 fn sched_setaffinity(parent: Pid, pid_arg: usize, len: usize, mask: usize) -> Result<usize, Errno> {
     let target = sched_target(parent, pid_arg)?;
     let reg = REGISTRY.lock();
+    let caller = reg.group(parent).ok_or(Errno::NoProcess)?;
     if reg.thread(target).is_none() {
         return Err(Errno::NoProcess);
+    }
+    let target_rec = reg.group(target).ok_or(Errno::NoProcess)?;
+    if caller.pid != target_rec.pid
+        && !caller.creds.has_cap(super::CAP_SYS_NICE)
+        && caller.creds.euid != target_rec.creds.euid
+        && caller.creds.euid != target_rec.creds.ruid
+    {
+        return Err(Errno::Perm);
     }
     if len == 0 {
         return Err(Errno::Invalid);
     }
-    let space = reg
-        .group(parent)
-        .and_then(|r| r.space.as_ref())
-        .ok_or(Errno::NoProcess)?
-        .as_space();
+    let space = caller.space.as_ref().ok_or(Errno::NoProcess)?.as_space();
     let n = len.min(8);
     let mut data = [0u8; 8];
     crate::mm::user_access::copy_from_user(&space, mask, &mut data[..n])

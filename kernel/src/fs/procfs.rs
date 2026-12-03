@@ -149,14 +149,29 @@ pub(super) fn kernel_config() -> &'static str {
      CONFIG_EPOLL=y\n\
      CONFIG_EVENTFD=y\n\
      CONFIG_TIMERFD=y\n\
+     CONFIG_SIGNALFD=y\n\
      CONFIG_POSIX_TIMERS=y\n\
+     CONFIG_POSIX_MQUEUE=y\n\
      CONFIG_SYSVIPC=y\n\
      CONFIG_FUTEX=y\n\
      CONFIG_SHMEM=y\n\
+     CONFIG_MEMFD_CREATE=y\n\
+     CONFIG_INOTIFY_USER=y\n\
+     CONFIG_FILE_LOCKING=y\n\
+     CONFIG_ADVISE_SYSCALLS=y\n\
+     CONFIG_CROSS_MEMORY_ATTACH=y\n\
+     CONFIG_KCMP=y\n\
      CONFIG_EXT4_FS=y\n\
+     CONFIG_EXT4_FS_XATTR=y\n\
+     CONFIG_EXT2_FS=y\n\
+     CONFIG_VFAT_FS=y\n\
      CONFIG_PROC_FS=y\n\
+     CONFIG_TTY=y\n\
+     CONFIG_UNIX98_PTYS=y\n\
+     CONFIG_RTC_CLASS=y\n\
      CONFIG_UNIX=y\n\
-     CONFIG_INET=y\n"
+     CONFIG_INET=y\n\
+     CONFIG_IPV6=y\n"
 }
 
 /// `/proc/sys/fs/aio-{max-nr,nr}` 只读快照。
@@ -281,7 +296,7 @@ pub fn pid_dir_ino(pid: u32) -> u32 {
 }
 
 /// pid 派生 inode 的反解：Some((pid, file))，file 0=目录 1=stat 2=cmdline
-/// 3=status 4=comm 5=timerslack_ns
+/// 3=status 4=comm 5=timerslack_ns 6=fdinfo 7=task
 pub fn pid_ino_parts(ino: u32) -> Option<(u32, u8)> {
     if !(0x4000_0000..0x7FFF_0000).contains(&ino) {
         return None;
@@ -289,7 +304,7 @@ pub fn pid_ino_parts(ino: u32) -> Option<(u32, u8)> {
     let rel = ino - 0x4000_0000;
     let pid = rel / 16;
     let file = rel % 16;
-    if pid == 0 || file > 6 {
+    if pid == 0 || file > 7 {
         return None;
     }
     Some((pid, file as u8))

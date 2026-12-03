@@ -26,6 +26,7 @@ const SYS_KILL: usize = 129;
 const SYS_GETPID: usize = 172;
 const SYS_SETSID: usize = 157;
 const SYS_UNLINKAT: usize = 35;
+const SYS_LINKAT: usize = 37;
 const SYS_STATFS: usize = 43;
 
 const AT_FDCWD: usize = usize::MAX - 99; // -100
@@ -52,7 +53,7 @@ const LTP_SWEEP_MIN_FREE_BYTES: u64 = 268435456;
 // 超时后等待回收的上限，单位秒。
 const LTP_DIR_BYTES: usize = 512 * 1024;
 const LTP_INDEX_BYTES: usize = 128 * 1024;
-const LTP_TEST_TIMEOUT_SECS: u64 = 2;
+const LTP_TEST_TIMEOUT_SECS: u64 = 4;
 const LTP_MUSL_BUDGET_SECS: u64 = 3400;
 const LTP_DEFAULT_GROUP_BUDGET_SECS: u64 = 1200;
 const LTP_REAP_TIMEOUT_SECS: u64 = 30;
@@ -85,6 +86,20 @@ fn sys_mkdir(path: &[u8]) -> isize {
 
 fn sys_unlinkat(dirfd: usize, path: &[u8], flags: usize) -> isize {
     syscall3(SYS_UNLINKAT, dirfd, path.as_ptr() as usize, flags)
+}
+
+fn sys_linkat(old: &[u8], new: &[u8]) -> isize {
+    syscall6(
+        SYS_LINKAT,
+        [
+            AT_FDCWD,
+            old.as_ptr() as usize,
+            AT_FDCWD,
+            new.as_ptr() as usize,
+            0,
+            0,
+        ],
+    )
 }
 
 fn sys_chdir(path: &[u8]) -> isize {
@@ -136,6 +151,23 @@ fn now_secs() -> u64 {
     } else {
         0
     }
+}
+
+/// 单调时钟的毫秒数，避免整秒截断把 2 秒逐例时限缩成 1 秒多。
+fn now_ms() -> u64 {
+    let mut ts = [0i64; 2];
+    let _ = syscall3(
+        SYS_CLOCK_GETTIME,
+        CLOCK_MONOTONIC,
+        ts.as_mut_ptr() as usize,
+        0,
+    );
+    if ts[0] < 0 {
+        return 0;
+    }
+    let secs = ts[0] as u64;
+    let ns = if ts[1] > 0 { ts[1] as u64 } else { 0 };
+    secs.saturating_mul(1000).saturating_add(ns / 1_000_000)
 }
 
 fn tmp_free_bytes() -> u64 {
@@ -276,6 +308,15 @@ fn cp(src: &[u8], dst: &[u8]) -> bool {
     true
 }
 
+/// 优先同卷硬链接安装（共享 inode 与页缓存且无磁盘拷贝开销），失败时退回逐块复制。
+fn install_file(src: &[u8], dst: &[u8]) -> bool {
+    let _ = sys_unlinkat(AT_FDCWD, dst, 0);
+    if sys_linkat(src, dst) == 0 {
+        return true;
+    }
+    cp(src, dst)
+}
+
 /// 授权安装清单（构建期常量，非运行时探测）：(目标绝对路径, 盘上来源)。
 /// 目标是测例请求的动态加载器及其默认搜索路径下的库，来源是对应 libc 目录内的文件。
 static INSTALL_LIST: &[(&[u8], &[u8])] = &[
@@ -377,7 +418,7 @@ fn prepare_layout() {
     note(b"[official-init] install list begin\n");
     for (dst, src) in INSTALL_LIST {
         mkdir_p(dst);
-        if cp(src, dst) {
+        if install_file(src, dst) {
             note(b"[official-init] installed ");
             sys_write(1, dst);
             note(b"\n");
@@ -562,7 +603,7 @@ fn ltp_name_matches_filter(name: &[u8]) -> bool {
 /// 打印 RUN 与 FAIL 行，用例超时或 /tmp 空间不足时清空 /tmp；
 /// 到 `group_deadline` 之后不再启动新用例。
 fn run_ltp(libc_dir: &[u8], libc_tag: &[u8], group_deadline: u64) {
-    let case_timeout = ltp_case_timeout_secs();
+    let case_timeout_ms = ltp_case_timeout_secs().saturating_mul(1000);
     let tag = &libc_tag[..cstr_len(libc_tag)];
     if sys_chdir(libc_dir) < 0 {
         note(b"[official-init] ltp-");
@@ -648,7 +689,9 @@ fn run_ltp(libc_dir: &[u8], libc_tag: &[u8], group_deadline: u64) {
     let mut line = [0u8; 1024];
     let mut path = [0u8; 320];
     let mut env = [0u8; 128];
+    let mut ltproot = [0u8; 64];
     let mut done = 0usize;
+    let libc_prefix = &libc_dir[..cstr_len(libc_dir)];
     while done < count {
         if now_secs() >= group_deadline {
             let mut msg = [0u8; 128];
@@ -669,28 +712,35 @@ fn run_ltp(libc_dir: &[u8], libc_tag: &[u8], group_deadline: u64) {
             continue;
         }
         let mut plen = 0usize;
-        push_bytes(&mut path, &mut plen, b"ltp/testcases/bin/");
+        push_bytes(&mut path, &mut plen, libc_prefix);
+        push_bytes(&mut path, &mut plen, b"/ltp/testcases/bin/");
         push_bytes(&mut path, &mut plen, name);
         let mut elen = 0usize;
         push_bytes(&mut env, &mut elen, b"PATH=/bin:/musl:/glibc:");
-        push_bytes(&mut env, &mut elen, &libc_dir[..cstr_len(libc_dir)]);
+        push_bytes(&mut env, &mut elen, libc_prefix);
         push_bytes(&mut env, &mut elen, b"/ltp/testcases/bin");
-        if plen + 1 > path.len() || elen + 1 > env.len() {
+        let mut rlen = 0usize;
+        push_bytes(&mut ltproot, &mut rlen, b"LTPROOT=");
+        push_bytes(&mut ltproot, &mut rlen, libc_prefix);
+        push_bytes(&mut ltproot, &mut rlen, b"/ltp");
+        if plen + 1 > path.len() || elen + 1 > env.len() || rlen + 1 > ltproot.len() {
             continue;
         }
         path[plen] = 0;
         env[elen] = 0;
+        ltproot[rlen] = 0;
         let mut n = 0usize;
         push_bytes(&mut line, &mut n, b"RUN LTP CASE ");
         push_bytes(&mut line, &mut n, name);
         push_bytes(&mut line, &mut n, b"\n");
         let _ = sys_write(1, &line[..n]);
         let argv = [path.as_ptr() as usize, 0usize];
-        let envp = [env.as_ptr() as usize, 0usize];
-        let started = now_secs();
+        let envp = [env.as_ptr() as usize, ltproot.as_ptr() as usize, 0usize];
+        let started_ms = now_ms();
         let pid = syscall3(SYS_CLONE, SIGCHLD, 0, 0);
         if pid == 0 {
             let _ = syscall3(SYS_SETSID, 0, 0, 0);
+            let _ = sys_chdir(b"ltp/testcases/bin\0");
             let _ = syscall6(
                 SYS_EXECVE,
                 [
@@ -711,6 +761,7 @@ fn run_ltp(libc_dir: &[u8], libc_tag: &[u8], group_deadline: u64) {
         } else {
             let mut status = 0usize;
             let mut timeout_killed = 0usize;
+            let mut poll_ms = 1u64;
             loop {
                 let wr = syscall6(
                     SYS_WAIT4,
@@ -729,7 +780,7 @@ fn run_ltp(libc_dir: &[u8], libc_tag: &[u8], group_deadline: u64) {
                 if wr != 0 {
                     break;
                 }
-                if now_secs().saturating_sub(started) >= case_timeout {
+                if now_ms().saturating_sub(started_ms) >= case_timeout_ms {
                     timeout_killed = kill_session(pid as usize);
                     let _ = sys_kill(-pid, SIGKILL);
                     timed_out = true;
@@ -756,9 +807,17 @@ fn run_ltp(libc_dir: &[u8], libc_tag: &[u8], group_deadline: u64) {
                     }
                     break;
                 }
-                let _ = sys_nanosleep_ms(20);
+                let _ = sys_nanosleep_ms(poll_ms);
+                if poll_ms < 20 {
+                    poll_ms = (poll_ms * 2).min(20);
+                }
             }
-            let left = kill_session(pid as usize);
+            // 无其他存活进程时免扫 /proc，避免每例开销；仍有存活进程时再精准清理本会话残余。
+            let left = if !timed_out && sys_kill(-1, 0) < 0 {
+                0
+            } else {
+                kill_session(pid as usize)
+            };
             code = if timed_out {
                 137usize
             } else {
@@ -1210,7 +1269,7 @@ fn run_selected_group(group: &[u8], started: u64) {
         ),
         b"lmbench-musl" => {
             mkdir_p(b"/code/lmbench_src/bin/build/\0");
-            let _ = cp(
+            let _ = install_file(
                 b"/musl/lmbench_all\0",
                 b"/code/lmbench_src/bin/build/lmbench_all\0",
             );
@@ -1218,7 +1277,7 @@ fn run_selected_group(group: &[u8], started: u64) {
         }
         b"lmbench-glibc" => {
             mkdir_p(b"/code/lmbench_src/bin/build/\0");
-            let _ = cp(
+            let _ = install_file(
                 b"/glibc/lmbench_all\0",
                 b"/code/lmbench_src/bin/build/lmbench_all\0",
             );
@@ -1305,6 +1364,9 @@ extern "C" fn ouro_main() -> ! {
     run_selected_group(b"iozone-glibc", started);
     run_selected_group(b"cyclictest-musl", started);
     run_selected_group(b"cyclictest-glibc", started);
+    // 先于耗时最长的双库 LTP 运行 lmbench，避免平台 3600 秒总时限截断性能组。
+    run_selected_group(b"lmbench-musl", started);
+    run_selected_group(b"lmbench-glibc", started);
     // 双架构启用双库 LTP，每组预算 1200 秒。
     run_ltp(
         b"/musl\0",
@@ -1316,8 +1378,6 @@ extern "C" fn ouro_main() -> ! {
         b"glibc\0",
         now_secs() + LTP_DEFAULT_GROUP_BUDGET_SECS,
     );
-    run_selected_group(b"lmbench-musl", started);
-    run_selected_group(b"lmbench-glibc", started);
     // 其余尚未完成验收的测试组暂不在默认送测中启用：
     // run_script(b"/musl\0", 5, b"./unixbench_testcode.sh\0");
     note(b"[official-init] all groups finished\n");

@@ -68,7 +68,7 @@ pub fn dispatch(
         }
         sysnr::UMASK => Ok(ctx.set_umask(a[0])),
         sysnr::UTIMENSAT => utimensat(ctx, space, a, credentials),
-        sysnr::TRUNCATE | sysnr::FTRUNCATE => truncate(nr, ctx, space, a),
+        sysnr::TRUNCATE | sysnr::FTRUNCATE => truncate(nr, ctx, space, a, credentials),
         sysnr::FALLOCATE => fallocate_call(ctx, a),
         sysnr::RENAMEAT | sysnr::RENAMEAT2 => renameat(nr, ctx, space, a, credentials),
         sysnr::GETCWD => {
@@ -1177,17 +1177,26 @@ fn truncate(
     ctx: &Context,
     space: &UserAddressSpace,
     a: [usize; 6],
+    credentials: &Credentials,
 ) -> Result<usize, Errno> {
     let length = a[1] as i64;
     if length < 0 {
         return Err(Errno::Invalid);
     }
-    if (length as u64) > ctx.fsize_limit() {
-        return Err(Errno::FileTooBig);
-    }
     if nr == sysnr::TRUNCATE {
         let path = user_string(space, a[0])?;
         let info = ctx.query((-100isize) as usize, &path, false, true)?;
+        if info.mode & 0xf000 == 0x4000 {
+            return Err(Errno::IsDir);
+        }
+        if info.mode & 0xf000 != 0x8000 {
+            return Err(Errno::Invalid);
+        }
+        // 按有效身份校验路径遍历与目标写权限（W_OK = 2, AT_EACCESS = 0x200）。
+        ctx.access((-100isize) as usize, &path, 2, 0x200, credentials)?;
+        if (length as u64) > ctx.fsize_limit() {
+            return Err(Errno::FileTooBig);
+        }
         let ino = info.inode_handle();
         fs::truncate(ino, length as u64)?;
         if fs::inotify::has_dir_watches() {
@@ -1196,6 +1205,9 @@ fn truncate(
             }
         }
     } else {
+        if (length as u64) > ctx.fsize_limit() {
+            return Err(Errno::FileTooBig);
+        }
         let handle = ctx.get(a[0] as u32 as usize)?;
         let f = handle.lock();
         f.truncate(length as u64)?;

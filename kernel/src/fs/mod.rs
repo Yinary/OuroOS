@@ -555,6 +555,7 @@ pub fn lookup(path: &str) -> Result<u32, Errno> {
             "comm" => Ok(base + 4),
             "timerslack_ns" => Ok(base + 5),
             "fdinfo" => Ok(base + 6),
+            "task" => Ok(base + 7),
             _ => Err(Errno::NoEntry),
         };
     }
@@ -774,7 +775,12 @@ pub fn stat(ino: u32) -> Result<(u16, u64, u16, u64), Errno> {
     }
     if let Some((pid, file)) = procfs::pid_ino_parts(ino) {
         return match file {
-            0 | 6 => Ok((0o040555, 0, 2, 0)),
+            0 | 6 | 7 => {
+                if crate::task::proc_table_lookup(pid).is_none() {
+                    return Err(Errno::NoEntry);
+                }
+                Ok((0o040555, 0, 2, 0))
+            }
             1 => Ok((0o100444, procfs::pid_stat(pid)?.len() as u64, 1, 0)),
             2 => Ok((0o100444, procfs::pid_cmdline(pid)?.len() as u64, 1, 0)),
             3 => Ok((0o100444, procfs::pid_status(pid)?.len() as u64, 1, 0)),
@@ -1118,52 +1124,106 @@ pub(crate) fn read_dir(
     offset: usize,
     mut visit: impl FnMut(DirEntry<'_>) -> bool,
 ) -> Result<usize, Errno> {
-    // /proc 与 /proc/<pid>：条目来自 Task 的独立快照表（PROC_TABLE 专用
+    // /proc、/proc/<pid> 与 /proc/<pid>/task：条目来自 Task 的独立快照表（PROC_TABLE 专用
     // 锁，锁序 REGISTRY→PROC_TABLE 单向；FS 读路径在此处已持 REGISTRY，
-    // 同向取内层锁无环）。分配失败向上传播。
+    // 同向取内层锁无环）。采用栈内定长编码避免 Box::leak 永久堆泄漏。
     if ino == procfs::DIR || procfs::pid_ino_parts(ino).is_some() {
-        let mut out: alloc::vec::Vec<(u32, &'static [u8], u32)> = alloc::vec::Vec::new();
+        enum ProcName {
+            Static(&'static [u8]),
+            Num([u8; 16], u8),
+        }
+        impl ProcName {
+            fn from_u32(mut v: u32) -> Self {
+                let mut buf = [0u8; 16];
+                let mut rev = [0u8; 16];
+                let mut len = 0usize;
+                if v == 0 {
+                    buf[0] = b'0';
+                    return Self::Num(buf, 1);
+                }
+                while v > 0 {
+                    rev[len] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                    len += 1;
+                }
+                for i in 0..len {
+                    buf[i] = rev[len - 1 - i];
+                }
+                Self::Num(buf, len as u8)
+            }
+            fn as_bytes(&self) -> &[u8] {
+                match self {
+                    Self::Static(s) => s,
+                    Self::Num(buf, len) => &buf[..usize::from(*len)],
+                }
+            }
+        }
+        let mut out: alloc::vec::Vec<(u32, ProcName, DirEntryKind)> = alloc::vec::Vec::new();
         out.try_reserve_exact(8).map_err(|_| Errno::NoMem)?;
         if ino == procfs::DIR {
-            out.push((procfs::DIR, b"self", procfs::DIR));
-            out.push((procfs::MEMINFO, b"meminfo", procfs::MEMINFO));
-            out.push((procfs::MOUNTS, b"mounts", procfs::MOUNTS));
-            out.push((procfs::CPUINFO, b"cpuinfo", procfs::CPUINFO));
+            out.push((
+                procfs::DIR,
+                ProcName::Static(b"self"),
+                DirEntryKind::Directory,
+            ));
+            out.push((
+                procfs::MEMINFO,
+                ProcName::Static(b"meminfo"),
+                DirEntryKind::File,
+            ));
+            out.push((
+                procfs::MOUNTS,
+                ProcName::Static(b"mounts"),
+                DirEntryKind::File,
+            ));
+            out.push((
+                procfs::CPUINFO,
+                ProcName::Static(b"cpuinfo"),
+                DirEntryKind::File,
+            ));
             for (pid, ..) in crate::task::proc_table_snapshot() {
-                let ino = procfs::pid_dir_ino(pid);
-                let name = alloc::format!("{}", pid);
+                let pid_ino = procfs::pid_dir_ino(pid);
                 out.try_reserve_exact(1).map_err(|_| Errno::NoMem)?;
-                let leaked: &'static [u8] =
-                    alloc::boxed::Box::leak(name.into_bytes().into_boxed_slice());
-                out.push((ino, leaked, ino));
+                out.push((pid_ino, ProcName::from_u32(pid), DirEntryKind::Directory));
             }
         } else {
-            let Some((pid, _)) = procfs::pid_ino_parts(ino) else {
+            let Some((pid, file)) = procfs::pid_ino_parts(ino) else {
                 return Ok(offset);
             };
-            let Some((_, _, _, Some(cmdline))) = crate::task::proc_table_lookup(pid) else {
-                return Ok(offset);
-            };
-            let _ = cmdline;
-            out.push((ino + 1, b"stat", ino + 1));
-            out.push((ino + 2, b"cmdline", ino + 2));
-            out.push((ino + 3, b"status", ino + 3));
+            if file == 7 {
+                let Some(tids) = crate::task::proc_table_tids(pid) else {
+                    return Ok(offset);
+                };
+                for tid in tids {
+                    let tid_ino = procfs::pid_dir_ino(tid);
+                    out.try_reserve_exact(1).map_err(|_| Errno::NoMem)?;
+                    out.push((tid_ino, ProcName::from_u32(tid), DirEntryKind::Directory));
+                }
+            } else if file == 0 {
+                if crate::task::proc_table_lookup(pid).is_none() {
+                    return Ok(offset);
+                }
+                out.push((ino + 1, ProcName::Static(b"stat"), DirEntryKind::File));
+                out.push((ino + 2, ProcName::Static(b"cmdline"), DirEntryKind::File));
+                out.push((ino + 3, ProcName::Static(b"status"), DirEntryKind::File));
+                out.push((ino + 4, ProcName::Static(b"comm"), DirEntryKind::File));
+                out.push((
+                    ino + 5,
+                    ProcName::Static(b"timerslack_ns"),
+                    DirEntryKind::File,
+                ));
+                out.push((ino + 7, ProcName::Static(b"task"), DirEntryKind::Directory));
+            } else {
+                return Err(Errno::NotDir);
+            }
         }
         let mut next = offset;
-        for (entry_ino, name, _) in out.iter().skip(offset) {
-            let kind = if procfs::pid_ino_parts(*entry_ino).is_some_and(|(_, f)| f == 0)
-                || *entry_ino == procfs::DIR
-                || *entry_ino == procfs::DEVDIR
-            {
-                DirEntryKind::Directory
-            } else {
-                DirEntryKind::File
-            };
+        for (entry_ino, name, kind) in out.into_iter().skip(offset) {
             next += 1;
             if !visit(DirEntry {
-                inode: *entry_ino,
+                inode: entry_ino,
                 kind,
-                name,
+                name: name.as_bytes(),
                 next,
             }) {
                 break;

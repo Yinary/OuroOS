@@ -1174,6 +1174,8 @@ pub(crate) struct ProcEntry {
     pub timer_slack_ns: u64,
     /// `/proc/<pid>/stat` 统计快照（缺页、CPU tick、线程数、虚存与常驻页）。
     pub stats: ProcStatSnapshot,
+    /// 所属线程组的活动线程 TID 快照（供 `/proc/<pid>/task` 目录枚举）。
+    pub tids: alloc::vec::Vec<u32>,
 }
 static PROC_TABLE: DebugMutex<alloc::vec::Vec<ProcEntry>> =
     DebugMutex::new("PROC_TABLE", alloc::vec::Vec::new());
@@ -1205,14 +1207,34 @@ pub(crate) fn proc_table_push(pid: Pid, name: &'static str, ppid: Pid, user: boo
             num_threads: 1,
             ..ProcStatSnapshot::default()
         },
+        tids: alloc::vec::Vec::new(),
     });
 }
 
-/// 更新快照中的 `/proc/<pid>/stat` 统计字段。
-pub(crate) fn proc_table_set_stats(pid: Pid, stats: ProcStatSnapshot) {
+/// 更新快照中的 `/proc/<pid>/stat` 统计字段与活动线程 TID 列表。
+pub(crate) fn proc_table_set_stats(pid: Pid, stats: ProcStatSnapshot, tids: &[u32]) {
     if let Some(e) = PROC_TABLE.lock().iter_mut().find(|e| e.pid as Pid == pid) {
         e.stats = stats;
+        e.tids.clear();
+        if e.tids.try_reserve(tids.len()).is_ok() {
+            e.tids.extend_from_slice(tids);
+        }
     }
+}
+
+/// FS 读接口：按 pid 取 `/proc/<pid>/task` 下的活动 TID 列表（至少包含主线程 pid）。
+pub fn proc_table_tids(pid: u32) -> Option<alloc::vec::Vec<u32>> {
+    let table = PROC_TABLE.lock();
+    let e = table.iter().find(|e| e.pid == pid)?;
+    let mut out = alloc::vec::Vec::new();
+    if e.tids.is_empty() {
+        if out.try_reserve_exact(1).is_ok() {
+            out.push(pid);
+        }
+    } else if out.try_reserve_exact(e.tids.len()).is_ok() {
+        out.extend_from_slice(&e.tids);
+    }
+    Some(out)
 }
 
 /// FS 读接口：按 pid 取 `/proc/<pid>/stat` 统计快照。
@@ -1239,12 +1261,14 @@ fn proc_sync_stats_holding(reg: &Registry, pid: Pid) {
             (sp.vsize_bytes(), sp.rss_pages())
         })
         .unwrap_or((0, 0));
-    let num_threads = reg
-        .threads
-        .iter()
-        .filter(|t| t.tgid == rec.pid)
-        .count()
-        .max(1);
+    let mut tids = alloc::vec::Vec::new();
+    for t in reg.threads.iter().filter(|t| t.tgid == rec.pid) {
+        if tids.try_reserve(1).is_err() {
+            break;
+        }
+        tids.push(t.tid as u32);
+    }
+    let num_threads = tids.len().max(1);
     proc_table_set_stats(
         rec.pid,
         ProcStatSnapshot {
@@ -1260,6 +1284,7 @@ fn proc_sync_stats_holding(reg: &Registry, pid: Pid) {
             vsize,
             rss,
         },
+        &tids,
     );
 }
 
