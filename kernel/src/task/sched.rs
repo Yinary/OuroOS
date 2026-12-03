@@ -203,12 +203,30 @@ fn has_timeslice(policy: u8) -> bool {
     policy != SCHED_FIFO
 }
 
+/// 动态计算时间片：低并发沿用完整 TICK_MS 减少流式切换开销，
+/// 高并发时按目标调度周期 `SLICE` 均摊给各就绪任务（下限 50 us），避免大量任务饿死普通线程。
+#[inline]
+fn dynamic_slice(policy: u8, ready_len: usize) -> core::time::Duration {
+    if policy == SCHED_RR {
+        return SLICE;
+    }
+    let nr = ready_len + 1;
+    if nr <= 8 {
+        SLICE
+    } else {
+        let us = (crate::config::TICK_MS * 1000 / nr as u64).max(50);
+        core::time::Duration::from_micros(us)
+    }
+}
+
 /// 刷新当前运行任务的时间片终点与定时器登记。
-fn refresh_current_slice(task: &mut Task, now: core::time::Duration) {
+fn refresh_current_slice(task: &mut Task, now: core::time::Duration, ready_len: usize) {
     if task.is_user && has_timeslice(task.policy) {
-        let slice_end = now + SLICE;
+        let slice = dynamic_slice(task.policy, ready_len);
+        let slice_end = now + slice;
         task.slice_end = slice_end;
-        timer::set_slice_end(Some(slice_end));
+        let timer_slice = slice.max(core::time::Duration::from_millis(1));
+        timer::set_slice_end(Some(now + timer_slice));
     } else {
         task.slice_end = core::time::Duration::MAX;
         timer::set_slice_end(None);
@@ -234,7 +252,6 @@ pub fn resume_check() {
         let mut slot = SCHED.lock();
         let s = slot.as_mut().expect("scheduler not initialized");
         let now = monotonic();
-        let before = s.ready.len();
         if has_pending_wake() {
             s.drain_wake_requests();
         }
@@ -243,20 +260,19 @@ pub fn resume_check() {
             s.last_timer_event = events;
             s.wake_expired();
         }
-        let woke = s.ready.len() > before;
         let outranked = match s.current.as_ref() {
             Some(cur) => s.ready.iter().any(|task| rank(task) > rank(cur)),
             None => false,
         };
-        let (fifo, rt, expired) = if let Some(task) = s.current.as_mut() {
+        let ready_len = s.ready.len();
+        let (fifo, expired) = if let Some(task) = s.current.as_mut() {
             let is_fifo = !has_timeslice(task.policy);
-            let is_rt = rank(task).0 >= 2;
             let exp = if is_fifo {
                 false
             } else if now >= task.slice_end {
-                if s.ready.is_empty() && !has_pending_wake() {
+                if ready_len == 0 && !has_pending_wake() {
                     // 无其他就绪任务与待消费唤醒时直接续期时间片，避免空转切回自身。
-                    refresh_current_slice(task, now);
+                    refresh_current_slice(task, now, 0);
                     false
                 } else {
                     true
@@ -264,9 +280,9 @@ pub fn resume_check() {
             } else {
                 false
             };
-            (is_fifo, is_rt, exp)
+            (is_fifo, exp)
         } else {
-            (false, false, false)
+            (false, false)
         };
         if outranked {
             if expired {
@@ -276,7 +292,7 @@ pub fn resume_check() {
             }
         } else if fifo {
             ResumeAction::Continue
-        } else if expired || (woke && !rt) {
+        } else if expired {
             ResumeAction::Rotate
         } else {
             ResumeAction::Continue
@@ -339,7 +355,8 @@ impl Scheduler {
     fn promote(&mut self, mut task: Box<Task>) -> *const KContext {
         task.state = TaskState::Running;
         let now = monotonic();
-        refresh_current_slice(&mut task, now);
+        let ready_len = self.ready.len();
+        refresh_current_slice(&mut task, now, ready_len);
         let pid = task.pid;
         let tgid = task.tgid;
         let ptr: *mut Task = &mut *task;
@@ -736,11 +753,12 @@ pub fn set_sched_attr(
         t.sched_flags = sched_flags;
         t.sched_dl = sched_dl;
     };
+    let ready_len = s.ready.len();
     if let Some(task) = s.current.as_mut().filter(|t| t.pid == pid) {
         let old_policy = task.policy;
         apply(task);
         if old_policy != policy {
-            refresh_current_slice(task, monotonic());
+            refresh_current_slice(task, monotonic(), ready_len);
         }
         return true;
     }
@@ -768,12 +786,13 @@ pub fn set_sched(pid: Pid, policy: u8, priority: i32) -> bool {
     let Some(s) = slot.as_mut() else {
         return false;
     };
+    let ready_len = s.ready.len();
     if let Some(task) = s.current.as_mut().filter(|t| t.pid == pid) {
         let old_policy = task.policy;
         task.policy = policy;
         task.priority = priority;
         if old_policy != policy {
-            refresh_current_slice(task, monotonic());
+            refresh_current_slice(task, monotonic(), ready_len);
         }
         return true;
     }

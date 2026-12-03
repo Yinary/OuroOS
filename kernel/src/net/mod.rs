@@ -81,12 +81,13 @@ pub const SHUT_RDWR: i32 = 2;
 
 const EPHEMERAL_START: u16 = 49152;
 const EPHEMERAL_END: u16 = 65535;
-const STREAM_BUF_DEFAULT: usize = 131_072;
+const STREAM_BUF_DEFAULT: usize = 524_288;
 const UNIX_BUF_DEFAULT: usize = 131_072;
-const TCP_DEFAULT_MSS: i32 = 1460;
+/// 回环接口默认 MSS：对齐回环 MTU 65536（65535 - IPv4/TCP 头），避免按以太网 1460 退化包长。
+const TCP_DEFAULT_MSS: i32 = 65483;
 const MAX_UDP_PAYLOAD: usize = 65507;
-const MAX_UDP_QUEUE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_UDP_QUEUE_PACKETS: usize = 512;
+const MAX_UDP_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_UDP_QUEUE_PACKETS: usize = 2048;
 
 /// 套接字句柄标识，由全局表分配，关闭时回收。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1544,6 +1545,23 @@ pub fn sendmsg_with_rights(
     res
 }
 
+/// 零中间缓冲接收：直接把接收队列中的 1~2 段切片交给交付回调（消除中间堆缓冲分配与二次拷贝）。
+pub fn recvfrom_slices(
+    id: SocketId,
+    max_len: usize,
+    flags: u32,
+    nonblock: bool,
+    deliver: impl FnOnce(&[u8], &[u8], Option<SocketAddr>) -> Result<usize, Errno>,
+) -> Result<usize, Errno> {
+    recvmsg_slices(
+        id,
+        max_len,
+        flags,
+        nonblock,
+        |s1, s2, _orig, src, _trunc, _rights| deliver(s1, s2, src),
+    )
+}
+
 /// 从套接字接收数据并在交付回调成功后消费缓冲；UDP/AF_UNIX 返回来源地址。
 pub fn recvfrom(
     id: SocketId,
@@ -1568,6 +1586,40 @@ pub fn recvmsg_ext(
     flags: u32,
     nonblock: bool,
     deliver: impl FnOnce(
+        &[u8],
+        usize,
+        Option<SocketAddr>,
+        bool,
+        &[crate::fs::context::Handle],
+    ) -> Result<usize, Errno>,
+) -> Result<usize, Errno> {
+    recvmsg_slices(
+        id,
+        buf.len(),
+        flags,
+        nonblock,
+        |s1, s2, orig, src, trunc, rights| {
+            let n1 = s1.len();
+            let n2 = s2.len();
+            if n1 > 0 {
+                buf[..n1].copy_from_slice(s1);
+            }
+            if n2 > 0 {
+                buf[n1..n1 + n2].copy_from_slice(s2);
+            }
+            deliver(&buf[..n1 + n2], orig, src, trunc, rights)
+        },
+    )
+}
+
+/// 从套接字直接按切片视图交付接收数据与附属句柄，避免中间整块拷贝。
+pub fn recvmsg_slices(
+    id: SocketId,
+    max_len: usize,
+    flags: u32,
+    nonblock: bool,
+    deliver: impl FnOnce(
+        &[u8],
         &[u8],
         usize,
         Option<SocketAddr>,
@@ -1603,7 +1655,7 @@ pub fn recvmsg_ext(
             SockKind::Udp(u) => {
                 let Some(front) = u.rx.front() else {
                     if shut_rd {
-                        return deliver(&[], 0, None, false, &[]);
+                        return deliver(&[], &[], 0, None, false, &[]);
                     }
                     return Err(if dontwait {
                         Errno::Again
@@ -1613,11 +1665,11 @@ pub fn recvmsg_ext(
                 };
                 let src = front.src;
                 let orig_len = front.data.len();
-                let truncated = buf.len() < orig_len;
-                let count = buf.len().min(orig_len);
-                buf[..count].copy_from_slice(&front.data[..count]);
+                let truncated = max_len < orig_len;
+                let count = max_len.min(orig_len);
                 let delivered = deliver(
-                    &buf[..count],
+                    &front.data[..count],
+                    &[],
                     orig_len,
                     Some(src.wire(entry.opts.inet.v6)),
                     truncated,
@@ -1639,7 +1691,7 @@ pub fn recvmsg_ext(
             }) => {
                 if rx.is_empty() {
                     if *peer_closed || shut_rd {
-                        return deliver(&[], 0, None, false, &[]);
+                        return deliver(&[], &[], 0, None, false, &[]);
                     }
                     return Err(if dontwait {
                         Errno::Again
@@ -1647,14 +1699,18 @@ pub fn recvmsg_ext(
                         Errno::WouldBlock
                     });
                 }
-                let count = buf.len().min(rx.len());
+                let count = max_len.min(rx.len());
                 let (first, second) = rx.as_slices();
                 let take_first = count.min(first.len());
-                buf[..take_first].copy_from_slice(&first[..take_first]);
-                if take_first < count {
-                    buf[take_first..count].copy_from_slice(&second[..count - take_first]);
-                }
-                let delivered = deliver(&buf[..count], count, None, false, &[])?;
+                let take_second = count - take_first;
+                let delivered = deliver(
+                    &first[..take_first],
+                    &second[..take_second],
+                    count,
+                    None,
+                    false,
+                    &[],
+                )?;
                 if delivered > count {
                     return Err(Errno::Invalid);
                 }
@@ -1675,7 +1731,7 @@ pub fn recvmsg_ext(
             } => {
                 if rx.is_empty() && rights.is_empty() {
                     if *peer_closed || shut_rd {
-                        return deliver(&[], 0, None, false, &[]);
+                        return deliver(&[], &[], 0, None, false, &[]);
                     }
                     if peer_id.is_none() {
                         return Err(Errno::NotConn);
@@ -1686,15 +1742,19 @@ pub fn recvmsg_ext(
                         Errno::WouldBlock
                     });
                 }
-                let count = buf.len().min(rx.len());
+                let count = max_len.min(rx.len());
                 let (first, second) = rx.as_slices();
                 let take_first = count.min(first.len());
-                buf[..take_first].copy_from_slice(&first[..take_first]);
-                if take_first < count {
-                    buf[take_first..count].copy_from_slice(&second[..count - take_first]);
-                }
+                let take_second = count - take_first;
                 let front_rights = rights.front().map_or(&[][..], Vec::as_slice);
-                let delivered = deliver(&buf[..count], count, None, false, front_rights)?;
+                let delivered = deliver(
+                    &first[..take_first],
+                    &second[..take_second],
+                    count,
+                    None,
+                    false,
+                    front_rights,
+                )?;
                 if delivered > count {
                     return Err(Errno::Invalid);
                 }
@@ -1717,7 +1777,7 @@ pub fn recvmsg_ext(
             } => {
                 let Some(front) = rx.front() else {
                     if shut_rd {
-                        return deliver(&[], 0, None, false, &[]);
+                        return deliver(&[], &[], 0, None, false, &[]);
                     }
                     return Err(if dontwait {
                         Errno::Again
@@ -1726,11 +1786,17 @@ pub fn recvmsg_ext(
                     });
                 };
                 let orig_len = front.data.len();
-                let truncated = buf.len() < orig_len;
-                let count = buf.len().min(orig_len);
-                buf[..count].copy_from_slice(&front.data[..count]);
+                let truncated = max_len < orig_len;
+                let count = max_len.min(orig_len);
                 let src = front.src.clone().map(SocketAddr::UnixPath);
-                let delivered = deliver(&buf[..count], orig_len, src, truncated, &front.rights)?;
+                let delivered = deliver(
+                    &front.data[..count],
+                    &[],
+                    orig_len,
+                    src,
+                    truncated,
+                    &front.rights,
+                )?;
                 if !peek {
                     if let Some(dgram) = rx.pop_front() {
                         *rx_bytes = rx_bytes.saturating_sub(dgram.data.len());
@@ -1745,7 +1811,7 @@ pub fn recvmsg_ext(
             SockKind::Netlink { rx } => {
                 let Some(front) = rx.front() else {
                     if shut_rd {
-                        return deliver(&[], 0, None, false, &[]);
+                        return deliver(&[], &[], 0, None, false, &[]);
                     }
                     return Err(if dontwait {
                         Errno::Again
@@ -1754,10 +1820,9 @@ pub fn recvmsg_ext(
                     });
                 };
                 let orig_len = front.len();
-                let truncated = buf.len() < orig_len;
-                let count = buf.len().min(orig_len);
-                buf[..count].copy_from_slice(&front[..count]);
-                let delivered = deliver(&buf[..count], orig_len, None, truncated, &[])?;
+                let truncated = max_len < orig_len;
+                let count = max_len.min(orig_len);
+                let delivered = deliver(&front[..count], &[], orig_len, None, truncated, &[])?;
                 if !peek {
                     rx.pop_front();
                     crate::task::sched::request_pipe_id_wake(id.wake_id());

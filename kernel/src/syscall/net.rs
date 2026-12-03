@@ -23,7 +23,43 @@ use crate::{
 };
 
 const MAX_OPTVAL_LEN: usize = 512;
-const MAX_SENDRECV_CHUNK: usize = 65536;
+const MAX_SENDRECV_CHUNK: usize = 131_072;
+const STACK_NET_BUF: usize = 256;
+
+static NET_SEND_SCRATCH: spin::Mutex<Option<Vec<u8>>> = spin::Mutex::new(None);
+
+struct NetScratch(Vec<u8>);
+
+impl NetScratch {
+    fn acquire(len: usize) -> Result<Self, Errno> {
+        if let Some(mut buf) = NET_SEND_SCRATCH.lock().take() {
+            if buf.len() >= len {
+                return Ok(Self(buf));
+            }
+            let target = MAX_SENDRECV_CHUNK.max(len);
+            buf.clear();
+            buf.try_reserve_exact(target).map_err(|_| Errno::NoMem)?;
+            buf.resize(target, 0);
+            return Ok(Self(buf));
+        }
+        let target = MAX_SENDRECV_CHUNK.max(len);
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(target).map_err(|_| Errno::NoMem)?;
+        buf.resize(target, 0);
+        Ok(Self(buf))
+    }
+}
+
+impl Drop for NetScratch {
+    fn drop(&mut self) {
+        if self.0.len() == MAX_SENDRECV_CHUNK {
+            let mut slot = NET_SEND_SCRATCH.lock();
+            if slot.is_none() {
+                *slot = Some(core::mem::take(&mut self.0));
+            }
+        }
+    }
+}
 
 /// 阻塞型套接字调用的结果：立即完成或挂起等待。
 pub(crate) enum NetFlow {
@@ -499,16 +535,24 @@ pub(crate) fn dispatch_blocking(
             let flags = args[3] as u32;
             let dst = send_address(space, fs, id, args[4], args[5] as u32 as usize)?;
             let take = len.min(MAX_SENDRECV_CHUNK);
-            let mut kbuf = Vec::new();
-            if take > 0 {
+            let res = if take == 0 {
+                net::sendto(id, &[], flags, dst, nonblock)
+            } else {
                 if buf_ptr == 0 {
                     return Err(Errno::Fault);
                 }
-                kbuf.try_reserve_exact(take).map_err(|_| Errno::NoMem)?;
-                kbuf.resize(take, 0);
-                user_access::copy_from_user(space, buf_ptr, &mut kbuf).map_err(|_| Errno::Fault)?;
-            }
-            let res = net::sendto(id, &kbuf, flags, dst, nonblock);
+                if take <= STACK_NET_BUF {
+                    let mut sbuf = [0u8; STACK_NET_BUF];
+                    user_access::copy_from_user(space, buf_ptr, &mut sbuf[..take])
+                        .map_err(|_| Errno::Fault)?;
+                    net::sendto(id, &sbuf[..take], flags, dst, nonblock)
+                } else {
+                    let mut scratch = NetScratch::acquire(take)?;
+                    user_access::copy_from_user(space, buf_ptr, &mut scratch.0[..take])
+                        .map_err(|_| Errno::Fault)?;
+                    net::sendto(id, &scratch.0[..take], flags, dst, nonblock)
+                }
+            };
             if res == Err(Errno::Pipe) && (flags & MSG_NOSIGNAL == 0) {
                 signal.generate(
                     SIGPIPE,
@@ -522,7 +566,7 @@ pub(crate) fn dispatch_blocking(
             res
         })(),
         sysnr::RECVFROM => (|| {
-            // recvfrom(2)：从套接字接收数据并可选回写发送方地址。
+            // recvfrom(2)：零中间缓冲从套接字接收数据并可选回写发送方地址。
             let (id, nonblock) = fs.socket_id(args[0])?;
             let buf_ptr = args[1];
             let len = args[2];
@@ -530,22 +574,22 @@ pub(crate) fn dispatch_blocking(
             let src_addr_ptr = args[4];
             let src_len_ptr = args[5];
             let take = len.min(MAX_SENDRECV_CHUNK);
-            let mut kbuf = Vec::new();
-            if take > 0 {
-                if buf_ptr == 0 {
-                    return Err(Errno::Fault);
-                }
-                kbuf.try_reserve_exact(take).map_err(|_| Errno::NoMem)?;
-                kbuf.resize(take, 0);
+            if take > 0 && buf_ptr == 0 {
+                return Err(Errno::Fault);
             }
-            net::recvfrom(id, &mut kbuf, flags, nonblock, |data, src| {
-                if !data.is_empty() {
-                    user_access::copy_to_user(space, buf_ptr, data).map_err(|_| Errno::Fault)?;
+            net::recvfrom_slices(id, take, flags, nonblock, |s1, s2, src| {
+                let total = s1.len() + s2.len();
+                if !s1.is_empty() {
+                    user_access::copy_to_user(space, buf_ptr, s1).map_err(|_| Errno::Fault)?;
+                }
+                if !s2.is_empty() {
+                    let ptr2 = buf_ptr.checked_add(s1.len()).ok_or(Errno::Fault)?;
+                    user_access::copy_to_user(space, ptr2, s2).map_err(|_| Errno::Fault)?;
                 }
                 if src_addr_ptr != 0 {
                     write_recv_addr(space, src_addr_ptr, src_len_ptr, src)?;
                 }
-                Ok(data.len())
+                Ok(total)
             })
         })(),
         sysnr::SENDMSG => do_sendmsg(
