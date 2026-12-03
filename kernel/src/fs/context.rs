@@ -258,6 +258,11 @@ enum Kind {
     ProcKeySysctl(crate::task::keyring::KeySysctl),
     /// /proc/sys/kernel/{shmmax,shmall,shmmni} 可读写参数文件。
     ProcShmSysctl(crate::mm::shm::ShmSysctl),
+    /// /proc/<pid>/oom_score_adj 可读写进程 OOM 评分调整节点。
+    ProcOomScoreAdj {
+        pid: u32,
+        privileged: bool,
+    },
     /// 伪终端主端（`/dev/ptmx`）。
     PtyMaster {
         pair: Arc<Mutex<super::pty::PtyPair>>,
@@ -1765,6 +1770,26 @@ impl Context {
         let file = OpenFile {
             ofd_id: next_ofd_id(),
             kind: Kind::ProcShmSysctl(field),
+            offset: 0,
+            flags: flags & !OPEN_CREATION_FLAGS,
+        };
+        self.install(fs::try_arc(Mutex::new(file))?, cloexec)
+    }
+
+    /// 打开 `/proc/<pid>/oom_score_adj` 可读写节点。
+    pub(crate) fn open_proc_oom_score_adj(
+        &mut self,
+        pid: u32,
+        flags: usize,
+        cloexec: bool,
+        privileged: bool,
+    ) -> Result<usize, Errno> {
+        if flags & 0x10000 != 0 {
+            return Err(Errno::NotDir);
+        }
+        let file = OpenFile {
+            ofd_id: next_ofd_id(),
+            kind: Kind::ProcOomScoreAdj { pid, privileged },
             offset: 0,
             flags: flags & !OPEN_CREATION_FLAGS,
         };
@@ -3650,7 +3675,8 @@ impl OpenFile {
             | Kind::ProcSysctl { .. }
             | Kind::ProcMqSysctl(_)
             | Kind::ProcKeySysctl(_)
-            | Kind::ProcShmSysctl(_) => Ok(fs::simple_filesystem_stats(PROC_SUPER_MAGIC)),
+            | Kind::ProcShmSysctl(_)
+            | Kind::ProcOomScoreAdj { .. } => Ok(fs::simple_filesystem_stats(PROC_SUPER_MAGIC)),
             Kind::Socket(_) => Ok(fs::simple_filesystem_stats(SOCKFS_MAGIC)),
             Kind::EventFd { .. }
             | Kind::TimerFd { .. }
@@ -3773,6 +3799,20 @@ impl OpenFile {
                     ..Default::default()
                 })
             }
+            Kind::ProcOomScoreAdj { pid, .. } => {
+                let (adj, uid) =
+                    crate::task::proc_table_oom_score_adj(*pid).ok_or(Errno::NoProcess)?;
+                let len = alloc::format!("{}\n", adj).len();
+                Ok(fs::Metadata {
+                    ino: u64::from(super::procfs::pid_dir_ino(*pid) + 7),
+                    mode: 0o100644,
+                    uid,
+                    links: 1,
+                    size: len as u64,
+                    block_size: 4096,
+                    ..Default::default()
+                })
+            }
             Kind::PtyMaster { .. } => Ok(super::pty::char_dev_metadata(0x00ff_f001, 5, 2)),
             Kind::PtySlave { pair } => {
                 let id = pair.lock().id;
@@ -3883,6 +3923,16 @@ impl OpenFile {
                 2 => alloc::format!("{}\n", crate::mm::shm::read_sysctl(*field)).len(),
                 _ => return Err(Errno::Invalid),
             },
+            Kind::ProcOomScoreAdj { pid, .. } => {
+                let (adj, _) =
+                    crate::task::proc_table_oom_score_adj(*pid).ok_or(Errno::NoProcess)?;
+                match whence {
+                    0 => 0,
+                    1 => self.offset,
+                    2 => alloc::format!("{}\n", adj).len(),
+                    _ => return Err(Errno::Invalid),
+                }
+            }
             Kind::DevNull | Kind::Rtc => match whence {
                 0 => 0,
                 1 => self.offset,
@@ -4260,6 +4310,19 @@ impl OpenFile {
                 self.offset = self.offset.checked_add(delivered).ok_or(Errno::Invalid)?;
                 Ok(delivered)
             }
+            Kind::ProcOomScoreAdj { pid, .. } => {
+                let (adj, _) =
+                    crate::task::proc_table_oom_score_adj(*pid).ok_or(Errno::NoProcess)?;
+                let text = alloc::format!("{}\n", adj);
+                let bytes = text.as_bytes().get(self.offset..).unwrap_or(&[]);
+                let count = data.len().min(bytes.len());
+                let delivered = deliver(&bytes[..count])?;
+                if delivered > count {
+                    return Err(Errno::Invalid);
+                }
+                self.offset = self.offset.checked_add(delivered).ok_or(Errno::Invalid)?;
+                Ok(delivered)
+            }
             Kind::Inode { .. } | Kind::DevBlk { .. } => {
                 let count = self.read_at(self.offset, data, false, deliver)?;
                 self.offset = self.offset.checked_add(count).ok_or(Errno::Invalid)?;
@@ -4430,6 +4493,24 @@ impl OpenFile {
                 let text = core::str::from_utf8(data).map_err(|_| Errno::Invalid)?;
                 let val: usize = text.trim().parse().map_err(|_| Errno::Invalid)?;
                 crate::mm::shm::write_sysctl(*field, val)?;
+                self.offset = self.offset.saturating_add(data.len());
+                Ok(data.len())
+            }
+            Kind::ProcOomScoreAdj { pid, privileged } => {
+                let (cur, _) =
+                    crate::task::proc_table_oom_score_adj(*pid).ok_or(Errno::NoProcess)?;
+                let trimmed = data.split(|&b| b == 0).next().unwrap_or(data);
+                let text = core::str::from_utf8(trimmed).map_err(|_| Errno::Invalid)?;
+                let val: i32 = text.trim().parse().map_err(|_| Errno::Invalid)?;
+                if !(-1000..=1000).contains(&val) {
+                    return Err(Errno::Invalid);
+                }
+                if (val as i16) < cur && !*privileged {
+                    return Err(Errno::Access);
+                }
+                if !crate::task::proc_table_set_oom_score_adj(*pid, val as i16) {
+                    return Err(Errno::NoProcess);
+                }
                 self.offset = self.offset.saturating_add(data.len());
                 Ok(data.len())
             }
@@ -4873,7 +4954,8 @@ pub(super) fn fd_poll_events(
         | Kind::ProcSysctl { .. }
         | Kind::ProcMqSysctl(_)
         | Kind::ProcKeySysctl(_)
-        | Kind::ProcShmSysctl(_) => 0x145 & requested,
+        | Kind::ProcShmSysctl(_)
+        | Kind::ProcOomScoreAdj { .. } => 0x145 & requested,
         // /dev/null、/dev/zero、/dev/urandom 与 rtc 永远可读可写；块节点同
         Kind::DevNull
         | Kind::DevZero

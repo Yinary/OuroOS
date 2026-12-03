@@ -380,6 +380,13 @@ fn parse_proc_pid_path(rest: &str) -> Result<(u32, &str), Errno> {
     Ok((pid, tail))
 }
 
+/// 解析 `/proc/<pid|self>[/task/<tid>]/oom_score_adj` 路径，返回目标线程组 pid。
+pub fn parse_proc_oom_score_adj_path(path: &str) -> Option<u32> {
+    let rest = path.strip_prefix("/proc/")?;
+    let (pid, file) = parse_proc_pid_path(rest).ok()?;
+    (file == "oom_score_adj").then_some(pid)
+}
+
 /// 按绝对路径查找 inode。
 pub fn lookup(path: &str) -> Result<u32, Errno> {
     if path == "/dev/null" {
@@ -576,6 +583,10 @@ pub fn lookup(path: &str) -> Result<u32, Errno> {
             "comm" => Ok(base + 4),
             "timerslack_ns" => Ok(base + 5),
             "fdinfo" => Ok(base + 6),
+            "oom_score_adj" => {
+                crate::task::proc_table_oom_score_adj(pid).ok_or(Errno::NoEntry)?;
+                Ok(base + 7)
+            }
             _ => Err(Errno::NoEntry),
         };
     }
@@ -819,7 +830,9 @@ pub fn stat(ino: u32) -> Result<(u16, u64, u16, u64), Errno> {
             2 => Ok((0o100444, procfs::pid_cmdline(pid)?.len() as u64, 1, 0)),
             3 => Ok((0o100444, procfs::pid_status(pid)?.len() as u64, 1, 0)),
             4 => Ok((0o100444, procfs::pid_comm(pid)?.len() as u64, 1, 0)),
-            _ => Ok((0o100444, procfs::pid_timerslack(pid)?.len() as u64, 1, 0)),
+            5 => Ok((0o100444, procfs::pid_timerslack(pid)?.len() as u64, 1, 0)),
+            7 => Ok((0o100644, procfs::pid_oom_score_adj(pid)?.len() as u64, 1, 0)),
+            _ => Err(Errno::NoEntry),
         };
     }
     if memfd::is_memfd_ino(ino) {
@@ -1183,6 +1196,7 @@ pub(crate) fn read_dir(
             out.push((ino + 1, b"stat", ino + 1));
             out.push((ino + 2, b"cmdline", ino + 2));
             out.push((ino + 3, b"status", ino + 3));
+            out.push((ino + 7, b"oom_score_adj", ino + 7));
         }
         let mut next = offset;
         for (entry_ino, name, _) in out.iter().skip(offset) {

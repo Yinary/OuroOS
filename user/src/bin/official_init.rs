@@ -781,6 +781,23 @@ fn run_ltp(libc_dir: &[u8], libc_tag: &[u8], group_deadline: u64) {
                 let _ = sys_nanosleep_ms(20);
             }
             let left = kill_session(pid as usize);
+            // 若用例在独立会话（setsid）中遗留子进程，按会话清理无法覆盖；
+            // 用 kill(-1, 0) 快速探测，存在除 init 与自身外的残余进程时立即清除并回收。
+            if timed_out || left > 0 || sys_kill(-1, 0) == 0 {
+                let _ = sys_kill(-1, SIGKILL);
+                for _ in 0..25 {
+                    let mut st = 0usize;
+                    while syscall6(
+                        SYS_WAIT4,
+                        [usize::MAX, &mut st as *mut usize as usize, WNOHANG, 0, 0, 0],
+                    ) > 0
+                    {}
+                    if sys_kill(-1, 0) != 0 {
+                        break;
+                    }
+                    let _ = sys_nanosleep_ms(10);
+                }
+            }
             code = if timed_out {
                 137usize
             } else {
@@ -1327,7 +1344,10 @@ extern "C" fn ouro_main() -> ! {
     run_selected_group(b"iozone-glibc", started);
     run_selected_group(b"cyclictest-musl", started);
     run_selected_group(b"cyclictest-glibc", started);
-    // 双架构启用双库 LTP，每组预算 1500 秒。
+    run_selected_group(b"lmbench-musl", started);
+    run_selected_group(b"lmbench-glibc", started);
+    // 双架构启用双库 LTP，每组预算 1500 秒；放在所有短测与性能组之后，
+    // 确保日志截断与异常超时均不影响前面的 10 个测试组。
     run_ltp(
         b"/musl\0",
         b"musl\0",
@@ -1338,8 +1358,6 @@ extern "C" fn ouro_main() -> ! {
         b"glibc\0",
         now_secs() + LTP_DEFAULT_GROUP_BUDGET_SECS,
     );
-    run_selected_group(b"lmbench-musl", started);
-    run_selected_group(b"lmbench-glibc", started);
     // 其余尚未完成验收的测试组暂不在默认送测中启用：
     // run_script(b"/musl\0", 5, b"./unixbench_testcode.sh\0");
     note(b"[official-init] all groups finished\n");

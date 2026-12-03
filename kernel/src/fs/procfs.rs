@@ -316,7 +316,7 @@ pub fn pid_dir_ino(pid: u32) -> u32 {
 }
 
 /// pid 派生 inode 的反解：Some((pid, file))，file 0=目录 1=stat 2=cmdline
-/// 3=status 4=comm 5=timerslack_ns
+/// 3=status 4=comm 5=timerslack_ns 6=fdinfo 7=oom_score_adj
 pub fn pid_ino_parts(ino: u32) -> Option<(u32, u8)> {
     if !(0x4000_0000..0x7FFF_0000).contains(&ino) {
         return None;
@@ -324,7 +324,7 @@ pub fn pid_ino_parts(ino: u32) -> Option<(u32, u8)> {
     let rel = ino - 0x4000_0000;
     let pid = rel / 16;
     let file = rel % 16;
-    if pid == 0 || file > 6 {
+    if pid == 0 || file > 7 {
         return None;
     }
     Some((pid, file as u8))
@@ -547,6 +547,17 @@ pub(super) fn pid_timerslack(pid: u32) -> Result<String, Errno> {
     let mut out = String::new();
     out.try_reserve(24).map_err(|_| Errno::NoMem)?;
     let _ = writeln!(out, "{}", slack);
+    Ok(out)
+}
+
+/// /proc/<pid>/oom_score_adj 快照（十进制整数加换行）。
+pub(super) fn pid_oom_score_adj(pid: u32) -> Result<String, Errno> {
+    let Some((adj, _)) = crate::task::proc_table_oom_score_adj(pid) else {
+        return Err(Errno::NoEntry);
+    };
+    let mut out = String::new();
+    out.try_reserve(8).map_err(|_| Errno::NoMem)?;
+    let _ = writeln!(out, "{}", adj);
     Ok(out)
 }
 

@@ -736,6 +736,17 @@ fn openat_common(
         }
         return ctx.open_proc_key_sysctl(field, flags, flags & 0x80000 != 0);
     }
+    if let Some(pid) = fs::parse_proc_oom_score_adj_path(&path) {
+        let Some((_, owner_uid)) = crate::task::proc_table_oom_score_adj(pid) else {
+            return Err(Errno::NoEntry);
+        };
+        let privileged =
+            credentials.euid == 0 || credentials.has_cap(crate::task::CAP_SYS_RESOURCE);
+        if flags & 3 != 0 && !privileged && credentials.euid != owner_uid {
+            return Err(Errno::Access);
+        }
+        return ctx.open_proc_oom_score_adj(pid, flags, flags & 0x80000 != 0, privileged);
+    }
     if let Some(field) = crate::mm::shm::ShmSysctl::from_path(&path) {
         if flags & 3 != 0 && credentials.euid != 0 {
             return Err(Errno::Access);

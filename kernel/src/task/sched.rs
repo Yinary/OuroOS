@@ -234,6 +234,7 @@ pub fn resume_check() {
         let mut slot = SCHED.lock();
         let s = slot.as_mut().expect("scheduler not initialized");
         let now = monotonic();
+        s.account_rt(now);
         if has_pending_wake() {
             s.drain_wake_requests();
         }
@@ -246,8 +247,16 @@ pub fn resume_check() {
         } else {
             false
         };
+        let has_normal_ready = s.ready.iter().any(|task| rank(task).0 < 2);
+        let rt_throttled = s.rt_throttled(now) && has_normal_ready;
         let outranked = match s.current.as_ref() {
-            Some(cur) => s.ready.iter().any(|task| rank(task) > rank(cur)),
+            Some(cur) => s.ready.iter().any(|task| {
+                if rt_throttled && rank(task).0 >= 2 {
+                    false
+                } else {
+                    rank(task) > rank(cur)
+                }
+            }),
             None => false,
         };
         let (fifo, rt, expired) = if let Some(task) = s.current.as_mut() {
@@ -270,7 +279,9 @@ pub fn resume_check() {
         } else {
             (false, false, false)
         };
-        if outranked {
+        if rt && rt_throttled {
+            ResumeAction::Rotate
+        } else if outranked {
             if expired {
                 ResumeAction::Rotate
             } else {
@@ -296,6 +307,11 @@ fn set_current(ptr: *mut Task) {
     CURRENT.set(ptr as usize);
 }
 
+/// 实时任务带宽节流周期与配额（与 Linux 默认 sched_rt_period_us = 1s、sched_rt_runtime_us = 0.95s 对齐），
+/// 防止失控的 SCHED_FIFO / SCHED_RR 忙循环永久饿死普通任务（如负责超时回收的初始化进程）。
+const RT_PERIOD: core::time::Duration = core::time::Duration::from_secs(1);
+const RT_RUNTIME_NS: u64 = 950_000_000;
+
 struct Scheduler {
     ready: VecDeque<Box<Task>>,
     current: Option<Box<Task>>,
@@ -308,6 +324,12 @@ struct Scheduler {
     idle_ctx: KContext,
     /// 上次处理过的时钟中断序号。
     last_timer_event: u64,
+    /// 当前实时带宽统计窗口的起始时刻。
+    rt_period_start: core::time::Duration,
+    /// 当前窗口内实时任务累计运行纳秒数。
+    rt_used_ns: u64,
+    /// 上次结算实时运行时间时的单调时钟时刻。
+    rt_last_charge: core::time::Duration,
 }
 
 static SCHED: DebugMutex<Option<Scheduler>> = DebugMutex::new("SCHED", None);
@@ -323,11 +345,37 @@ fn rank(task: &Task) -> (i8, i32) {
 }
 
 impl Scheduler {
+    /// 结算当前实时任务自上次记账以来消耗的 CPU 时间，跨周期时自动重置窗口。
+    fn account_rt(&mut self, now: core::time::Duration) {
+        if self.rt_period_start.is_zero() || now.saturating_sub(self.rt_period_start) >= RT_PERIOD {
+            self.rt_period_start = now;
+            self.rt_used_ns = 0;
+            self.rt_last_charge = now;
+            return;
+        }
+        if self.current.as_ref().is_some_and(|t| rank(t).0 >= 2) {
+            let delta = now.saturating_sub(self.rt_last_charge).as_nanos() as u64;
+            self.rt_used_ns = self.rt_used_ns.saturating_add(delta);
+        }
+        self.rt_last_charge = now;
+    }
+
+    /// 当前周期内实时任务配额是否已耗尽。
+    fn rt_throttled(&self, now: core::time::Duration) -> bool {
+        now.saturating_sub(self.rt_period_start) < RT_PERIOD && self.rt_used_ns >= RT_RUNTIME_NS
+    }
+
     /// 取出就绪等级最高的任务；同等级按就绪先后。
+    /// 若实时带宽配额已耗尽且存在非实时就绪任务，本周期余量让给普通任务。
     fn pick_next(&mut self) -> Option<Box<Task>> {
+        let now = monotonic();
+        let skip_rt = self.rt_throttled(now) && self.ready.iter().any(|t| rank(t).0 < 2);
         let mut best: Option<(usize, (i8, i32))> = None;
         for (i, task) in self.ready.iter().enumerate() {
             let r = rank(task);
+            if skip_rt && r.0 >= 2 {
+                continue;
+            }
             if best.is_none_or(|(_, b)| r > b) {
                 best = Some((i, r));
             }
@@ -341,6 +389,7 @@ impl Scheduler {
     fn promote(&mut self, mut task: Box<Task>) -> *const KContext {
         task.state = TaskState::Running;
         let now = monotonic();
+        self.rt_last_charge = now;
         refresh_current_slice(&mut task, now);
         let pid = task.pid;
         let tgid = task.tgid;
@@ -664,6 +713,9 @@ pub(super) fn init() {
         dead: Vec::new(),
         idle_ctx: KContext::blank(),
         last_timer_event: 0,
+        rt_period_start: core::time::Duration::ZERO,
+        rt_used_ns: 0,
+        rt_last_charge: core::time::Duration::ZERO,
     });
 }
 
@@ -738,11 +790,15 @@ pub fn set_sched_attr(
         t.sched_flags = sched_flags;
         t.sched_dl = sched_dl;
     };
-    if let Some(task) = s.current.as_mut().filter(|t| t.pid == pid) {
-        let old_policy = task.policy;
-        apply(task);
-        if old_policy != policy {
-            refresh_current_slice(task, monotonic());
+    if s.current.as_ref().is_some_and(|t| t.pid == pid) {
+        let now = monotonic();
+        s.account_rt(now);
+        if let Some(task) = s.current.as_mut() {
+            let old_policy = task.policy;
+            apply(task);
+            if old_policy != policy {
+                refresh_current_slice(task, now);
+            }
         }
         return true;
     }
@@ -770,12 +826,16 @@ pub fn set_sched(pid: Pid, policy: u8, priority: i32) -> bool {
     let Some(s) = slot.as_mut() else {
         return false;
     };
-    if let Some(task) = s.current.as_mut().filter(|t| t.pid == pid) {
-        let old_policy = task.policy;
-        task.policy = policy;
-        task.priority = priority;
-        if old_policy != policy {
-            refresh_current_slice(task, monotonic());
+    if s.current.as_ref().is_some_and(|t| t.pid == pid) {
+        let now = monotonic();
+        s.account_rt(now);
+        if let Some(task) = s.current.as_mut() {
+            let old_policy = task.policy;
+            task.policy = policy;
+            task.priority = priority;
+            if old_policy != policy {
+                refresh_current_slice(task, now);
+            }
         }
         return true;
     }
@@ -849,6 +909,7 @@ fn reschedule(to_front: bool) {
     let (from, to) = {
         let mut slot = SCHED.lock();
         let s = slot.as_mut().expect("scheduler not initialized");
+        s.account_rt(monotonic());
         let mut cur = s.current.take().expect("reschedule without current task");
         let from = cur.context_ptr();
         debug_assert_eq!(cur_ptr, &mut *cur as *mut Task);
@@ -879,6 +940,7 @@ pub(super) fn park(reason: WaitReason) -> Option<FutexEnd> {
     let (from, to) = {
         let mut slot = SCHED.lock();
         let s = slot.as_mut().expect("scheduler not initialized");
+        s.account_rt(monotonic());
         let mut cur = s.current.take().expect("park without current task");
         let from = cur.context_ptr();
         debug_assert_eq!(cur_ptr, &mut *cur as *mut Task);
@@ -1024,6 +1086,7 @@ pub(super) fn exit_group_current(exit: ExitInfo) -> ! {
     let (from, to) = {
         let mut slot = SCHED.lock();
         let s = slot.as_mut().expect("scheduler not initialized");
+        s.account_rt(monotonic());
         let mut cur = s.current.take().expect("exit without current task");
         let from = cur.context_ptr();
         debug_assert_eq!(cur_ptr, &mut *cur as *mut Task);
@@ -1122,6 +1185,7 @@ pub(super) fn exit_current(exit: ExitInfo) -> ! {
     let (from, to) = {
         let mut slot = SCHED.lock();
         let s = slot.as_mut().expect("scheduler not initialized");
+        s.account_rt(monotonic());
         let mut cur = s.current.take().expect("exit without current task");
         let from = cur.context_ptr();
         debug_assert_eq!(cur_ptr, &mut *cur as *mut Task);

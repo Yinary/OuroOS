@@ -1183,6 +1183,8 @@ pub(crate) struct ProcEntry {
     pub seccomp_mode: u8,
     /// PR_SET_TIMERSLACK 当前值（/proc/<pid>/timerslack_ns）。
     pub timer_slack_ns: u64,
+    /// OOM 终止评分调整值（/proc/<pid>/oom_score_adj，范围 -1000..=1000，fork 继承）。
+    pub oom_score_adj: i16,
     /// `/proc/<pid>/stat` 统计快照（缺页、CPU tick、线程数、虚存与常驻页）。
     pub stats: ProcStatSnapshot,
 }
@@ -1200,7 +1202,12 @@ pub(crate) fn proc_table_reserve() -> Result<(), crate::syscall::Errno> {
 /// 提交段写入快照条目（预留已成功，push 不再分配）。
 pub(crate) fn proc_table_push(pid: Pid, name: &'static str, ppid: Pid, user: bool) {
     let state = if user { b'R' } else { b'S' };
-    PROC_TABLE.lock().push(ProcEntry {
+    let mut table = PROC_TABLE.lock();
+    let parent_oom = table
+        .iter()
+        .find(|e| e.pid == ppid as u32)
+        .map_or(0, |e| e.oom_score_adj);
+    table.push(ProcEntry {
         pid: pid as u32,
         name,
         comm: comm_from_bytes(name.as_bytes()),
@@ -1213,6 +1220,7 @@ pub(crate) fn proc_table_push(pid: Pid, name: &'static str, ppid: Pid, user: boo
         no_new_privs: false,
         seccomp_mode: 0,
         timer_slack_ns: DEFAULT_TIMER_SLACK_NS,
+        oom_score_adj: parent_oom,
         stats: ProcStatSnapshot {
             num_threads: 1,
             ..ProcStatSnapshot::default()
@@ -1348,6 +1356,26 @@ pub fn proc_table_timer_slack(pid: u32) -> Option<u64> {
         .iter()
         .find(|e| e.pid == pid)
         .map(|e| e.timer_slack_ns)
+}
+
+/// FS 读接口：按 pid 取 oom_score_adj 与目标有效用户号。
+pub fn proc_table_oom_score_adj(pid: u32) -> Option<(i16, u32)> {
+    PROC_TABLE
+        .lock()
+        .iter()
+        .find(|e| e.pid == pid)
+        .map(|e| (e.oom_score_adj, e.ids[1]))
+}
+
+/// FS 写接口：按 pid 更新 oom_score_adj；进程不存在返回 false。
+pub fn proc_table_set_oom_score_adj(pid: u32, val: i16) -> bool {
+    let mut table = PROC_TABLE.lock();
+    if let Some(e) = table.iter_mut().find(|e| e.pid == pid) {
+        e.oom_score_adj = val;
+        true
+    } else {
+        false
+    }
 }
 
 /// 把进程组、会话与凭证写入 procfs 快照；调用方须已持 REGISTRY 锁。
