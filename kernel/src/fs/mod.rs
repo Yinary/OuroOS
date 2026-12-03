@@ -1090,10 +1090,15 @@ pub(crate) fn rename(
         return Ok(None);
     }
     let no_replace = flags & RENAME_NOREPLACE != 0;
-    if flags & RENAME_WHITEOUT != 0 {
-        return ext4::rename_whiteout(old, name, new, target, no_replace, owner);
+    let reclaimed = if flags & RENAME_WHITEOUT != 0 {
+        ext4::rename_whiteout(old, name, new, target, no_replace, owner)?
+    } else {
+        ext4::rename(old, name, new, target, no_replace)?
+    };
+    if let Some(ino) = reclaimed {
+        cache::evict_inode(ino);
     }
-    ext4::rename(old, name, new, target, no_replace)
+    Ok(reclaimed)
 }
 
 /// 读取文件指定偏移，EOF 返回零。
@@ -1539,16 +1544,19 @@ pub fn rmdir(parent: u32, ino: u32, name: &str) -> Result<(), Errno> {
     Ok(())
 }
 
-/// 读取文件并叠加统一页缓存（普通文件经页缓存命中免磁盘读，与共享映射同帧一致）。
+/// 读取文件并叠加统一页缓存（普通文件经页缓存命中免磁盘读与重复 stat，与共享映射同帧一致）。
 pub fn read(ino: u32, offset: usize, data: &mut [u8]) -> Result<usize, Errno> {
     offset.checked_add(data.len()).ok_or(Errno::Invalid)?;
     if matches!(
         vfs::classify(ino),
         vfs::BackendKind::Ext4 | vfs::BackendKind::Ext2 | vfs::BackendKind::Fat
     ) {
-        if let Ok((mode, ..)) = stat(ino) {
+        if let Some(n) = cache::read_cached_fast(ino, offset, data)? {
+            return Ok(n);
+        }
+        if let Ok((mode, size, ..)) = stat(ino) {
             if mode & 0xf000 == 0x8000 {
-                return cache::read_cached(ino, offset, data);
+                return cache::read_cached_with_len(ino, size as usize, offset, data);
             }
         }
     }
