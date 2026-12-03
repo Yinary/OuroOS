@@ -28,6 +28,18 @@ pub(super) fn truncations() -> usize {
     TRUNCATIONS.load(Ordering::Relaxed)
 }
 
+/// 查询任意进程针对该文件偏移是否已有有效驻留映射页（供 mincore 跨进程观察）。
+fn has_resident(ino: u32, offset: usize) -> bool {
+    let groups = RESIDENT.lock();
+    let Ok(index) = groups.binary_search_by_key(&ino, |group| group.ino) else {
+        return false;
+    };
+    groups[index].pages.iter().any(|w| {
+        w.upgrade()
+            .is_some_and(|p| p.offset == offset && !p.invalid.load(Ordering::Relaxed))
+    })
+}
+
 /// 后端改变长度后撤销截掉的驻留页；私有尾页保留有效前缀，新暴露的字节清零。
 pub(crate) fn resized(ino: u32, old: usize, length: usize) {
     let mut groups = RESIDENT.lock();
@@ -261,9 +273,11 @@ impl FilePage {
     pub(super) fn addr(&self) -> Option<PhysAddr> {
         self.data.borrow().as_ref().map(|p| p.data.addr())
     }
-    /// mincore 同时观察此映射和同一文件偏移的共享缓存，不安装页表项。
+    /// mincore 同时观察此映射、同文件其他进程的驻留映射与共享页缓存，不安装页表项。
     pub(super) fn resident(&self) -> bool {
-        self.addr().is_some() || fs::cache::resident(self.file.ino, self.offset)
+        self.addr().is_some()
+            || has_resident(self.file.ino, self.offset)
+            || fs::cache::resident(self.file.ino, self.offset)
     }
     pub(super) fn fault(&self) -> Result<PhysAddr, MapError> {
         self.fault_for(false)

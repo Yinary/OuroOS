@@ -1,15 +1,15 @@
-//! 统一文件页缓存（按 `(ino, page_offset)` 经 `BTreeMap` 索引）：
-//! 统一承接普通文件读缓存与 `MAP_SHARED` 文件映射共享页，支持干净闲置页有界 LRU 淘汰，
-//! 以及最后一个映射释放后的写回失败重试。
+//! 共享文件页缓存（按 `(ino, page_offset)` 经 `BTreeMap` 索引）：
+//! 承接 `MAP_SHARED` 文件映射共享页，保证映射与 `read`/`write` 同帧一致，
+//! 支持最后一个映射释放后的写回失败重试与基于 64 位布隆位图的零锁快速跳过。
 #![deny(unsafe_code)]
 use crate::{mm::frame::OwnedFrame, sync::DebugMutex, syscall::Errno};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use polyhal::PhysAddr;
 
-/// 干净且无外部映射的读缓存页上限（16384 页 = 64 MiB），超出或物理内存低于水位时批量淘汰。
+/// 干净且无外部映射的缓存页上限（16384 页 = 64 MiB），超出或物理内存低于水位时批量淘汰。
 const MAX_CLEAN_IDLE_PAGES: usize = 16384;
-/// 为用户进程与内核运行保留的最小空闲物理内存水位（KiB），低于该值不再扩增干净读缓存。
+/// 为用户进程与内核运行保留的最小空闲物理内存水位（KiB），低于该值不再扩增干净缓存。
 const CACHE_FREE_RESERVE_KIB: usize = 32 * 1024;
 /// 单次批量淘汰的干净闲置页数量，摊薄 `BTreeMap` 扫描开销。
 const EVICT_BATCH: usize = 64;
@@ -18,6 +18,9 @@ static PAGES: DebugMutex<BTreeMap<(u32, usize), Arc<SharedPage>>> =
     DebugMutex::new("PAGES", BTreeMap::new());
 /// `PAGES` 当前条目数，用于缓存为空时零锁跳过读写一致性与长度调整。
 static PAGE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+/// 64 位无锁布隆位图：记录当前在 `PAGES` 中存在缓存页的 inode 集合，
+/// 让未建立共享映射的普通文件 `read`/`write`/`resize_inode` 零锁 O(1) 跳过。
+static INODE_BLOOM: AtomicU64 = AtomicU64::new(0);
 /// 全局单调访问序号，用于干净闲置页 LRU 淘汰。
 static ACCESS_CLOCK: AtomicU64 = AtomicU64::new(1);
 
@@ -27,13 +30,34 @@ fn next_tick() -> u64 {
 }
 
 #[inline]
+fn inode_bit(ino: u32) -> u64 {
+    1u64 << ((ino.wrapping_mul(0x9e37_79b1) >> 26) & 63)
+}
+
+#[inline]
+fn maybe_cached(ino: u32) -> bool {
+    PAGE_ENTRIES.load(Ordering::Acquire) != 0
+        && (INODE_BLOOM.load(Ordering::Acquire) & inode_bit(ino)) != 0
+}
+
+#[inline]
 fn sync_entries_count(pages: &BTreeMap<(u32, usize), Arc<SharedPage>>) {
-    PAGE_ENTRIES.store(pages.len(), Ordering::Release);
+    let len = pages.len();
+    if len == 0 {
+        INODE_BLOOM.store(0, Ordering::Release);
+    } else if len <= 64 {
+        let mut mask = 0u64;
+        for &(ino, _) in pages.keys() {
+            mask |= inode_bit(ino);
+        }
+        INODE_BLOOM.store(mask, Ordering::Release);
+    }
+    PAGE_ENTRIES.store(len, Ordering::Release);
 }
 
 /// 是否有存活共享映射页或待写回脏页；调用方保证单核非抢占的检查与截断顺序。
 pub(super) fn has_live(ino: u32) -> bool {
-    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 {
+    if !maybe_cached(ino) {
         return false;
     }
     let pages = PAGES.lock();
@@ -44,7 +68,7 @@ pub(super) fn has_live(ino: u32) -> bool {
 
 /// 查询同一 inode/offset 是否已有驻留缓存页；不触发读取/分配。
 pub fn resident(ino: u32, offset: usize) -> bool {
-    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 {
+    if !maybe_cached(ino) {
         return false;
     }
     PAGES
@@ -291,9 +315,9 @@ fn trim_clean_idle_locked(pages: &mut BTreeMap<(u32, usize), Arc<SharedPage>>, l
     }
 }
 
-/// 淘汰指定 inode 的全部干净闲置读缓存页，释放 inode 引用以避免阻塞删名或卸载。
+/// 淘汰指定 inode 的全部干净闲置缓存页，释放 inode 引用以避免阻塞删名或卸载。
 pub(super) fn evict_inode(ino: u32) {
-    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 {
+    if !maybe_cached(ino) {
         return;
     }
     let mut pages = PAGES.lock();
@@ -321,7 +345,7 @@ pub(super) fn evict_clean() {
 
 /// 文件长度变化后调整缓存页：整页越过新 EOF 的失效，保留页清零新暴露/截掉区间。
 pub(crate) fn resize_inode(ino: u32, old: usize, new: usize) {
-    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 {
+    if !maybe_cached(ino) {
         return;
     }
     let mut pages = PAGES.lock();
@@ -356,7 +380,7 @@ pub(crate) fn resize_inode(ino: u32, old: usize, new: usize) {
 /// 截断前使某 inode 的旧缓存页失效，后续不再写回；索引立即移除。
 #[allow(dead_code)] // 保留全量失效入口
 pub(crate) fn invalidate_inode(ino: u32) {
-    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 {
+    if !maybe_cached(ino) {
         return;
     }
     let mut pages = PAGES.lock();
@@ -375,7 +399,7 @@ pub(crate) fn invalidate_inode(ino: u32) {
 #[cfg(not(feature = "rsext4-readonly"))]
 pub(crate) fn sync_span(ino: u32, offset: usize, length: usize) -> Result<(), Errno> {
     let end = offset.checked_add(length).ok_or(Errno::Invalid)?;
-    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 || offset == end {
+    if !maybe_cached(ino) || offset == end {
         return Ok(());
     }
     let mut pages = PAGES.lock();
@@ -400,7 +424,7 @@ pub(crate) fn sync_span(ino: u32, offset: usize, length: usize) -> Result<(), Er
 /// 将指定 inode 的驻留共享页写回文件后端。
 #[cfg(not(feature = "rsext4-readonly"))]
 pub(super) fn sync_inode(ino: u32) -> Result<(), Errno> {
-    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 {
+    if !maybe_cached(ino) {
         return Ok(());
     }
     let mut pages = PAGES.lock();
@@ -465,9 +489,10 @@ pub(crate) fn flush(ino: Option<u32>) -> Result<(), Errno> {
     first_error.map_or(Ok(()), Err)
 }
 
-/// 没有外部映射时：脏页或曾可写映射页尝试写回并在成功后转入/回收；失败则保留页供 flush 重试。
+/// 没有外部映射时：脏页或曾可写映射页尝试写回并在成功后回收；干净闲置页立即回收（底层由块缓存承接），
+/// 写回失败则保留页供 flush 重试。
 pub(crate) fn release_idle(ino: u32, offset: usize) {
-    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 {
+    if !maybe_cached(ino) {
         return;
     }
     let mut pages = PAGES.lock();
@@ -485,9 +510,8 @@ pub(crate) fn release_idle(ino: u32, offset: usize) {
         return;
     }
     if !page.needs_writeback() {
-        // 干净读映射解除后继续保留在有界 LRU 读缓存中，避免重复读盘。
-        page.touch();
-        trim_clean_idle_locked(&mut pages, MAX_CLEAN_IDLE_PAGES);
+        pages.remove(&(ino, offset));
+        sync_entries_count(&pages);
         return;
     }
     if page.write_back().is_ok() {
@@ -588,7 +612,8 @@ fn insert_fresh_page(
     page_ref.retained = true;
     let cached = page.clone();
     pages.insert((ino, offset), page);
-    sync_entries_count(pages);
+    INODE_BLOOM.fetch_or(inode_bit(ino), Ordering::Release);
+    PAGE_ENTRIES.store(pages.len(), Ordering::Release);
     Ok(cached)
 }
 
@@ -605,55 +630,9 @@ pub fn page(ino: u32, offset: usize) -> Result<Arc<SharedPage>, Errno> {
     page_for_mapping(ino, offset, true)
 }
 
-/// 经统一页缓存读取普通文件数据：整段复用一次 `PAGES` 锁，命中直接拷贝，未命中整页加载。
-pub(super) fn read_cached(
-    ino: u32,
-    file_len: usize,
-    offset: usize,
-    out: &mut [u8],
-) -> Result<usize, Errno> {
-    if out.is_empty() {
-        return Ok(0);
-    }
-    let avail = file_len.saturating_sub(offset).min(out.len());
-    if avail == 0 {
-        return Ok(0);
-    }
-    let mut done = 0;
-    let mut pages = PAGES.lock();
-    while done < avail {
-        let pos = offset + done;
-        let page_off = pos & !4095usize;
-        let within = pos & 4095usize;
-        let take = (avail - done).min(4096 - within);
-        match load_page_locked(&mut pages, ino, page_off, false) {
-            Ok(page) => {
-                page.load(within, &mut out[done..done + take])?;
-                done += take;
-            }
-            Err(Errno::NoMem) => {
-                // 物理页极度紧张时释放缓存锁后安全回退直读，同时仍与已有共享页保持一致。
-                drop(pages);
-                let n = super::read_raw(ino, pos, &mut out[done..done + take])?;
-                if n == 0 {
-                    return Ok(done);
-                }
-                coherent_read_checked(ino, pos, &mut out[done..done + n])?;
-                done += n;
-                if n < take {
-                    return Ok(done);
-                }
-                pages = PAGES.lock();
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(done)
-}
-
 /// 文件 read 覆盖页缓存中的最新内容，并将页内拷贝错误向上传播。
 pub(crate) fn coherent_read_checked(ino: u32, offset: usize, data: &mut [u8]) -> Result<(), Errno> {
-    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 || data.is_empty() {
+    if !maybe_cached(ino) || data.is_empty() {
         return Ok(());
     }
     let request_end = offset.checked_add(data.len()).ok_or(Errno::Invalid)?;
@@ -677,7 +656,7 @@ pub(crate) fn coherent_read_checked(ino: u32, offset: usize, data: &mut [u8]) ->
 /// 文件 read 覆盖共享页中的最新内容，write 同步更新已有映射并标脏（兼容主机单测入口）。
 #[allow(dead_code)]
 pub fn coherent(ino: u32, offset: usize, data: &mut [u8], write: bool) {
-    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 || data.is_empty() {
+    if !maybe_cached(ino) || data.is_empty() {
         return;
     }
     let Some(request_end) = offset.checked_add(data.len()) else {
@@ -712,7 +691,7 @@ pub fn coherent(ino: u32, offset: usize, data: &mut [u8], write: bool) {
 
 /// 文件 write 同步更新已有缓存页并将错误向上传播；后端已写入完毕，不把干净读缓存页误标脏。
 pub(crate) fn coherent_write(ino: u32, offset: usize, data: &[u8]) -> Result<(), Errno> {
-    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 || data.is_empty() {
+    if !maybe_cached(ino) || data.is_empty() {
         return Ok(());
     }
     let request_end = offset.checked_add(data.len()).ok_or(Errno::Invalid)?;

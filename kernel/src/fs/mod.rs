@@ -1641,19 +1641,9 @@ pub fn rmdir(parent: u32, ino: u32, name: &str) -> Result<(), Errno> {
     Ok(())
 }
 
-/// 读取文件并叠加统一页缓存（普通文件经页缓存命中免磁盘读，与共享映射同帧一致）。
+/// 读取文件并叠加共享页缓存（普通文件直通 4 KiB 块缓存，存在共享映射时与映射页同帧一致）。
 pub fn read(ino: u32, offset: usize, data: &mut [u8]) -> Result<usize, Errno> {
     offset.checked_add(data.len()).ok_or(Errno::Invalid)?;
-    if matches!(
-        vfs::classify(ino),
-        vfs::BackendKind::Ext4 | vfs::BackendKind::Ext2 | vfs::BackendKind::Fat
-    ) {
-        if let Ok((mode, size, ..)) = stat(ino) {
-            if mode & 0xf000 == 0x8000 {
-                return cache::read_cached(ino, size as usize, offset, data);
-            }
-        }
-    }
     let n = read_raw(ino, offset, data)?;
     cache::coherent_read_checked(ino, offset, &mut data[..n])?;
     Ok(n)

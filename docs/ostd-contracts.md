@@ -101,7 +101,7 @@
 | 项 | 现状 / 计划 |
 |---|---|
 | 数据页/区域线性扫描 | 已收口：区域和页清单均按地址排序，`unmap`/`protect`/`advise`/`reserve_fixed`/`remap`/`map_backed`/`overlaps` 统一走 `O(log N)` 二分范围切片（`page_range`/`area_range`）与 `O(N+M)` 双指针单遍归并（`pages_with_areas`） |
-| 通用页缓存 / swap / 远端 TLB | 已实现统一 `BTreeMap` 文件页缓存（`fs/page-cache`），普通文件读与 `MAP_SHARED` 映射共用同一页帧，支持有界干净页 LRU 淘汰与 `/proc/meminfo` `Cached` 记账；swap 与远端 TLB（单核非目标）未做 |
+| 通用页缓存 / swap / 远端 TLB | `fs/block_cache.rs` 承担 64 MiB O(1) 哈希 4 KiB 块缓存（普通文件读写直通，避免双层缓存与每小块额外 `stat` 开销），`fs/cache.rs` 以 `BTreeMap` 承接 `MAP_SHARED` 文件映射共享页并以 64 位原子布隆位图对未映射文件零锁跳过，分别计入 `/proc/meminfo` 的 `Buffers` 与 `Cached`；swap 与远端 TLB（单核非目标）未做 |
 | 全局堆失败策略 | 已改为 4 MiB 引导堆 + 按需动态扩展（上限 50% 物理内存，失败返空指针），内核自研路径、管道 `VecDeque` 扩容与第三方 `rsext4` 运行期路径均已统一走可失败 `try_reserve`/`try_reserve_exact` 分配（返回 `ENOMEM`） |
 
 ## 2. polyhal 边界
