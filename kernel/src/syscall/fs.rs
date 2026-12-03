@@ -2117,14 +2117,15 @@ fn rw(
         _ => None,
     };
     let handle = ctx.get(a[0])?;
-    // 锁外执行控制终端后台进程组 SIGTTIN/SIGTTOU 校验，严禁持 file/PTY 锁进入 REGISTRY。
+    let mut file = handle.lock();
+    // 仅控制终端从设备在锁外执行后台进程组 SIGTTIN/SIGTTOU 校验，常规文件/管道/套接字单次加锁直通。
     if offset.is_none() {
-        let bg_info = handle.lock().pty_slave_jobctl_info();
-        if let Some((pty_id, tty_session, tty_fg_pgrp, tostop)) = bg_info {
+        if let Some((pty_id, tty_session, tty_fg_pgrp, tostop)) = file.pty_slave_jobctl_info() {
+            drop(file);
             fs::pty::check_background_io(tgid, pty_id, tty_session, tty_fg_pgrp, !reading, tostop)?;
+            file = handle.lock();
         }
     }
-    let mut file = handle.lock();
     if offset.is_some() {
         file.check_positioned()?;
     }

@@ -289,12 +289,32 @@ impl UserPageTable {
             batch.flush();
         }
     }
-    /// 批量解除页映射并延迟合并 TLB 刷新；若释放了中间页表页则提升为单次整表刷新。
+    /// 批量解除页映射并延迟合并 TLB 刷新；跨过 L0/L1 表边界或循环结束时才检查空表回收，
+    /// 避免每解除一页都扫描 512+512 项。若释放了中间页表页则提升为单次整表刷新。
     pub fn unmap_pages(&mut self, pages: impl Iterator<Item = usize>) {
         let active = self.is_active();
         let mut batch = arch::TlbFlushBatch::new();
+        let mut prev: Option<(usize, usize)> = None;
         for va in pages {
-            self.unmap_no_flush(va, &mut batch);
+            if let Some((pa, i)) = self.path(va) {
+                self.write_entry(pa, i, 0);
+                batch.push(va);
+            }
+            let ri = (va >> 30) & 511;
+            let mi = (va >> 21) & 511;
+            if let Some((pri, pmi)) = prev {
+                if pri != ri || pmi != mi {
+                    self.prune_leaf(pri, pmi, &mut batch);
+                    if pri != ri {
+                        self.prune_middle(pri, &mut batch);
+                    }
+                }
+            }
+            prev = Some((ri, mi));
+        }
+        if let Some((pri, pmi)) = prev {
+            self.prune_leaf(pri, pmi, &mut batch);
+            self.prune_middle(pri, &mut batch);
         }
         if active {
             batch.flush();
@@ -313,26 +333,40 @@ impl UserPageTable {
             self.write_entry(pa, i, 0);
             batch.push(va);
         }
-        let root = TablePa::from_frame(&self.root);
         let ri = (va >> 30) & 511;
+        let mi = (va >> 21) & 511;
+        self.prune_leaf(ri, mi, batch);
+        self.prune_middle(ri, batch);
+    }
+    fn prune_leaf(&mut self, ri: usize, mi: usize, batch: &mut arch::TlbFlushBatch) {
+        let root = TablePa::from_frame(&self.root);
         let r = root.read(ri);
-        if r != 0 {
-            let middle = TablePa::from_child_pte(r);
-            let mi = (va >> 21) & 511;
-            let m = middle.read(mi);
-            if m != 0 {
-                let leaf = TablePa::from_child_pte(m);
-                if (0..512).all(|i| leaf.read(i) == 0) {
-                    self.write_entry(middle, mi, 0);
-                    batch.mark_full();
-                    self.release_table(leaf.0);
-                }
-            }
-            if (0..512).all(|i| middle.read(i) == 0) {
-                self.write_entry(root, ri, 0);
-                batch.mark_full();
-                self.release_table(middle.0);
-            }
+        if r == 0 {
+            return;
+        }
+        let middle = TablePa::from_child_pte(r);
+        let m = middle.read(mi);
+        if m == 0 {
+            return;
+        }
+        let leaf = TablePa::from_child_pte(m);
+        if (0..512).all(|i| leaf.read(i) == 0) {
+            self.write_entry(middle, mi, 0);
+            batch.mark_full();
+            self.release_table(leaf.0);
+        }
+    }
+    fn prune_middle(&mut self, ri: usize, batch: &mut arch::TlbFlushBatch) {
+        let root = TablePa::from_frame(&self.root);
+        let r = root.read(ri);
+        if r == 0 {
+            return;
+        }
+        let middle = TablePa::from_child_pte(r);
+        if (0..512).all(|i| middle.read(i) == 0) {
+            self.write_entry(root, ri, 0);
+            batch.mark_full();
+            self.release_table(middle.0);
         }
     }
     fn release_table(&mut self, pa: PhysAddr) {

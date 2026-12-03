@@ -40,6 +40,7 @@ pub fn current_tgid() -> Option<u32> {
 
 /// 事件方（fs 层、退出路径）请求唤醒的合并标志；无锁置位，
 /// 在下一次调度边界统一消费。避免 fs 层在 REGISTRY 锁内反向取 SCHED。
+static HAS_ANY_WAKE: AtomicBool = AtomicBool::new(false);
 static WAKE_CHILDREN: AtomicBool = AtomicBool::new(false);
 /// 定向父进程子退出/作业控制唤醒槽位；槽满时退回全局 WAKE_CHILDREN 广播，保证不丢唤醒。
 const CHILD_WAKE_SLOTS: usize = 32;
@@ -63,11 +64,13 @@ static WAKE_IPC_KEYS: [AtomicU64; IPC_WAKE_SLOTS] = [const { AtomicU64::new(0) }
 pub fn request_ipc_wake(key: u64) {
     if key == 0 {
         WAKE_IPC_ALL.store(true, Ordering::Release);
+        HAS_ANY_WAKE.store(true, Ordering::Release);
         return;
     }
     for slot in &WAKE_IPC_KEYS {
         let cur = slot.load(Ordering::Acquire);
         if cur == key {
+            HAS_ANY_WAKE.store(true, Ordering::Release);
             return;
         }
         if cur == 0
@@ -75,15 +78,18 @@ pub fn request_ipc_wake(key: u64) {
                 .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
+            HAS_ANY_WAKE.store(true, Ordering::Release);
             return;
         }
     }
     WAKE_IPC_ALL.store(true, Ordering::Release);
+    HAS_ANY_WAKE.store(true, Ordering::Release);
 }
 
 /// 请求广播唤醒全部等待子进程的任务（回退路径调用）。
 pub fn request_children_wake() {
     WAKE_CHILDREN.store(true, Ordering::Release);
+    HAS_ANY_WAKE.store(true, Ordering::Release);
 }
 
 /// 定向请求唤醒等待子进程的指定父线程组；槽满或 `parent_tgid == 0` 时退回全局广播。
@@ -95,6 +101,7 @@ pub fn request_child_wake_for(parent_tgid: usize) {
     for slot in &WAKE_CHILD_PARENTS {
         let cur = slot.load(Ordering::Acquire);
         if cur == parent_tgid {
+            HAS_ANY_WAKE.store(true, Ordering::Release);
             return;
         }
         if cur == 0
@@ -102,6 +109,7 @@ pub fn request_child_wake_for(parent_tgid: usize) {
                 .compare_exchange(0, parent_tgid, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
+            HAS_ANY_WAKE.store(true, Ordering::Release);
             return;
         }
     }
@@ -111,6 +119,7 @@ pub fn request_child_wake_for(parent_tgid: usize) {
 /// 请求广播唤醒全部管道/套接字等待者（套接字或回退路径调用）。
 pub fn request_pipe_wake() {
     WAKE_PIPES.store(true, Ordering::Release);
+    HAS_ANY_WAKE.store(true, Ordering::Release);
 }
 
 /// 请求唤醒等待指定管道实例的任务；槽满或编号无效时退回广播。
@@ -122,6 +131,7 @@ pub fn request_pipe_id_wake(id: u64) {
     for slot in &WAKE_PIPE_IDS {
         let cur = slot.load(Ordering::Acquire);
         if cur == id {
+            HAS_ANY_WAKE.store(true, Ordering::Release);
             return;
         }
         if cur == 0
@@ -129,44 +139,35 @@ pub fn request_pipe_id_wake(id: u64) {
                 .compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
+            HAS_ANY_WAKE.store(true, Ordering::Release);
             return;
         }
     }
     request_pipe_wake();
 }
 
-/// 是否有待消费的异步唤醒请求。
+/// 是否有待消费的异步唤醒请求（O(1) 单原子检查）。
+#[inline]
 fn has_pending_wake() -> bool {
-    WAKE_CHILDREN.load(Ordering::Acquire)
-        || WAKE_CHILD_PARENTS
-            .iter()
-            .any(|slot| slot.load(Ordering::Acquire) != 0)
-        || WAKE_PIPES.load(Ordering::Acquire)
-        || WAKE_SIGNALS.load(Ordering::Acquire)
-        || WAKE_STOPPED.load(Ordering::Acquire)
-        || WAKE_REALTIME.load(Ordering::Acquire)
-        || WAKE_IPC_ALL.load(Ordering::Acquire)
-        || WAKE_PIPE_IDS
-            .iter()
-            .any(|slot| slot.load(Ordering::Acquire) != 0)
-        || WAKE_IPC_KEYS
-            .iter()
-            .any(|slot| slot.load(Ordering::Acquire) != 0)
+    HAS_ANY_WAKE.load(Ordering::Acquire)
 }
 
 /// 请求唤醒有可投递信号的等待任务（信号实际入队后调用）。
 pub fn request_signal_wake() {
     WAKE_SIGNALS.store(true, Ordering::Release);
+    HAS_ANY_WAKE.store(true, Ordering::Release);
 }
 
 /// 请求唤醒处于作业控制停止态（`WaitReason::Stopped`）的任务（SIGCONT / SIGKILL 时调用）。
 pub fn request_stopped_wake() {
     WAKE_STOPPED.store(true, Ordering::Release);
+    HAS_ANY_WAKE.store(true, Ordering::Release);
 }
 
 /// 墙钟被 `clock_settime` / `settimeofday` 修改后，唤醒所有依赖绝对墙钟的等待者（clock_nanosleep/futex/timerfd）。
 pub fn request_realtime_wake() {
     WAKE_REALTIME.store(true, Ordering::Release);
+    HAS_ANY_WAKE.store(true, Ordering::Release);
 }
 
 /// 读取当前任务指针（调用方保证处于任务上下文）。
@@ -368,30 +369,34 @@ impl Scheduler {
         context
     }
 
-    /// 回收已退出的任务：drop Box → 释放内核栈帧。
+    /// 回收已退出的任务：drop Box → 释放内核栈帧（或回收到内核栈复用池）。
     /// 只能在切换到其他任务或 idle 栈后调用。
     fn reap_dead(&mut self) {
-        // 自检：每次回收时，dead 不含当前栈，释放页数等于退出任务栈页数。
+        // 自检：每次回收时，dead 不含当前栈，归还帧数（空闲帧 + 复用池增量）等于退出任务栈页数。
         #[cfg(debug_assertions)]
-        let (dead_count, free_before) = {
+        let (dead_count, accounted_before) = {
             let current = self.current.as_deref().map(|task| task as *const Task);
             assert!(self
                 .dead
                 .iter()
                 .all(|task| Some(&**task as *const Task) != current));
-            (self.dead.len(), crate::mm::frame::stats().1)
+            (
+                self.dead.len(),
+                crate::mm::frame::stats().1 + crate::mm::kstack::pooled_frames(),
+            )
         };
         self.dead.clear();
         #[cfg(debug_assertions)]
         assert_eq!(
-            crate::mm::frame::stats().1,
-            free_before + dead_count * crate::config::KSTACK_PAGES,
+            crate::mm::frame::stats().1 + crate::mm::kstack::pooled_frames(),
+            accounted_before + dead_count * crate::config::KSTACK_PAGES,
             "exited task stacks were not fully reclaimed"
         );
     }
 
     /// 消费事件唤醒标志，把匹配的等待者搬回就绪表。
     fn drain_wake_requests(&mut self) {
+        HAS_ANY_WAKE.store(false, Ordering::Release);
         if WAKE_CHILDREN.swap(false, Ordering::AcqRel) {
             for slot in &WAKE_CHILD_PARENTS {
                 slot.store(0, Ordering::Release);

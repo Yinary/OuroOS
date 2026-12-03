@@ -2228,8 +2228,9 @@ pub fn run(baseline: (usize, usize)) {
     if let Err(e) = crate::fs::cache::flush(None) {
         log::error!("shared page writeback pending at task exit: {:?}", e);
     }
-    // 回收关机时仍驻留的 System V 共享内存段。
+    // 回收关机时仍驻留的 System V 共享内存段与内核栈复用池。
     mm::shm::clear_all();
+    mm::kstack::drain_pool();
     let (total, free) = mm::frame::stats();
     let heap_frames = crate::allocator::expanded_frames();
     assert_eq!(

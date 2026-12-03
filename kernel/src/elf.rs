@@ -8,7 +8,10 @@
 use alloc::{string::String, vec::Vec};
 use polyhal::pagetable::{MappingFlags, PAGE_SIZE};
 
-use crate::mm::{address_space::UserAddressSpace, fence_icache};
+use crate::mm::{
+    address_space::{AreaKind, UserAddressSpace},
+    fence_icache,
+};
 
 /// 加载失败原因
 #[derive(Debug)]
@@ -500,10 +503,19 @@ fn load_segment_source(
     let page_start = vaddr / PAGE_SIZE * PAGE_SIZE;
     let mem_end = vaddr.checked_add(p_memsz).ok_or(ElfError::BadSegment)?;
     let file_va_end = vaddr.checked_add(p_filesz).ok_or(ElfError::BadSegment)?;
+    let page_end = mem_end
+        .checked_add(PAGE_SIZE - 1)
+        .ok_or(ElfError::BadSegment)?
+        / PAGE_SIZE
+        * PAGE_SIZE;
+    let page_count = (page_end - page_start) / PAGE_SIZE;
+    // 整段一次性建立映射与 VMA，避免逐页 map_alloc 触发 O(N^2) coalesce / sync_rss。
+    space
+        .map_region(page_start, page_count, flags, AreaKind::Elf)
+        .map_err(map_error)?;
     let mut buf_off = 0usize;
     let mut buf_len = 0usize;
-    for page in (page_start..mem_end).step_by(PAGE_SIZE) {
-        space.map_alloc(page, flags).map_err(map_error)?;
+    for page in (page_start..file_va_end).step_by(PAGE_SIZE) {
         let begin = page.max(vaddr);
         let end = (page + PAGE_SIZE).min(file_va_end);
         if begin < end {

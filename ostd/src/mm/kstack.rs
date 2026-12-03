@@ -185,6 +185,63 @@ fn free_slot(first: usize, count: usize) {
     }
 }
 
+/// 标准任务内核栈页数复用池（免去高频线程创建/退出时的物理页清零、窗口 PTE 改写与 TLB 刷新）。
+const POOL_PAGES: usize = 8;
+const POOL_CAP: usize = 16;
+
+#[derive(Clone, Copy)]
+struct PooledStack {
+    base: PhysAddr,
+    slot: usize,
+}
+
+struct StackPool {
+    items: [Option<PooledStack>; POOL_CAP],
+    len: usize,
+}
+
+static STACK_POOL: Mutex<StackPool> = Mutex::new(StackPool {
+    items: [None; POOL_CAP],
+    len: 0,
+});
+
+/// 池中当前滞留的内核栈物理页总数（供帧守恒自检计账）。
+pub fn pooled_frames() -> usize {
+    STACK_POOL.lock().len * POOL_PAGES
+}
+
+fn release_mapping_and_frames(base: PhysAddr, pages: usize, slot: usize) {
+    for page in slot..slot + pages + 1 {
+        set_leaf(page, 0);
+    }
+    arch::flush_tlb_range(WINDOW_BASE + slot * PAGE_SIZE, pages + 1);
+    for i in 0..pages {
+        // SAFETY: 构造时独占分配、类型不可复制，拥有者负责先让
+        // 任何执行流离开该栈；窗口映射已撤销并刷 TLB。
+        unsafe {
+            frame::frame_dealloc(PhysAddr::new(base.raw() + i * PAGE_SIZE));
+        }
+    }
+    free_slot(slot, pages + 1);
+}
+
+/// 排空内核栈复用池并归还全部物理帧与窗口槽（OOM 回收及关机帧守恒检查前调用）。
+pub fn drain_pool() {
+    let mut drained = [None; POOL_CAP];
+    let count = {
+        let mut pool = STACK_POOL.lock();
+        let n = pool.len;
+        for (dst, src) in drained.iter_mut().zip(pool.items.iter_mut()).take(n) {
+            *dst = src.take();
+        }
+        pool.len = 0;
+        n
+    };
+    for item in drained.into_iter().take(count).flatten() {
+        release_mapping_and_frames(item.base, POOL_PAGES, item.slot);
+    }
+}
+
 /// 窗口虚拟槽内的内核栈：槽首为不映射的 guard，其上为栈页。
 pub struct KernelStack {
     base: PhysAddr,
@@ -198,10 +255,51 @@ impl KernelStack {
         if pages == 0 || pages >= WINDOW_PAGES {
             return Err(FrameError::InvalidCount);
         }
+        if pages == POOL_PAGES {
+            let cached = {
+                let mut pool = STACK_POOL.lock();
+                if pool.len > 0 {
+                    pool.len -= 1;
+                    let idx = pool.len;
+                    pool.items[idx].take()
+                } else {
+                    None
+                }
+            };
+            if let Some(item) = cached {
+                debug_assert_eq!(
+                    read_leaf(item.slot),
+                    0,
+                    "pooled kernel stack guard must stay unmapped"
+                );
+                return Ok(Self {
+                    base: item.base,
+                    pages,
+                    slot: item.slot,
+                });
+            }
+        }
         let count = pages + 1;
-        let slot = alloc_slot(count)?;
+        let slot = match alloc_slot(count) {
+            Ok(slot) => slot,
+            Err(FrameError::OutOfMemory) => {
+                drain_pool();
+                alloc_slot(count)?
+            }
+            Err(e) => return Err(e),
+        };
         let base = match frame::frame_alloc(pages) {
             Ok(base) => base,
+            Err(FrameError::OutOfMemory) => {
+                drain_pool();
+                match frame::frame_alloc(pages) {
+                    Ok(base) => base,
+                    Err(error) => {
+                        free_slot(slot, count);
+                        return Err(error);
+                    }
+                }
+            }
             Err(error) => {
                 free_slot(slot, count);
                 return Err(error);
@@ -231,18 +329,19 @@ impl KernelStack {
 
 impl Drop for KernelStack {
     fn drop(&mut self) {
-        for page in self.slot..self.slot + self.pages + 1 {
-            set_leaf(page, 0);
-        }
-        arch::flush_tlb_range(WINDOW_BASE + self.slot * PAGE_SIZE, self.pages + 1);
-        for i in 0..self.pages {
-            // SAFETY: 构造时独占分配、类型不可复制，拥有者负责先让
-            // 任何执行流离开该栈；窗口映射已撤销并刷 TLB。
-            unsafe {
-                frame::frame_dealloc(PhysAddr::new(self.base.raw() + i * PAGE_SIZE));
+        if self.pages == POOL_PAGES {
+            let mut pool = STACK_POOL.lock();
+            if pool.len < POOL_CAP {
+                let idx = pool.len;
+                pool.items[idx] = Some(PooledStack {
+                    base: self.base,
+                    slot: self.slot,
+                });
+                pool.len += 1;
+                return;
             }
         }
-        free_slot(self.slot, self.pages + 1);
+        release_mapping_and_frames(self.base, self.pages, self.slot);
     }
 }
 
