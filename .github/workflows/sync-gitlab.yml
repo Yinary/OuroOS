@@ -1,0 +1,91 @@
+name: Sync to GitLab
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_branch:
+        description: "要同步的 GitHub 分支名"
+        required: true
+        default: "dev"
+        type: string
+      target_branch:
+        description: "推送到 GitLab 的目标分支名，留空则与源分支同名"
+        required: false
+        default: ""
+        type: string
+      sync_tags:
+        description: "是否同时强制同步全部标签"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-gitlab-${{ inputs.target_branch || inputs.source_branch }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_branch }}
+          fetch-depth: 0
+
+      - name: Force push to GitLab
+        env:
+          GITLAB_URL: "https://gitlab.eduxiji.net/T2026104869912751/ouroos.git"
+          GITLAB_USERNAME: ${{ secrets.GITLAB_USERNAME }}
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+          SYNC_TAGS: ${{ inputs.sync_tags }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$GITLAB_USERNAME" ] || [ -z "$GITLAB_TOKEN" ]; then
+            echo "::error::缺少 GITLAB_USERNAME 或 GITLAB_TOKEN 密钥，请在 GitHub Repository Secrets 中配置。"
+            exit 1
+          fi
+
+          DEST="${TARGET_BRANCH:-$SOURCE_BRANCH}"
+          if ! git check-ref-format "refs/heads/$DEST"; then
+            echo "::error::目标分支名不合法: $DEST"
+            exit 1
+          fi
+
+          ASKPASS_SCRIPT=$(mktemp)
+          trap 'rm -f "$ASKPASS_SCRIPT"' EXIT
+          chmod 700 "$ASKPASS_SCRIPT"
+          cat <<'EOF' > "$ASKPASS_SCRIPT"
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' "$GITLAB_USERNAME" ;;
+            *Password*) printf '%s\n' "$GITLAB_TOKEN" ;;
+          esac
+          EOF
+
+          HEAD_SHA=$(git rev-parse --short HEAD)
+          GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ASKPASS_SCRIPT" \
+            git push --force "$GITLAB_URL" "HEAD:refs/heads/$DEST"
+
+          if [ "$SYNC_TAGS" = "true" ]; then
+            GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ASKPASS_SCRIPT" \
+              git push --force --tags "$GITLAB_URL"
+          fi
+
+          {
+            echo "### GitLab 同步完成"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "|---|---|"
+            echo "| 触发人 | \`${GITHUB_ACTOR}\` |"
+            echo "| 源分支 | \`${SOURCE_BRANCH}\` |"
+            echo "| 提交 | \`${HEAD_SHA}\` |"
+            echo "| GitLab 目标分支 | \`${DEST}\` |"
+            echo "| 同步标签 | \`${SYNC_TAGS}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
