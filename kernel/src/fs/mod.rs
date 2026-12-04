@@ -445,6 +445,9 @@ pub fn lookup(path: &str) -> Result<u32, Errno> {
     if path == "/proc/sys/kernel/tainted" {
         return Ok(procfs::TAINTED);
     }
+    if path == "/proc/sys/kernel/threads-max" {
+        return Ok(procfs::SYS_KERNEL_THREADS_MAX);
+    }
     if path == "/proc/sys/kernel/msgmni" {
         return Ok(procfs::SYS_MSGMNI);
     }
@@ -701,6 +704,10 @@ pub(super) fn stat_raw(ino: u32) -> Result<(u16, u64, u16, u64), Errno> {
     if ino == procfs::SYS_VM_OVERCOMMIT_MEMORY {
         let len =
             alloc::format!("{}\n", procfs::GeneralSysctl::OvercommitMemory.read()).len() as u64;
+        return Ok((0o100644, len, 1, 0));
+    }
+    if ino == procfs::SYS_KERNEL_THREADS_MAX {
+        let len = alloc::format!("{}\n", procfs::GeneralSysctl::ThreadsMax.read()).len() as u64;
         return Ok((0o100644, len, 1, 0));
     }
     if ino == procfs::PROC_CMDLINE {
@@ -1019,6 +1026,7 @@ pub(crate) fn check_write_open(ino: u32) -> Result<(), Errno> {
 pub(crate) fn check_write_access(ino: u32) -> Result<(), Errno> {
     match vfs::classify(ino) {
         vfs::BackendKind::Ext2 | vfs::BackendKind::Fat => check_write_open(ino),
+        vfs::BackendKind::ProcFs if procfs::is_writable_sysctl_ino(ino) => Ok(()),
         vfs::BackendKind::ProcFs => Err(Errno::ReadOnly),
         vfs::BackendKind::Ext4 if ext4::is_readonly() => Err(Errno::ReadOnly),
         vfs::BackendKind::Ext4 | vfs::BackendKind::Memfd => Ok(()),

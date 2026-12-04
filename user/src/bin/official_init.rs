@@ -53,9 +53,9 @@ const LTP_SWEEP_MIN_FREE_BYTES: u64 = 268435456;
 // 超时后等待回收的上限，单位秒。
 const LTP_DIR_BYTES: usize = 512 * 1024;
 const LTP_INDEX_BYTES: usize = 128 * 1024;
-const LTP_TEST_TIMEOUT_SECS: u64 = 4;
+const LTP_TEST_TIMEOUT_SECS: u64 = 3;
 const LTP_MUSL_BUDGET_SECS: u64 = 3400;
-const LTP_DEFAULT_GROUP_BUDGET_SECS: u64 = 1200;
+const LTP_DEFAULT_GROUP_BUDGET_SECS: u64 = 1500;
 const LTP_REAP_TIMEOUT_SECS: u64 = 30;
 
 fn sys_openat(path: &[u8], flags: usize, mode: usize) -> isize {
@@ -386,8 +386,6 @@ static INSTALL_LIST: &[(&[u8], &[u8])] = &[
     (b"/bin/expr\0", b"/musl/busybox\0"),
     (b"/bin/test\0", b"/musl/busybox\0"),
     (b"/bin/mktemp\0", b"/musl/busybox\0"),
-    (b"/bin/mount\0", b"/musl/busybox\0"),
-    (b"/bin/umount\0", b"/musl/busybox\0"),
     (b"/bin/df\0", b"/musl/busybox\0"),
     (b"/bin/du\0", b"/musl/busybox\0"),
     (b"/bin/stat\0", b"/musl/busybox\0"),

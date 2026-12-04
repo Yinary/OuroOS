@@ -124,10 +124,36 @@ pub(super) const PROC_CMDLINE: u32 = u32::MAX - 53;
 pub(super) const SYS_VM_DIR: u32 = u32::MAX - 54;
 pub(super) const SYS_VM_OVERCOMMIT_MEMORY: u32 = u32::MAX - 55;
 pub(super) const SYS_FS_LEASE_BREAK_TIME: u32 = u32::MAX - 56;
+pub(super) const SYS_KERNEL_THREADS_MAX: u32 = u32::MAX - 57;
 
 /// 判断 inode 是否属于虚拟节点区间（固定虚拟节点或 /proc/<pid> 派生节点）。
 pub(crate) fn is_virtual_ino(ino: u32) -> bool {
-    ino >= SYS_FS_LEASE_BREAK_TIME || pid_ino_parts(ino).is_some()
+    ino >= SYS_KERNEL_THREADS_MAX || pid_ino_parts(ino).is_some()
+}
+
+/// 判断 procfs 虚拟节点是否支持写入（供 `access(W_OK)` 放行可写 sysctl 节点）。
+pub(super) fn is_writable_sysctl_ino(ino: u32) -> bool {
+    matches!(
+        ino,
+        PIPE_MAX_SIZE_NODE
+            | SYS_FS_LEASE_BREAK_TIME
+            | SYS_VM_OVERCOMMIT_MEMORY
+            | SYS_KERNEL_THREADS_MAX
+            | SYS_SHMMAX
+            | SYS_SHMALL
+            | SYS_SHMMNI
+            | KEYS_MAXKEYS
+            | KEYS_MAXBYTES
+            | KEYS_ROOT_MAXKEYS
+            | KEYS_ROOT_MAXBYTES
+            | KEYS_GC_DELAY
+            | SYS_FS_MQUEUE_QUEUES_MAX
+            | SYS_FS_MQUEUE_MSG_MAX
+            | SYS_FS_MQUEUE_MSGSIZE_MAX
+            | INOTIFY_MAX_QUEUED
+            | INOTIFY_MAX_INSTANCES
+            | INOTIFY_MAX_WATCHES
+    )
 }
 
 /// 通用可读写 `/proc/sys/*` 整型参数项。
@@ -136,11 +162,13 @@ pub(crate) enum GeneralSysctl {
     PipeMaxSize,
     OvercommitMemory,
     LeaseBreakTime,
+    ThreadsMax,
 }
 
 static PIPE_MAX_SIZE_VAL: AtomicUsize = AtomicUsize::new(1024 * 1024);
 static OVERCOMMIT_MEMORY_VAL: AtomicUsize = AtomicUsize::new(0);
 static LEASE_BREAK_TIME_VAL: AtomicUsize = AtomicUsize::new(45);
+static THREADS_MAX_VAL: AtomicUsize = AtomicUsize::new(4096);
 
 impl GeneralSysctl {
     pub(crate) fn from_path(path: &str) -> Option<Self> {
@@ -148,6 +176,7 @@ impl GeneralSysctl {
             "/proc/sys/fs/pipe-max-size" => Some(Self::PipeMaxSize),
             "/proc/sys/vm/overcommit_memory" => Some(Self::OvercommitMemory),
             "/proc/sys/fs/lease-break-time" => Some(Self::LeaseBreakTime),
+            "/proc/sys/kernel/threads-max" => Some(Self::ThreadsMax),
             _ => None,
         }
     }
@@ -157,13 +186,14 @@ impl GeneralSysctl {
             Self::PipeMaxSize => PIPE_MAX_SIZE_VAL.load(Ordering::Relaxed),
             Self::OvercommitMemory => OVERCOMMIT_MEMORY_VAL.load(Ordering::Relaxed),
             Self::LeaseBreakTime => LEASE_BREAK_TIME_VAL.load(Ordering::Relaxed),
+            Self::ThreadsMax => THREADS_MAX_VAL.load(Ordering::Relaxed),
         }
     }
 
     pub(crate) fn write(self, val: usize) -> Result<(), Errno> {
         match self {
             Self::PipeMaxSize => {
-                if val < 4096 || val > 16 * 1024 * 1024 {
+                if !(4096..=16 * 1024 * 1024).contains(&val) {
                     return Err(Errno::Invalid);
                 }
                 let rounded = val.next_power_of_two().min(16 * 1024 * 1024);
@@ -182,6 +212,13 @@ impl GeneralSysctl {
                     return Err(Errno::Invalid);
                 }
                 LEASE_BREAK_TIME_VAL.store(val, Ordering::Relaxed);
+                Ok(())
+            }
+            Self::ThreadsMax => {
+                if !(1..=65535).contains(&val) {
+                    return Err(Errno::Invalid);
+                }
+                THREADS_MAX_VAL.store(val, Ordering::Relaxed);
                 Ok(())
             }
         }
