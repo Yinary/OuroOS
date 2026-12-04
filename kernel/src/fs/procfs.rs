@@ -350,8 +350,9 @@ pub(super) fn sys_kernel_ipc(name: &str) -> Result<String, Errno> {
     Ok(out)
 }
 
-/// /proc/sys/kernel/pid_max 内容。
+/// /proc/sys/kernel/pid_max 内容（与 `task::PID_MAX` 保持一致）。
 pub(super) fn pid_max() -> &'static str {
+    const _: () = assert!(crate::task::PID_MAX == 32768);
     "32768\n"
 }
 

@@ -53,8 +53,9 @@ const LTP_SWEEP_MIN_FREE_BYTES: u64 = 268435456;
 // 超时后等待回收的上限，单位秒。
 const LTP_DIR_BYTES: usize = 512 * 1024;
 const LTP_INDEX_BYTES: usize = 128 * 1024;
-const LTP_TEST_TIMEOUT_SECS: u64 = 3;
+const LTP_TEST_TIMEOUT_SECS: u64 = 2;
 const LTP_MUSL_BUDGET_SECS: u64 = 3400;
+const OFFICIAL_TOTAL_BUDGET_SECS: u64 = 3480;
 const LTP_DEFAULT_GROUP_BUDGET_SECS: u64 = 1500;
 const LTP_REAP_TIMEOUT_SECS: u64 = 30;
 
@@ -766,9 +767,9 @@ fn run_ltp(libc_dir: &[u8], libc_tag: &[u8], group_deadline: u64) {
         push_bytes(&mut path, &mut plen, b"/ltp/testcases/bin/");
         push_bytes(&mut path, &mut plen, name);
         let mut elen = 0usize;
-        push_bytes(&mut env, &mut elen, b"PATH=/bin:/sbin:/musl:/glibc:");
+        push_bytes(&mut env, &mut elen, b"PATH=/bin:/sbin:");
         push_bytes(&mut env, &mut elen, libc_prefix);
-        push_bytes(&mut env, &mut elen, b"/ltp/testcases/bin");
+        push_bytes(&mut env, &mut elen, b"/ltp/testcases/bin:/musl:/glibc");
         let mut rlen = 0usize;
         push_bytes(&mut ltproot, &mut rlen, b"LTPROOT=");
         push_bytes(&mut ltproot, &mut rlen, libc_prefix);
@@ -1417,16 +1418,25 @@ extern "C" fn ouro_main() -> ! {
     // 先于耗时最长的双库 LTP 运行 lmbench，避免平台 3600 秒总时限截断性能组。
     run_selected_group(b"lmbench-musl", started);
     run_selected_group(b"lmbench-glibc", started);
-    // 双架构启用双库 LTP，每组预算 1200 秒。
+    // 双架构启用双库 LTP：以全局总时限封顶保护 3600 秒平台超时，先对半分配给 musl，
+    // 剩余预算（含 musl 提前跑完结转的时间）全部给 glibc，避免后半段被强杀或截断。
+    let total_deadline = started.saturating_add(OFFICIAL_TOTAL_BUDGET_SECS);
+    let before_musl = now_secs();
+    let musl_budget =
+        (total_deadline.saturating_sub(before_musl) / 2).min(LTP_DEFAULT_GROUP_BUDGET_SECS);
     run_ltp(
         b"/musl\0",
         b"musl\0",
-        now_secs() + LTP_DEFAULT_GROUP_BUDGET_SECS,
+        before_musl.saturating_add(musl_budget),
     );
+    let before_glibc = now_secs();
+    let glibc_budget = total_deadline
+        .saturating_sub(before_glibc)
+        .min(LTP_DEFAULT_GROUP_BUDGET_SECS);
     run_ltp(
         b"/glibc\0",
         b"glibc\0",
-        now_secs() + LTP_DEFAULT_GROUP_BUDGET_SECS,
+        before_glibc.saturating_add(glibc_budget),
     );
     // 其余尚未完成验收的测试组暂不在默认送测中启用：
     // run_script(b"/musl\0", 5, b"./unixbench_testcode.sh\0");

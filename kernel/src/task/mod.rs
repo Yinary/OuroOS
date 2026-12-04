@@ -34,6 +34,11 @@ pub use sched::yield_now;
 pub use task::{Pid, PollWatch, WaitReason};
 pub use user_task::{spawn_user, spawn_user_source, SpawnError};
 
+/// Linux 默认 `/proc/sys/kernel/pid_max` 上限（可分配 PID 范围为 `1..PID_MAX`）。
+pub const PID_MAX: Pid = 32768;
+/// PID 触达 `PID_MAX` 后的回绕起点（对齐 Linux `RESERVED_PIDS`，避开 init 与系统早期进程号）。
+const PID_WRAP_START: Pid = 300;
+
 /// 一次任务终止的完整记录。
 #[derive(Debug, Clone, Copy)]
 pub enum ExitInfo {
@@ -856,6 +861,14 @@ impl Registry {
     /// 删除某线程组下全部线程记录。
     pub(crate) fn remove_group_threads(&mut self, tgid: Pid) {
         self.threads.retain(|t| t.tgid != tgid);
+    }
+
+    /// 判断候选号是否已被存活/僵尸进程、进程组、会话或子线程占用。
+    fn is_pid_in_use(&self, pid: Pid) -> bool {
+        self.records
+            .iter()
+            .any(|r| r.pid == pid || r.pgid == pid || r.sid == pid)
+            || self.threads.iter().any(|t| t.tid == pid)
     }
 
     /// 统计当前归属 `ruid` 的存活任务（进程与线程）总数，供 `RLIMIT_NPROC` 校验。
@@ -1695,12 +1708,32 @@ pub(super) fn fire_expired_itimers(now: core::time::Duration) -> bool {
 mod registry {
     use super::*;
 
-    /// 分配下一个 pid。失败路径会产生空洞（只要求唯一性）。
-    pub fn alloc_pid() -> Pid {
+    /// 在 `1..PID_MAX` 内分配未占用的 pid；触达上限后回绕至 `PID_WRAP_START` 并跳过占用号。
+    /// 失败路径会产生空洞（只要求唯一性）；若全部槽位均被占用返回 `None`。
+    pub fn alloc_pid() -> Option<Pid> {
         let mut reg = REGISTRY.lock();
-        let pid = reg.next_pid;
-        reg.next_pid += 1;
-        pid
+        let start = if reg.next_pid >= 1 && reg.next_pid < PID_MAX {
+            reg.next_pid
+        } else {
+            PID_WRAP_START
+        };
+        let mut cand = start;
+        let max_steps = PID_MAX - 1;
+        for _ in 0..max_steps {
+            if !reg.is_pid_in_use(cand) {
+                let next = cand + 1;
+                reg.next_pid = if next < PID_MAX { next } else { PID_WRAP_START };
+                return Some(cand);
+            }
+            cand += 1;
+            if cand >= PID_MAX {
+                cand = PID_WRAP_START;
+            }
+            if cand == start {
+                break;
+            }
+        }
+        None
     }
 
     /// 登记前预留容量，错误不会留下半注册的任务。
@@ -2160,7 +2193,7 @@ mod registry {
 
 /// 孵化一个内核任务：入口函数在自己的内核栈上运行，返回即退出(0)。
 pub fn spawn_kernel(name: &'static str, entry: fn()) -> Result<Pid, SpawnError> {
-    let pid = registry::alloc_pid();
+    let pid = registry::alloc_pid().ok_or(SpawnError::OutOfMemory)?;
     let task =
         task::Task::new_kernel(pid, pid, name, entry).map_err(|_| SpawnError::OutOfMemory)?;
     let task = alloc::boxed::Box::try_new(task).map_err(|_| SpawnError::OutOfMemory)?;

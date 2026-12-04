@@ -53,7 +53,7 @@ pub fn spawn_user_source(name: &'static str, src: &dyn elf::ElfSource) -> Result
         return Err(SpawnError::Load(ElfError::Truncated));
     }
     // pid 先分配（失败路径会产生空洞，仅要求唯一性，见注册表说明）
-    let pid = super::registry::alloc_pid();
+    let pid = super::registry::alloc_pid().ok_or(SpawnError::OutOfMemory)?;
 
     // —— 可失败段 ——
     let mut space = UserAddressSpace::new().map_err(|_| SpawnError::OutOfMemory)?;
@@ -5429,7 +5429,7 @@ fn fork_clone(
     if flags & CLONE_SETTLS != 0 {
         child_frame[TrapFrameArgs::TLS] = tls;
     }
-    let pid = super::registry::alloc_pid();
+    let pid = super::registry::alloc_pid().ok_or(Errno::Again)?;
     let (policy, priority, nice, sched_flags, sched_dl) =
         super::sched::attrs_ext_of(parent).ok_or(Errno::NoProcess)?;
     // CLONE_CHILD_SETTID：在子进程地址空间写入其 tid。
@@ -5669,7 +5669,7 @@ fn fork_thread(
     if flags & CLONE_SETTLS != 0 {
         child_frame[TrapFrameArgs::TLS] = tls;
     }
-    let tid = super::registry::alloc_pid();
+    let tid = super::registry::alloc_pid().ok_or(Errno::Again)?;
     let (policy, priority, nice) = super::sched::attrs_of(parent).ok_or(Errno::NoProcess)?;
     let mut task = Task::new_user(tid, tgid, "thread", child_frame).map_err(|_| Errno::NoMem)?;
     task.policy = policy;
