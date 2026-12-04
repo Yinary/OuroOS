@@ -267,6 +267,15 @@ impl UserAddressSpace {
         self.areas.iter().map(|a| (a.end - a.start) as u64).sum()
     }
 
+    /// 锁定映射总字节数（供 `/proc/<pid>/status` 的 `VmLck` 字段）。
+    pub fn locked_bytes(&self) -> u64 {
+        self.areas
+            .iter()
+            .filter(|a| a.locked)
+            .map(|a| (a.end - a.start) as u64)
+            .sum()
+    }
+
     /// 当前驻留物理页数（4 KiB 页，供 `/proc/<pid>/stat` 的 rss 字段）。
     pub fn rss_pages(&self) -> usize {
         self.rss_pages.get()

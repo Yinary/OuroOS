@@ -288,6 +288,8 @@ pub struct ProcStatSnapshot {
     pub num_threads: usize,
     /// 虚拟地址空间映射总字节数（`/proc/<pid>/stat` 字段 23）。
     pub vsize: u64,
+    /// 当前锁定映射总字节数（`/proc/<pid>/status` 的 `VmLck` 字段）。
+    pub vmlck: u64,
     /// 当前驻留物理页数（`/proc/<pid>/stat` 字段 24）。
     pub rss: usize,
 }
@@ -1340,14 +1342,14 @@ fn proc_sync_stats_holding(reg: &Registry, pid: Pid) {
         return;
     };
     let own = rec.self_rusage();
-    let (vsize, rss) = rec
+    let (vsize, vmlck, rss) = rec
         .space
         .as_ref()
         .map(|s| {
             let sp = s.as_space();
-            (sp.vsize_bytes(), sp.rss_pages())
+            (sp.vsize_bytes(), sp.locked_bytes(), sp.rss_pages())
         })
-        .unwrap_or((0, 0));
+        .unwrap_or((0, 0, 0));
     let mut tids = alloc::vec::Vec::new();
     for t in reg.threads.iter().filter(|t| t.tgid == rec.pid) {
         if tids.try_reserve(1).is_err() {
@@ -1369,6 +1371,7 @@ fn proc_sync_stats_holding(reg: &Registry, pid: Pid) {
             cstime: rec.child_system_ns / 10_000_000,
             num_threads,
             vsize,
+            vmlck,
             rss,
         },
         &tids,
@@ -1393,6 +1396,13 @@ pub(crate) fn proc_table_set_no_new_privs(pid: Pid, value: bool) {
 pub(crate) fn proc_table_set_timer_slack(pid: Pid, value: u64) {
     if let Some(e) = PROC_TABLE.lock().iter_mut().find(|e| e.pid as Pid == pid) {
         e.timer_slack_ns = value;
+    }
+}
+
+/// 同步快照中的锁定映射字节数（供 `/proc/<pid>/status` 立即反映 `mlock*` / `munmap` 变更）。
+pub(crate) fn proc_table_set_vmlck(pid: Pid, vmlck: u64) {
+    if let Some(e) = PROC_TABLE.lock().iter_mut().find(|e| e.pid as Pid == pid) {
+        e.stats.vmlck = vmlck;
     }
 }
 

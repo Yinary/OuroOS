@@ -27,6 +27,7 @@ const SYS_GETPID: usize = 172;
 const SYS_SETSID: usize = 157;
 const SYS_UNLINKAT: usize = 35;
 const SYS_LINKAT: usize = 37;
+const SYS_UMOUNT2: usize = 39;
 const SYS_MOUNT: usize = 40;
 const SYS_STATFS: usize = 43;
 
@@ -45,6 +46,7 @@ const MAP_ANONYMOUS: usize = 0x20;
 const PROT_READ_WRITE: usize = 3;
 const S_IFMT: u32 = 0o170000;
 const S_IFREG: u32 = 0o100000;
+const EBUSY: usize = 16;
 const ENOTDIR: usize = 20;
 const ENOTEMPTY: usize = 39;
 const SWEEP_MAX_DEPTH: usize = 8;
@@ -54,10 +56,10 @@ const LTP_SWEEP_MIN_FREE_BYTES: u64 = 268435456;
 // 超时后等待回收的上限，单位秒。
 const LTP_DIR_BYTES: usize = 512 * 1024;
 const LTP_INDEX_BYTES: usize = 128 * 1024;
-const LTP_TEST_TIMEOUT_SECS: u64 = 4;
+const LTP_TEST_TIMEOUT_SECS: u64 = 2;
 const LTP_MUSL_BUDGET_SECS: u64 = 3400;
 const OFFICIAL_TOTAL_BUDGET_SECS: u64 = 3480;
-const LTP_DEFAULT_GROUP_BUDGET_SECS: u64 = 1500;
+const LTP_DEFAULT_GROUP_BUDGET_SECS: u64 = 1800;
 const LTP_REAP_TIMEOUT_SECS: u64 = 30;
 
 fn sys_openat(path: &[u8], flags: usize, mode: usize) -> isize {
@@ -766,6 +768,7 @@ fn run_ltp(libc_dir: &[u8], libc_tag: &[u8], group_deadline: u64) {
     let mut env = [0u8; 128];
     let mut ltproot = [0u8; 64];
     let mut done = 0usize;
+    let mut last_swept_free = u64::MAX;
     let libc_prefix = &libc_dir[..cstr_len(libc_dir)];
     while done < count {
         if now_secs() >= group_deadline {
@@ -964,9 +967,12 @@ fn run_ltp(libc_dir: &[u8], libc_tag: &[u8], group_deadline: u64) {
         push_bytes(&mut line, &mut n, b"\n");
         let _ = sys_write(1, &line[..n]);
         let free = tmp_free_bytes();
-        if timed_out || free < LTP_SWEEP_MIN_FREE_BYTES {
+        let need_free_sweep = free < LTP_SWEEP_MIN_FREE_BYTES
+            && free.saturating_add(16 * 1024 * 1024) < last_swept_free;
+        if timed_out || need_free_sweep {
             let mut budget = 20000usize;
             let swept = sweep_path(b"/tmp\0", 0, &mut budget);
+            last_swept_free = tmp_free_bytes();
             if swept > 0 {
                 let mut n = 0usize;
                 push_bytes(&mut line, &mut n, b"[official-init] ltp-");
@@ -1211,8 +1217,13 @@ fn kill_session(sid: usize) -> usize {
     killed
 }
 
+fn sys_umount2(target: &[u8], flags: usize) -> isize {
+    syscall3(SYS_UMOUNT2, target.as_ptr() as usize, flags, 0)
+}
+
 /// 删除目录 `path` 下的全部内容，目录本身保留，返回删除的条目数。
 /// 每次删除前重新打开目录，删不掉的条目按跳过计数略过；`depth` 限制递归层数。
+/// 遇到残留挂载点或含挂载点的父目录（`EBUSY`）时先卸载或递归卸载再删。
 fn sweep_path(path: &[u8], depth: usize, budget: &mut usize) -> usize {
     let path_len = cstr_len(path);
     let mut removed = 0usize;
@@ -1226,6 +1237,7 @@ fn sweep_path(path: &[u8], depth: usize, budget: &mut usize) -> usize {
         let mut namebuf = [0u8; 256];
         let mut name_len = 0usize;
         let mut found = false;
+        let mut to_skip = skip;
         loop {
             let n = sys_getdents64(dfd as usize, &mut dirbuf);
             if n <= 0 {
@@ -1253,8 +1265,8 @@ fn sweep_path(path: &[u8], depth: usize, budget: &mut usize) -> usize {
                 if dot {
                     continue;
                 }
-                if skip > 0 {
-                    skip -= 1;
+                if to_skip > 0 {
+                    to_skip -= 1;
                     continue;
                 }
                 namebuf[..len].copy_from_slice(&dirbuf[name_at..name_at + len]);
@@ -1285,10 +1297,25 @@ fn sweep_path(path: &[u8], depth: usize, budget: &mut usize) -> usize {
             return removed;
         }
         *budget -= 1;
-        let r = sys_unlinkat(AT_FDCWD, &child[..clen + 1], AT_REMOVEDIR);
+        let mut r = sys_unlinkat(AT_FDCWD, &child[..clen + 1], AT_REMOVEDIR);
         if r == 0 {
             removed += 1;
             continue;
+        }
+        if r == -(EBUSY as isize) {
+            if sys_umount2(&child[..clen + 1], 0) != 0 && depth + 1 < SWEEP_MAX_DEPTH {
+                removed += sweep_path(&child[..clen + 1], depth + 1, budget);
+                let _ = sys_umount2(&child[..clen + 1], 0);
+            }
+            if *budget == 0 {
+                return removed;
+            }
+            *budget -= 1;
+            r = sys_unlinkat(AT_FDCWD, &child[..clen + 1], AT_REMOVEDIR);
+            if r == 0 {
+                removed += 1;
+                continue;
+            }
         }
         if r == -(ENOTEMPTY as isize) {
             if depth + 1 < SWEEP_MAX_DEPTH {

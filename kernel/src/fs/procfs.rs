@@ -551,6 +551,7 @@ pub(super) fn pid_status(pid: u32) -> Result<String, Errno> {
     let stats = crate::task::proc_table_stats(pid).unwrap_or_default();
     let [cap_inh, cap_prm, cap_eff] = crate::task::proc_table_caps(pid);
     let vm_size_kib = stats.vsize / 1024;
+    let vm_lck_kib = stats.vmlck / 1024;
     let vm_rss_kib = (stats.rss as u64).saturating_mul(4);
     let threads = stats.num_threads.max(1);
     let mut out = String::new();
@@ -565,7 +566,7 @@ pub(super) fn pid_status(pid: u32) -> Result<String, Errno> {
         out,
         "Name:\t{}\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\n\
          Uid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t\n\
-         VmPeak:\t{:>8} kB\nVmSize:\t{:>8} kB\nVmLck:\t       0 kB\nVmPin:\t       0 kB\n\
+         VmPeak:\t{:>8} kB\nVmSize:\t{:>8} kB\nVmLck:\t{:>8} kB\nVmPin:\t       0 kB\n\
          VmHWM:\t{:>8} kB\nVmRSS:\t{:>8} kB\nVmData:\t       0 kB\nVmStk:\t       0 kB\n\
          VmExe:\t       0 kB\nVmLib:\t       0 kB\nVmPTE:\t       0 kB\nVmSwap:\t       0 kB\n\
          Threads:\t{}\nSigQ:\t0/4096\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n\
@@ -588,6 +589,7 @@ pub(super) fn pid_status(pid: u32) -> Result<String, Errno> {
         ids[7],
         vm_size_kib,
         vm_size_kib,
+        vm_lck_kib,
         vm_rss_kib,
         vm_rss_kib,
         threads,

@@ -684,13 +684,17 @@ pub fn dispatch_unlocked(
             Flow::Continue
         }
         sysnr::MLOCK | sysnr::MUNLOCK | sysnr::MLOCK2 => {
-            cx[TrapFrameArgs::RET] = to_abi(memory::mlock(
+            let ret = memory::mlock(
                 space,
                 a0,
                 a1,
                 nr != sysnr::MUNLOCK,
                 if nr == sysnr::MLOCK2 { a2 } else { 0 },
-            ));
+            );
+            if ret.is_ok() {
+                crate::task::proc_table_set_vmlck(tgid, space.locked_bytes());
+            }
+            cx[TrapFrameArgs::RET] = to_abi(ret);
             Flow::Continue
         }
         sysnr::MSYNC => {
@@ -704,6 +708,9 @@ pub fn dispatch_unlocked(
             } else {
                 space.lock_all(flags).map(|_| 0).map_err(|_| Errno::NoMem)
             };
+            if ret.is_ok() {
+                crate::task::proc_table_set_vmlck(tgid, space.locked_bytes());
+            }
             cx[TrapFrameArgs::RET] = to_abi(ret);
             Flow::Continue
         }
@@ -731,6 +738,7 @@ pub fn dispatch_unlocked(
         | sysnr::MREMAP
         | sysnr::MINCORE
         | sysnr::MADVISE => {
+            let prev_lck = space.locked_bytes();
             let ret = match nr {
                 sysnr::MADVISE => memory::madvise(space, a0, a1, a2),
                 sysnr::MINCORE => memory::mincore(space, a0, a1, a2),
@@ -743,6 +751,10 @@ pub fn dispatch_unlocked(
                     fs,
                 ),
             };
+            let after_lck = space.locked_bytes();
+            if after_lck != prev_lck {
+                crate::task::proc_table_set_vmlck(tgid, after_lck);
+            }
             cx[TrapFrameArgs::RET] = to_abi(ret);
             Flow::Continue
         }
