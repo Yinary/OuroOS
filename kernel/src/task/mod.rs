@@ -914,11 +914,11 @@ pub(crate) struct ProcessLease {
 }
 
 impl ProcessLease {
-    /// 短锁租借指定任务所属线程组的 `(space, fs)`、管道写进度与凭证副本。
-    /// 任一资源缺失或凭证预留失败时保持注册表不变并返回错误。
-    pub(crate) fn take(pid: Pid) -> Result<(Self, Credentials), crate::syscall::Errno> {
+    fn take_holding(
+        reg: &mut Registry,
+        pid: Pid,
+    ) -> Result<(Self, Credentials), crate::syscall::Errno> {
         use crate::syscall::Errno;
-        let mut reg = REGISTRY.lock();
         let pipe_write_done = reg.thread(pid).map_or(0, |t| t.pipe_write_done);
         let rec = reg.group_mut(pid).ok_or(Errno::NoProcess)?;
         if rec.space.is_none() || rec.fs.is_none() {
@@ -938,6 +938,35 @@ impl ProcessLease {
             },
             creds,
         ))
+    }
+
+    /// 短锁租借指定任务所属线程组的 `(space, fs)`、管道写进度与凭证副本。
+    /// 任一资源缺失或凭证预留失败时保持注册表不变并返回错误。
+    pub(crate) fn take(pid: Pid) -> Result<(Self, Credentials), crate::syscall::Errno> {
+        let mut reg = REGISTRY.lock();
+        Self::take_holding(&mut reg, pid)
+    }
+
+    /// 短锁合并记账用户态耗时并租借指定任务所属线程组的 `(space, fs)`、管道写进度与凭证副本。
+    /// 返回 `(租借结果, 是否需要刷新硬件定时器)`；任一资源缺失或凭证预留失败时保持注册表不变。
+    pub(crate) fn take_with_user_time(
+        pid: Pid,
+        user_delta: u64,
+    ) -> (Result<(Self, Credentials), crate::syscall::Errno>, bool) {
+        let mut reg = REGISTRY.lock();
+        let sync_ticks = if let Some(rec) = reg.group_mut(pid) {
+            let old_ticks = rec.user_ns / 10_000_000;
+            rec.user_ns = rec.user_ns.saturating_add(user_delta);
+            rec.user_ns / 10_000_000 != old_ticks
+        } else {
+            false
+        };
+        if sync_ticks {
+            proc_sync_stats_holding(&reg, pid);
+        }
+        let itimer_refresh = account_cpu_itimers(&mut reg, pid, user_delta, 0);
+        let res = Self::take_holding(&mut reg, pid);
+        (res, itimer_refresh)
     }
 
     /// 仅短锁租借地址空间共享句柄（供用户缺页锁外调页使用，零凭证克隆与 `fs` 移动）。
@@ -981,8 +1010,15 @@ impl ProcessLease {
         (space, fs, &mut self.pipe_write_done)
     }
 
-    /// 归还租借资源并在同一把短 `REGISTRY` 锁内同步管道写进度、统计快照与按需投递信号（`SIGPIPE` / `SIGXFSZ`）。
-    pub(crate) fn finish(mut self, pid: Pid, send_signal: Option<u8>, sync_stats: bool) {
+    /// 归还租借资源并在同一把短 `REGISTRY` 锁内同步管道写进度、统计快照、可选内核态耗时记账与信号投递。
+    /// 返回是否需要刷新硬件定时器。
+    pub(crate) fn finish_with_sys_time(
+        mut self,
+        pid: Pid,
+        send_signal: Option<u8>,
+        sync_stats: bool,
+        sys_delta: Option<u64>,
+    ) -> bool {
         let space = self.space.take();
         let fs = self.fs.take();
         let pipe_write_done = self.pipe_write_done;
@@ -994,6 +1030,7 @@ impl ProcessLease {
         } else {
             0
         };
+        let mut sys_ticked = false;
         if let Some(rec) = reg.records.iter_mut().find(|r| r.pid == self.tgid) {
             if let Some(f) = fs {
                 rec.fs = Some(f);
@@ -1008,9 +1045,19 @@ impl ProcessLease {
                     blocked,
                 );
             }
+            if let Some(spent) = sys_delta {
+                let old_ticks = rec.system_ns / 10_000_000;
+                rec.system_ns = rec.system_ns.saturating_add(spent);
+                sys_ticked = rec.system_ns / 10_000_000 != old_ticks;
+            }
         }
-        if sync_stats {
+        if sync_stats || sys_ticked {
             proc_sync_stats_holding(&reg, pid);
+        }
+        if let Some(spent) = sys_delta {
+            account_cpu_itimers(&mut reg, pid, 0, spent)
+        } else {
+            false
         }
     }
 

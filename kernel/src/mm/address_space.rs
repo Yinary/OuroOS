@@ -229,12 +229,29 @@ impl UserAddressSpace {
 
     #[inline]
     fn note_rss_inc(&self) {
-        let n = self.rss_pages.get().saturating_add(1);
+        self.note_rss_add(1);
+    }
+
+    #[inline]
+    fn note_rss_add(&self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        let n = self.rss_pages.get().saturating_add(delta);
         self.rss_pages.set(n);
         let kib = (n as u64).saturating_mul((PAGE_SIZE / 1024) as u64);
         if kib > self.max_rss_kib.get() {
             self.max_rss_kib.set(kib);
         }
+    }
+
+    #[inline]
+    fn note_rss_sub(&self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        self.rss_pages
+            .set(self.rss_pages.get().saturating_sub(delta));
     }
 
     /// 虚拟地址空间映射总字节数（供 `/proc/<pid>/stat` 的 vsize 字段）。
@@ -384,17 +401,22 @@ impl UserAddressSpace {
     pub(crate) fn refresh_files(&self) {
         let version = file::truncations();
         if self.truncations.replace(version) != version {
+            let mut discarded = 0usize;
             self.pt
                 .borrow_mut()
                 .unmap_pages(self.pages.iter().filter_map(|page| {
                     if let Backing::File(f) = &*page.backing() {
                         if f.stale() {
+                            if f.addr().is_some() {
+                                discarded += 1;
+                            }
                             f.discard();
                             return Some(page.va);
                         }
                     }
                     None
                 }));
+            self.note_rss_sub(discarded);
         }
     }
 
@@ -484,7 +506,7 @@ impl UserAddressSpace {
             no_fork: false,
             wipe_on_fork: false,
         });
-        self.coalesce();
+        self.coalesce_areas_only();
         Ok(())
     }
 
@@ -525,17 +547,29 @@ impl UserAddressSpace {
             wipe_on_fork: false,
         });
         let drop_range = self.page_range(start, end);
+        let mut dropped_rss = 0usize;
         self.pt
             .borrow_mut()
             .unmap_pages(self.pages[drop_range.clone()].iter().map(|p| {
-                if let Backing::File(file) = &*p.backing() {
-                    file.discard();
+                let backing = p.backing();
+                let resident = match &*backing {
+                    Backing::Private(_) => true,
+                    Backing::File(file) => {
+                        let res = file.addr().is_some();
+                        file.discard();
+                        res
+                    }
+                    frame => frame.addr().is_some(),
+                };
+                if resident {
+                    dropped_rss += 1;
                 }
                 p.va
             }));
         self.pages.drain(drop_range);
+        self.note_rss_sub(dropped_rss);
         self.areas = areas;
-        self.coalesce();
+        self.coalesce_areas_only();
         Ok(())
     }
 
@@ -1109,7 +1143,7 @@ impl UserAddressSpace {
             }
         }
         self.areas = next;
-        self.coalesce();
+        self.coalesce_areas_only();
         Ok(())
     }
 
@@ -1859,6 +1893,7 @@ impl UserAddressSpace {
         }
         let ordered = self.pages.last().is_none_or(|p| p.va < start);
         self.append_pages(fresh, ordered);
+        self.note_rss_add(count);
         self.areas.push(VmArea {
             start,
             end,
@@ -1870,7 +1905,7 @@ impl UserAddressSpace {
             no_fork: false,
             wipe_on_fork: false,
         });
-        self.coalesce();
+        self.coalesce_areas_only();
         Ok(())
     }
     /// ELF 加载器单页入口；重复映射拒绝，不覆盖旧数据。
@@ -1952,12 +1987,24 @@ impl UserAddressSpace {
         let end = end_of_unmap(start, count)?;
         let next = self.split(start, end, None)?;
         let drop_range = self.page_range(start, end);
+        let mut dropped_rss = 0usize;
         self.pt
             .borrow_mut()
-            .unmap_pages(self.pages[drop_range.clone()].iter().map(|p| p.va));
+            .unmap_pages(self.pages[drop_range.clone()].iter().map(|p| {
+                let resident = match &*p.backing() {
+                    Backing::Private(_) => true,
+                    Backing::File(f) => f.addr().is_some(),
+                    frame => frame.addr().is_some(),
+                };
+                if resident {
+                    dropped_rss += 1;
+                }
+                p.va
+            }));
         self.pages.drain(drop_range);
+        self.note_rss_sub(dropped_rss);
         self.areas = next;
-        self.coalesce();
+        self.coalesce_areas_only();
         Ok(())
     }
     /// 先验证整段映射及后备写权限，再更新 VMA 和驻留页。U 表示 PROT_NONE。
@@ -2001,7 +2048,7 @@ impl UserAddressSpace {
                 .filter_map(|p| p.addr().map(|pa| (p.va, pa, p.leaf_flags(flags)))),
         );
         self.areas = next;
-        self.coalesce();
+        self.coalesce_areas_only();
         Ok(())
     }
     fn same_backing_at(&self, boundary: usize) -> bool {
@@ -2018,7 +2065,8 @@ impl UserAddressSpace {
             _ => false,
         }
     }
-    fn coalesce(&mut self) {
+    /// 仅排序并合并相邻同属性 VMA，不扫描全量页表重算 RSS（供增量维护 RSS 的热路径使用）。
+    fn coalesce_areas_only(&mut self) {
         self.areas.sort_unstable_by_key(|a| a.start);
         let mut i = 1;
         while i < self.areas.len() {
@@ -2039,6 +2087,9 @@ impl UserAddressSpace {
                 i += 1;
             }
         }
+    }
+    fn coalesce(&mut self) {
+        self.coalesce_areas_only();
         self.sync_rss();
     }
     /// 只翻译合法用户地址；PROT_NONE/未映射返回 None。

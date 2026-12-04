@@ -52,7 +52,14 @@ pub fn deadline_reached(now: Duration) -> bool {
     nanos(now) >= DEADLINE_NS.load(Ordering::Relaxed)
 }
 
+/// 当前是否没有任何已登记的等待/定时截止时刻（无锁快速检查）。
+#[inline]
+pub fn has_no_deadline() -> bool {
+    DEADLINE_NS.load(Ordering::Relaxed) == u64::MAX
+}
+
 /// 时钟中断的累计次数。
+#[inline]
 pub fn events() -> u64 {
     EVENTS.load(Ordering::Relaxed)
 }

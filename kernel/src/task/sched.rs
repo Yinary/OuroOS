@@ -31,6 +31,10 @@ use super::{
 static CURRENT: Cell<usize> = Cell::new(0);
 /// 当前任务的线程组号（0 = idle）；供 procfs 解析 `/proc/self` 无锁读取。
 static CURRENT_TGID: AtomicUsize = AtomicUsize::new(0);
+/// 就绪队列是否非空（在持有 SCHED 锁修改 `ready` 后同步），供 `resume_check` 无锁快路径判断。
+static READY_NONEMPTY: AtomicBool = AtomicBool::new(false);
+/// 上一次已消费的时钟中断序号，供 `resume_check` 无锁快路径比对。
+static LAST_TIMER_EVENTS: AtomicU64 = AtomicU64::new(0);
 
 /// 读取当前运行任务的线程组号；idle 或尚未启动任务时返回 None。
 pub fn current_tgid() -> Option<u32> {
@@ -249,6 +253,13 @@ enum ResumeAction {
 /// SCHED_FIFO 任务不因时间片或同/低等级唤醒让出。
 pub fn resume_check() {
     sync::assert_no_held("resume_check");
+    if !has_pending_wake()
+        && !READY_NONEMPTY.load(Ordering::Acquire)
+        && timer::has_no_deadline()
+        && timer::events() == LAST_TIMER_EVENTS.load(Ordering::Relaxed)
+    {
+        return;
+    }
     let action = {
         let mut slot = SCHED.lock();
         let s = slot.as_mut().expect("scheduler not initialized");
@@ -259,6 +270,7 @@ pub fn resume_check() {
         let events = timer::events();
         if s.last_timer_event != events || timer::deadline_reached(now) {
             s.last_timer_event = events;
+            LAST_TIMER_EVENTS.store(events, Ordering::Relaxed);
             s.wake_expired();
         }
         let outranked = match s.current.as_ref() {
@@ -338,6 +350,11 @@ fn rank(task: &Task) -> (i8, i32) {
 }
 
 impl Scheduler {
+    #[inline]
+    fn sync_ready_flag(&self) {
+        READY_NONEMPTY.store(!self.ready.is_empty(), Ordering::Release);
+    }
+
     /// 取出就绪等级最高的任务；同等级按就绪先后。
     fn pick_next(&mut self) -> Option<Box<Task>> {
         let mut best: Option<(usize, (i8, i32))> = None;
@@ -347,8 +364,13 @@ impl Scheduler {
                 best = Some((i, r));
             }
         }
-        let (i, _) = best?;
-        self.ready.remove(i)
+        let Some((i, _)) = best else {
+            self.sync_ready_flag();
+            return None;
+        };
+        let task = self.ready.remove(i);
+        self.sync_ready_flag();
+        task
     }
 
     /// 把任务立为当前任务：置 Running、刷新时间片终点、更新 CURRENT。
@@ -558,6 +580,9 @@ impl Scheduler {
                 }
             }
             if moved || changed {
+                if moved {
+                    self.sync_ready_flag();
+                }
                 self.refresh_deadline();
             }
         }
@@ -616,6 +641,9 @@ impl Scheduler {
             }
         }
         if moved || adjusted {
+            if moved {
+                self.sync_ready_flag();
+            }
             self.refresh_deadline();
         }
         if itimer_fired {
@@ -645,6 +673,7 @@ impl Scheduler {
             }
         }
         if moved {
+            self.sync_ready_flag();
             self.refresh_deadline();
         }
     }
@@ -677,6 +706,8 @@ pub(super) fn refresh_timer_deadline() {
 pub(super) fn init() {
     let mut slot = SCHED.lock();
     assert!(slot.is_none(), "scheduler initialized twice");
+    READY_NONEMPTY.store(false, Ordering::Release);
+    LAST_TIMER_EVENTS.store(0, Ordering::Relaxed);
     *slot = Some(Scheduler {
         ready: VecDeque::new(),
         current: None,
@@ -847,10 +878,9 @@ pub fn set_nice(pid: Pid, nice: i32) -> bool {
 /// 任务入就绪队列队尾。
 pub(super) fn enqueue(task: Box<Task>) {
     let mut slot = SCHED.lock();
-    slot.as_mut()
-        .expect("scheduler not initialized")
-        .ready
-        .push_back(task);
+    let s = slot.as_mut().expect("scheduler not initialized");
+    s.ready.push_back(task);
+    s.sync_ready_flag();
 }
 
 /// 当前任务主动让出：回就绪队列队尾，切到最高等级就绪任务（只有自己时切回自己）。
@@ -980,6 +1010,9 @@ pub(super) fn wake_futex(
             }
         }
         i += 1;
+    }
+    if woken > 0 {
+        s.sync_ready_flag();
     }
     if removed_deadline {
         s.refresh_deadline();

@@ -170,7 +170,7 @@ pub fn user_task_entry() -> ! {
         crate::fs::fasync::drain_pending();
         // 一轮 = 激活页表 + 投递检查点 → 进用户态 → 消费一次逃逸。
         let kernel_start;
-        let action = {
+        let (action, sys_accounted, mut need_itimer_refresh) = {
             // 每轮激活本任务页表；REGISTRY 锁不跨 run_user_task。
             // 致命信号在此记下，锁释放后结束整个线程组。
             // 投递检查点：每次回用户态至多处理一个信号；若进入作业控制停止态则挂起直到 SIGCONT/SIGKILL。
@@ -277,89 +277,108 @@ pub fn user_task_entry() -> ! {
             let user_start = crate::time::monotonic();
             let trap_type = run_user_task(&mut frame);
             kernel_start = crate::time::monotonic();
-            let user_itimer_refresh = {
-                let user_delta = kernel_start
-                    .saturating_sub(user_start)
-                    .as_nanos()
-                    .min(u64::MAX as u128) as u64;
-                let mut reg = REGISTRY.lock();
-                let sync_ticks = if let Some(rec) = reg.group_mut(pid) {
-                    let old_ticks = rec.user_ns / 10_000_000;
-                    rec.user_ns = rec.user_ns.saturating_add(user_delta);
-                    rec.user_ns / 10_000_000 != old_ticks
-                } else {
-                    false
-                };
-                if sync_ticks {
-                    super::proc_sync_stats_holding(&reg, pid);
-                }
-                super::account_cpu_itimers(&mut reg, pid, user_delta, 0)
-            };
-            if user_itimer_refresh {
-                sched::refresh_timer_deadline();
-            }
-            match trap_type {
-                TrapType::SysCall => {
-                    // 只处理来自用户的系统调用，其余防御性忽略
-                    if frame.from_user() {
-                        // 文件/磁盘/网络/内存映射类调用经 ProcessLease 在 REGISTRY 锁外执行；
-                        // 仅纯内存信号/元信息与 read(signalfd) 在短 REGISTRY 锁内分发。
-                        let syscall_nr = frame[TrapFrameArgs::SYSCALL];
-                        if syscall_nr != sysnr::RESTART_SYSCALL && syscall_nr != sysnr::RT_SIGRETURN
-                        {
-                            restart_block = None;
+            let user_delta = kernel_start
+                .saturating_sub(user_start)
+                .as_nanos()
+                .min(u64::MAX as u128) as u64;
+            let mut sys_accounted = false;
+            let mut need_itimer_refresh = false;
+            let action = match trap_type {
+                TrapType::SysCall if frame.from_user() => {
+                    // 文件/磁盘/网络/内存映射类调用经 ProcessLease 在 REGISTRY 锁外执行；
+                    // 纯内存系统调用把用户态记账、分发与快速返回时的内核态记账合并到同一把 REGISTRY 锁内。
+                    let syscall_nr = frame[TrapFrameArgs::SYSCALL];
+                    if syscall_nr != sysnr::RESTART_SYSCALL && syscall_nr != sysnr::RT_SIGRETURN {
+                        restart_block = None;
+                    }
+                    let sync_stats = matches!(
+                        syscall_nr,
+                        sysnr::BRK
+                            | sysnr::MMAP
+                            | sysnr::MUNMAP
+                            | sysnr::MREMAP
+                            | sysnr::MADVISE
+                            | sysnr::SHMAT
+                            | sysnr::SHMDT
+                    );
+                    let mut user_accounted = false;
+                    let unlocked = if crate::syscall::needs_unlocked_io(syscall_nr) {
+                        let (take_res, user_itimer) =
+                            super::ProcessLease::take_with_user_time(pid, user_delta);
+                        user_accounted = true;
+                        if user_itimer {
+                            sched::refresh_timer_deadline();
                         }
-                        let sync_stats = matches!(
-                            syscall_nr,
-                            sysnr::BRK
-                                | sysnr::MMAP
-                                | sysnr::MUNMAP
-                                | sysnr::MREMAP
-                                | sysnr::MADVISE
-                                | sysnr::SHMAT
-                                | sysnr::SHMDT
-                        );
-                        let unlocked = if crate::syscall::needs_unlocked_io(syscall_nr) {
-                            match super::ProcessLease::take(pid) {
-                                Ok((mut lease, creds)) => {
-                                    let tgid = lease.tgid();
-                                    let dispatch_res = {
-                                        let (mut space, fs, pipe_write_done) = lease.parts_mut();
-                                        crate::syscall::dispatch_unlocked(
-                                            &mut frame,
-                                            pid,
-                                            tgid,
-                                            &mut space,
-                                            fs,
-                                            &creds,
-                                            pipe_write_done,
-                                        )
-                                    };
-                                    match dispatch_res {
-                                        crate::syscall::UnlockedFlow::Done { flow, send_signal } => {
-                                            lease.finish(pid, send_signal, sync_stats);
-                                            Some(flow)
-                                        }
-                                        crate::syscall::UnlockedFlow::FallbackLocked => {
-                                            drop(lease);
+                        match take_res {
+                            Ok((mut lease, creds)) => {
+                                let tgid = lease.tgid();
+                                let dispatch_res = {
+                                    let (mut space, fs, pipe_write_done) = lease.parts_mut();
+                                    crate::syscall::dispatch_unlocked(
+                                        &mut frame,
+                                        pid,
+                                        tgid,
+                                        &mut space,
+                                        fs,
+                                        &creds,
+                                        pipe_write_done,
+                                    )
+                                };
+                                match dispatch_res {
+                                    crate::syscall::UnlockedFlow::Done { flow, send_signal } => {
+                                        let sys_delta = if !matches!(flow, Flow::Process) {
+                                            sys_accounted = true;
+                                            Some(
+                                                crate::time::monotonic()
+                                                    .saturating_sub(kernel_start)
+                                                    .as_nanos()
+                                                    .min(u64::MAX as u128)
+                                                    as u64,
+                                            )
+                                        } else {
                                             None
-                                        }
+                                        };
+                                        need_itimer_refresh |= lease.finish_with_sys_time(
+                                            pid,
+                                            send_signal,
+                                            sync_stats,
+                                            sys_delta,
+                                        );
+                                        Some(flow)
+                                    }
+                                    crate::syscall::UnlockedFlow::FallbackLocked => {
+                                        drop(lease);
+                                        None
                                     }
                                 }
-                                Err(e) => {
-                                    frame[TrapFrameArgs::RET] = crate::syscall::to_abi(Err(e));
-                                    Some(Flow::Continue)
-                                }
                             }
-                        } else {
-                            None
-                        };
-                        let flow = match unlocked {
-                            Some(flow) => flow,
-                            None => {
-                                let mut locked = REGISTRY.lock();
-                                let reg = &mut *locked;
-                                let index = reg.group_index(pid).expect("user task unregistered");
+                            Err(e) => {
+                                frame[TrapFrameArgs::RET] = crate::syscall::to_abi(Err(e));
+                                Some(Flow::Continue)
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let flow = match unlocked {
+                        Some(flow) => flow,
+                        None => {
+                            let mut locked = REGISTRY.lock();
+                            let reg = &mut *locked;
+                            let index = reg.group_index(pid).expect("user task unregistered");
+                            let mut stats_dirty = sync_stats;
+                            if !user_accounted {
+                                let rec = &mut reg.records[index];
+                                let old_ticks = rec.user_ns / 10_000_000;
+                                rec.user_ns = rec.user_ns.saturating_add(user_delta);
+                                stats_dirty |= rec.user_ns / 10_000_000 != old_ticks;
+                                need_itimer_refresh |=
+                                    super::account_cpu_itimers(reg, pid, user_delta, 0);
+                            }
+                            let flow = if syscall_nr == sysnr::GETPPID {
+                                frame[TrapFrameArgs::RET] = reg.records[index].parent;
+                                Flow::Continue
+                            } else {
                                 let rec = &mut reg.records[index];
                                 let mut space = rec
                                     .space
@@ -379,65 +398,98 @@ pub fn user_task_entry() -> ! {
                                     None => Flow::Continue,
                                 };
                                 drop(space);
-                                if sync_stats {
-                                    super::proc_sync_stats_holding(reg, pid);
-                                }
                                 flow
-                            }
-                        };
-                            // 恰好推进一次 syscall PC；Wait 不推（醒来重执行重查），
-                            // SigReturn 现场已恢复，SEPC 无需推进。
-                            let outcome = match flow {
-                                Flow::Process => process_call(
-                                    pid,
-                                    &mut frame,
-                                    &mut sleep_deadline,
-                                    &mut sigsuspend_saved,
-                                    &mut timedwait,
-                                    &mut vfork_child,
-                                    &mut ipc_wait,
-                                    &mut restart_block,
-                                    &mut wait_uncompleted,
-                                ),
-                                Flow::Wait(reason) => ProcessResult::Wait(reason),
-                                Flow::SigReturn => ProcessResult::Restored,
-                                _ => ProcessResult::Done,
                             };
-                            if matches!(outcome, ProcessResult::Replaced) {
-                                restart_block = None;
-                            }
-                            if matches!(outcome, ProcessResult::Done) {
-                                frame.syscall_ok();
-                            }
-                            // 挂起等待：不持任何借用与锁，切走直到被唤醒；
-                            // 醒来后从 syscall 指令重新执行（Mesa 风格重查）
-                            let wait_reason = match (&flow, &outcome) {
-                                (Flow::Wait(reason), _) => Some(*reason),
-                                (Flow::Process, ProcessResult::Wait(reason)) => Some(*reason),
-                                _ => None,
-                            };
-                            if let Some(reason) = wait_reason {
-                                Action::Wait(reason)
-                            } else {
-                                match flow {
-                                    Flow::Continue | Flow::Process | Flow::Wait(_)
-                                    | Flow::SigReturn => Action::Continue,
-                                    Flow::Yield => Action::Yield,
-                                    Flow::Exited(code) => Action::Exit(ExitInfo::exited(code)),
-                                    Flow::ExitedGroup(code) => {
-                                        Action::ExitGroup(ExitInfo::exited(code))
-                                    }
+                            if matches!(flow, Flow::Continue) {
+                                let spent = crate::time::monotonic()
+                                    .saturating_sub(kernel_start)
+                                    .as_nanos()
+                                    .min(u64::MAX as u128)
+                                    as u64;
+                                if let Some(rec) = reg.group_mut(pid) {
+                                    let old_ticks = rec.system_ns / 10_000_000;
+                                    rec.system_ns = rec.system_ns.saturating_add(spent);
+                                    stats_dirty |= rec.system_ns / 10_000_000 != old_ticks;
                                 }
+                                need_itimer_refresh |=
+                                    super::account_cpu_itimers(reg, pid, 0, spent);
+                                sys_accounted = true;
                             }
-                        } else {
-                            Action::Continue
+                            if stats_dirty {
+                                super::proc_sync_stats_holding(reg, pid);
+                            }
+                            flow
+                        }
+                    };
+                    // 恰好推进一次 syscall PC；Wait 不推（醒来重执行重查），
+                    // SigReturn 现场已恢复，SEPC 无需推进。
+                    let outcome = match flow {
+                        Flow::Process => process_call(
+                            pid,
+                            &mut frame,
+                            &mut sleep_deadline,
+                            &mut sigsuspend_saved,
+                            &mut timedwait,
+                            &mut vfork_child,
+                            &mut ipc_wait,
+                            &mut restart_block,
+                            &mut wait_uncompleted,
+                        ),
+                        Flow::Wait(reason) => ProcessResult::Wait(reason),
+                        Flow::SigReturn => ProcessResult::Restored,
+                        _ => ProcessResult::Done,
+                    };
+                    if matches!(outcome, ProcessResult::Replaced) {
+                        restart_block = None;
+                    }
+                    if matches!(outcome, ProcessResult::Done) {
+                        frame.syscall_ok();
+                    }
+                    // 挂起等待：不持任何借用与锁，切走直到被唤醒；
+                    // 醒来后从 syscall 指令重新执行（Mesa 风格重查）
+                    let wait_reason = match (&flow, &outcome) {
+                        (Flow::Wait(reason), _) => Some(*reason),
+                        (Flow::Process, ProcessResult::Wait(reason)) => Some(*reason),
+                        _ => None,
+                    };
+                    if let Some(reason) = wait_reason {
+                        Action::Wait(reason)
+                    } else {
+                        match flow {
+                            Flow::Continue | Flow::Process | Flow::Wait(_) | Flow::SigReturn => {
+                                Action::Continue
+                            }
+                            Flow::Yield => Action::Yield,
+                            Flow::Exited(code) => Action::Exit(ExitInfo::exited(code)),
+                            Flow::ExitedGroup(code) => Action::ExitGroup(ExitInfo::exited(code)),
                         }
                     }
-                    TrapType::Timer
-                    | TrapType::Irq(_)
-                    | TrapType::SupervisorExternal
-                    | TrapType::Absorbed  // la 非对齐模拟成功，恢复执行
-                    | TrapType::Unknown => Action::Continue,
+                }
+                other_trap => {
+                    let user_itimer_refresh = {
+                        let mut reg = REGISTRY.lock();
+                        let sync_ticks = if let Some(rec) = reg.group_mut(pid) {
+                            let old_ticks = rec.user_ns / 10_000_000;
+                            rec.user_ns = rec.user_ns.saturating_add(user_delta);
+                            rec.user_ns / 10_000_000 != old_ticks
+                        } else {
+                            false
+                        };
+                        if sync_ticks {
+                            super::proc_sync_stats_holding(&reg, pid);
+                        }
+                        super::account_cpu_itimers(&mut reg, pid, user_delta, 0)
+                    };
+                    if user_itimer_refresh {
+                        sched::refresh_timer_deadline();
+                    }
+                    match other_trap {
+                        TrapType::SysCall => Action::Continue,
+                        TrapType::Timer
+                        | TrapType::Irq(_)
+                        | TrapType::SupervisorExternal
+                        | TrapType::Absorbed // la 非对齐模拟成功，恢复执行
+                        | TrapType::Unknown => Action::Continue,
                     TrapType::AddressNotAligned(addr) => {
                         if !frame.from_user() {
                             panic!("kernel-origin misaligned trap @ {:#x}", addr);
@@ -588,10 +640,13 @@ pub fn user_task_entry() -> ! {
                         );
                         Action::Continue
                     }
+                    }
                 }
+            };
+            (action, sys_accounted, need_itimer_refresh)
         };
 
-        let sys_itimer_refresh = {
+        if !sys_accounted {
             let spent = crate::time::monotonic()
                 .saturating_sub(kernel_start)
                 .as_nanos()
@@ -607,9 +662,9 @@ pub fn user_task_entry() -> ! {
             if sync_ticks {
                 super::proc_sync_stats_holding(&reg, pid);
             }
-            super::account_cpu_itimers(&mut reg, pid, 0, spent)
-        };
-        if sys_itimer_refresh {
+            need_itimer_refresh |= super::account_cpu_itimers(&mut reg, pid, 0, spent);
+        }
+        if need_itimer_refresh {
             sched::refresh_timer_deadline();
         }
         // 借用已结束，在此做调度决策

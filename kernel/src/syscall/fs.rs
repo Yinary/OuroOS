@@ -2199,8 +2199,8 @@ fn rw(
     res
 }
 
-/// 小读写直接走栈上 256 字节缓冲，避免自旋锁与堆池开销。
-const STACK_IO_BUF: usize = 256;
+/// 小读写直接走栈上 1024 字节缓冲，避免自旋锁与堆池开销（覆盖 iozone 1 KiB 块与多数短读/写）。
+const STACK_IO_BUF: usize = 1024;
 /// `transfer` 复用的单槽 64 KiB 堆暂存池，大幅降低大块文件/管道读写的加锁与分块次数。
 const POOL_IO_BUF: usize = 65536;
 static IO_SCRATCH: spin::Mutex<Option<Vec<u8>>> = spin::Mutex::new(None);
