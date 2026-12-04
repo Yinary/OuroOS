@@ -246,9 +246,10 @@ impl FilePage {
     }
     /// 释放驻留页引用并回收空闲共享页，返回待压缩的 inode 号。
     pub(super) fn release_deferred(&self) -> Option<u32> {
-        self.data.borrow_mut().take()?;
+        let resident = self.data.borrow_mut().take()?;
         let ino = self.file.ino;
-        if matches!(self.mode, Mode::Shared { .. }) {
+        if matches!(resident.data, Data::Shared(_)) {
+            drop(resident);
             crate::fs::cache::release_idle(ino, self.offset);
         }
         Some(ino)
@@ -268,13 +269,19 @@ impl FilePage {
     pub(super) fn fault(&self) -> Result<PhysAddr, MapError> {
         self.fault_for(false)
     }
-    /// 按访问类型（读/写）调入文件页：共享可写映射在首次写缺页时标脏，读缺页保持干净。
+    /// 按访问类型（读/写）调入文件页：共享可写映射在首次写缺页时标脏，
+    /// 私有映射在只读缺页时直接共享页缓存帧并在首次写缺页时执行 COW 拆分。
     pub(super) fn fault_for(&self, write: bool) -> Result<PhysAddr, MapError> {
         let length = fs::stat(self.file.ino).map_err(map_io)?.1;
         if self.offset as u64 >= length {
             return Err(MapError::FileFault);
         }
         let data = match self.mode {
+            Mode::Private if !write => {
+                let page = fs::cache::page_for_mapping(self.file.ino, self.offset, false)
+                    .map_err(map_io)?;
+                Data::Shared(page)
+            }
             Mode::Private => {
                 let mut frame = OwnedFrame::new()?;
                 let count = (length - self.offset as u64).min(PAGE_SIZE as u64) as usize;
@@ -309,6 +316,25 @@ impl FilePage {
         *self.data.borrow_mut() = Some(Resident::register(self.file.ino, self.offset, data)?);
         Ok(pa)
     }
+    /// 将预取到的干净共享页缓存挂载到当前尚未驻留的文件页（供 `fault_around` 批量安装）。
+    pub(super) fn attach_shared(
+        &self,
+        page: Arc<fs::cache::SharedPage>,
+    ) -> Result<PhysAddr, MapError> {
+        let pa = page.addr();
+        *self.data.borrow_mut() = Some(Resident::register(
+            self.file.ino,
+            self.offset,
+            Data::Shared(page),
+        )?);
+        Ok(pa)
+    }
+    /// 供 `fault_around` 检查文件当前有效字节长度。
+    pub(super) fn file_len(&self) -> Option<usize> {
+        fs::stat(self.file.ino)
+            .ok()
+            .map(|(_, len, ..)| len as usize)
+    }
     /// 共享可写文件页在尚未标脏前须以只读叶项安装，以在首次写入时精确捕获脏页状态。
     pub(super) fn needs_dirty_trap(&self) -> bool {
         match self.mode {
@@ -331,31 +357,44 @@ impl FilePage {
             }
         }
     }
-    /// 私有文件驻留页正由多个地址空间共享，写入前须执行写时复制。
+    /// 私有文件驻留页正共享页缓存帧或由多个地址空间共享，写入前须执行写时复制。
     pub(super) fn is_cow_shared(&self) -> bool {
         self.mode == Mode::Private
             && self
                 .data
                 .borrow()
                 .as_ref()
-                .is_some_and(|r| Arc::strong_count(r) > 1)
+                .is_some_and(|r| matches!(r.data, Data::Shared(_)) || Arc::strong_count(r) > 1)
     }
     /// 为写时复制分配独占私有页副本并替换当前驻留项，返回新物理页地址。
     pub(super) fn split_private(&self) -> Result<PhysAddr, MapError> {
-        let copy = {
+        let (copy, release_shared) = {
             let cur = self.data.borrow();
             let Some(resident) = cur.as_ref() else {
                 return Err(MapError::NotMapped);
             };
-            let Data::Private(src) = &resident.data else {
-                return Err(MapError::PermissionDenied);
-            };
             let frame = OwnedFrame::new()?;
-            frame.copy_from(src);
-            Resident::register(self.file.ino, self.offset, Data::Private(frame))?
+            let release_shared = match &resident.data {
+                Data::Private(src) => {
+                    frame.copy_from(src);
+                    false
+                }
+                Data::Shared(shared) => {
+                    shared.copy_into(&frame);
+                    true
+                }
+            };
+            (
+                Resident::register(self.file.ino, self.offset, Data::Private(frame))?,
+                release_shared,
+            )
         };
         let pa = copy.data.addr();
-        *self.data.borrow_mut() = Some(copy);
+        let old = self.data.borrow_mut().replace(copy);
+        drop(old);
+        if release_shared {
+            crate::fs::cache::release_idle(self.file.ino, self.offset);
+        }
         Ok(pa)
     }
     pub(super) fn fork(&self) -> Result<Self, MapError> {

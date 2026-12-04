@@ -165,6 +165,9 @@ struct Pipe {
     fifo_ino: Option<u32>,
     opening_readers: Vec<u32>,
     opening_writers: Vec<u32>,
+    read_waiters: bool,
+    write_waiters: bool,
+    poll_watched: bool,
 }
 
 struct FifoEntry {
@@ -2587,6 +2590,9 @@ impl Context {
             fifo_ino: None,
             opening_readers: Vec::new(),
             opening_writers: Vec::new(),
+            read_waiters: false,
+            write_waiters: false,
+            poll_watched: false,
         }))?;
         let r = fs::try_arc(Mutex::new(OpenFile {
             ofd_id: next_ofd_id(),
@@ -2650,6 +2656,9 @@ impl Context {
                     fifo_ino: Some(ino),
                     opening_readers: Vec::new(),
                     opening_writers: Vec::new(),
+                    read_waiters: false,
+                    write_waiters: false,
+                    poll_watched: false,
                 }))?;
                 fifos.try_reserve(1).map_err(|_| Errno::NoMem)?;
                 fifos.push(FifoEntry {
@@ -3998,19 +4007,24 @@ impl OpenFile {
         let avail = p.capacity.saturating_sub(p.data.len());
         let need = if data.len() <= 4096 { data.len() } else { 1 };
         if avail < need {
+            p.write_waiters = true;
             return if nonblock || self.flags & 0x800 != 0 {
                 Err(Errno::Again)
             } else {
                 Err(Errno::WouldBlock)
             };
         }
+        let was_empty = p.data.is_empty();
         let n = data.len().min(avail);
         p.data.try_reserve(n).map_err(|_| Errno::NoMem)?;
         p.data.extend(&data[..n]);
         if n > 0 {
             p.event_gen = p.event_gen.wrapping_add(1);
         }
-        crate::task::sched::request_pipe_id_wake(*id);
+        if was_empty || p.read_waiters || p.poll_watched {
+            p.read_waiters = false;
+            crate::task::sched::request_pipe_id_wake(*id);
+        }
         Ok(n)
     }
     /// 将一段内容直接读入调用方提供的内核缓冲区（供 sendfile 等内核态搬运使用）。
@@ -4054,25 +4068,33 @@ impl OpenFile {
                     return if p.writers == 0 {
                         Ok(0)
                     } else {
+                        p.read_waiters = true;
                         Err(nonblock_or_wait(self.flags))
                     };
                 }
+                let prev_avail = p.capacity.saturating_sub(p.data.len());
                 let count = data.len().min(p.data.len());
                 let (first, second) = p.data.as_slices();
-                let take_first = count.min(first.len());
-                data[..take_first].copy_from_slice(&first[..take_first]);
-                if take_first < count {
+                // 首段足以覆盖请求长度时直接零拷贝交付，避免大块管道读的双重搬运。
+                let delivered = if first.len() >= count {
+                    deliver(&first[..count])?
+                } else {
+                    let take_first = count.min(first.len());
+                    data[..take_first].copy_from_slice(&first[..take_first]);
                     data[take_first..count].copy_from_slice(&second[..count - take_first]);
-                }
-                let delivered = deliver(&data[..count])?;
+                    deliver(&data[..count])?
+                };
                 if delivered > count {
                     return Err(Errno::Invalid);
                 }
                 p.data.drain(..delivered);
                 if delivered > 0 {
                     p.event_gen = p.event_gen.wrapping_add(1);
+                    if p.write_waiters || p.poll_watched || prev_avail < 4096 {
+                        p.write_waiters = false;
+                        crate::task::sched::request_pipe_id_wake(*id);
+                    }
                 }
-                crate::task::sched::request_pipe_id_wake(*id);
                 Ok(delivered)
             }
             Kind::EventFd { efd, .. } => {
@@ -4240,15 +4262,20 @@ impl OpenFile {
                     1
                 };
                 if avail < need {
+                    p.write_waiters = true;
                     return Err(nonblock_or_wait(self.flags));
                 }
+                let was_empty = p.data.is_empty();
                 let count = data.len().min(avail);
                 p.data.try_reserve(count).map_err(|_| Errno::NoMem)?;
                 p.data.extend(&data[..count]);
                 if count > 0 {
                     p.event_gen = p.event_gen.wrapping_add(1);
                 }
-                crate::task::sched::request_pipe_id_wake(*id);
+                if was_empty || p.read_waiters || p.poll_watched {
+                    p.read_waiters = false;
+                    crate::task::sched::request_pipe_id_wake(*id);
+                }
                 Ok(count)
             }
             Kind::EventFd { efd, .. } => efd.lock().write(data, self.flags & 0x800 != 0),
@@ -4812,7 +4839,8 @@ pub(super) fn fd_poll_events(
             writing,
             ..
         } => {
-            let p = pipe.lock();
+            let mut p = pipe.lock();
+            p.poll_watched = true;
             let mut ev = 0u16;
             if *reading {
                 if !p.data.is_empty() {

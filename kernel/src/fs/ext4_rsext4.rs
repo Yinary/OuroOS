@@ -78,6 +78,15 @@ impl Volume {
         }
     }
 
+    /// 仅驱逐指向指定 inode 的缓存项，保留父目录等热点路径（仅用于非符号链接普通文件删除）。
+    fn invalidate_dcache_inode(&mut self, ino: u32) {
+        for slot in &mut self.dcache {
+            if slot.as_ref().is_some_and(|s| s.ino == ino) {
+                *slot = None;
+            }
+        }
+    }
+
     fn dcache_get(&self, path: &str) -> Option<&DentrySlot> {
         let idx = dcache_slot(path);
         self.dcache
@@ -667,7 +676,7 @@ pub(super) fn create_node(
         return Err(Errno::ReadOnly);
     }
     access(|v| {
-        v.invalidate_dcache();
+        // dcache 仅存正向命中；新建节点不会使已有路径失效，免除整表清空驱逐父目录。
         rsext4::file::create_special_inode(
             &mut v.device,
             &mut v.fs,
@@ -697,7 +706,7 @@ pub(super) fn create_fifo(
         return Err(Errno::ReadOnly);
     }
     access(|v| {
-        v.invalidate_dcache();
+        // dcache 仅存正向命中；新建 FIFO 不会使已有路径失效。
         rsext4::file::create_fifo_inode(
             &mut v.device,
             &mut v.fs,
@@ -960,6 +969,9 @@ pub(super) fn unlink(parent: u32, ino: u32, name: &str) -> Result<bool, Errno> {
     }
     access(|v| {
         let inode = InodeNumber::new(ino)?;
+        let is_symlink =
+            v.fs.get_inode_by_num(&mut v.device, inode)
+                .is_ok_and(|raw| raw.i_mode & 0xf000 == 0xa000);
         let links = rsext4::file::unlink_file_entry(
             &mut v.fs,
             &mut v.device,
@@ -973,7 +985,11 @@ pub(super) fn unlink(parent: u32, ino: u32, name: &str) -> Result<bool, Errno> {
                 v.failed = true;
             }
         })?;
-        v.invalidate_dcache();
+        if is_symlink {
+            v.invalidate_dcache();
+        } else {
+            v.invalidate_dcache_inode(ino);
+        }
         if links == 0 && !v.opens.iter().any(|&(id, _)| id == ino) {
             reclaim_unlinked(v, ino)?;
             return Ok(true);

@@ -86,11 +86,11 @@ fn create_empty_inode<B: BlockDevice>(
     if dir.i_flags & Ext4Inode::EXT4_INDEX_FL != 0 {
         return Err(Ext4Error::unsupported());
     }
-    for block in resolve_inode_blocks(fs, device, &mut dir)?.into_values() {
-        let cached = fs.datablock_cache.get_or_load(device, block)?;
-        if crate::entries::classic_dir::find_entry(&cached.data, name.as_bytes()).is_some() {
-            return Err(Ext4Error::already_exists());
-        }
+    // OuroOS patch: 复用 directory_index 完成 O(1) 重名检查，避免每建一文件全量扫描目录块。
+    match find_named_entry_in_parent(fs, device, parent, &dir, name.as_bytes()) {
+        Ok(_) => return Err(Ext4Error::already_exists()),
+        Err(e) if e.code == Errno::ENOENT => {}
+        Err(e) => return Err(e),
     }
 
     let original = dir;
@@ -129,17 +129,33 @@ fn create_empty_inode<B: BlockDevice>(
         }
         return Err(error);
     }
-    if let Err(error) = insert_dir_entry(fs, device, parent, &mut dir, ino, name, kind) {
-        if special {
-            if !no_space_before_insert(error) {
-                rollback_entry_insert(fs, device, parent, ino, name, &original, &dir)
-                    .map_err(|_| Ext4Error::io())?;
+    // OuroOS patch: 沿用并增量维护 directory_index，避免连续建文件反复重建索引与全盘扫描。
+    let mut index = fs
+        .directory_index
+        .take()
+        .filter(|index| index.parent == parent);
+    let hint = index.as_ref().map_or(0, |index| index.insertion);
+    match insert_dir_entry_with_hint(fs, device, parent, &mut dir, ino, name, kind, hint) {
+        Ok((logical, block)) => {
+            if let Some(mut cache) = index.take() {
+                if cache.remember(name.as_bytes(), block).is_ok() {
+                    cache.inserted(&dir, logical);
+                    fs.directory_index = Some(cache);
+                }
             }
-            discard_new_special(fs, device, ino).map_err(|_| Ext4Error::io())?;
-        } else if no_space_before_insert(error) {
-            free_inode(fs, device, ino, &mut inode)?;
         }
-        return Err(error);
+        Err(error) => {
+            if special {
+                if !no_space_before_insert(error) {
+                    rollback_entry_insert(fs, device, parent, ino, name, &original, &dir)
+                        .map_err(|_| Ext4Error::io())?;
+                }
+                discard_new_special(fs, device, ino).map_err(|_| Ext4Error::io())?;
+            } else if no_space_before_insert(error) {
+                free_inode(fs, device, ino, &mut inode)?;
+            }
+            return Err(error);
+        }
     }
     Ok(ino)
 }

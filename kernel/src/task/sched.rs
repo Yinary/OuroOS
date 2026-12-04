@@ -199,8 +199,11 @@ pub(super) const SCHED_FIFO: u8 = 1;
 const SCHED_RR: u8 = 2;
 const SCHED_IDLE: u8 = 5;
 
-/// 每个时间片的长度。
+/// SCHED_RR 时间片长度（与 `sched_rr_get_interval` 保持一致）。
 const SLICE: core::time::Duration = core::time::Duration::from_millis(crate::config::TICK_MS);
+/// 普通策略（SCHED_OTHER 等）低并发时间片长度：对标 Linux CFS 调度周期，
+/// 避免单核 2–8 路 I/O 并发任务在短时间片下频繁轮转放大单进程耗时，同时控制屏障自旋延迟。
+const NORMAL_SLICE: core::time::Duration = core::time::Duration::from_millis(25);
 
 /// 策略是否受时间片轮转约束：SCHED_FIFO 无时间片，运行至阻塞、主动让出或被更高等级任务抢占。
 #[inline]
@@ -208,8 +211,8 @@ fn has_timeslice(policy: u8) -> bool {
     policy != SCHED_FIFO
 }
 
-/// 动态计算时间片：低并发沿用完整 TICK_MS 减少流式切换开销，
-/// 高并发时按目标调度周期 `SLICE` 均摊给各就绪任务（下限 50 us），避免大量任务饿死普通线程。
+/// 动态计算时间片：低并发使用 `NORMAL_SLICE` 降低流式 I/O 与计算切换开销，
+/// 高并发时按基础周期均摊给各就绪任务（下限 50 us），避免大量任务饿死普通线程。
 #[inline]
 fn dynamic_slice(policy: u8, ready_len: usize) -> core::time::Duration {
     if policy == SCHED_RR {
@@ -217,7 +220,7 @@ fn dynamic_slice(policy: u8, ready_len: usize) -> core::time::Duration {
     }
     let nr = ready_len + 1;
     if nr <= 8 {
-        SLICE
+        NORMAL_SLICE
     } else {
         let us = (crate::config::TICK_MS * 1000 / nr as u64).max(50);
         core::time::Duration::from_micros(us)
@@ -328,6 +331,8 @@ struct Scheduler {
     current: Option<Box<Task>>,
     /// 等待表：任务与挂起原因同存；唤醒采用宽松匹配，醒来重查条件。
     waiting: Vec<(Box<Task>, WaitReason)>,
+    /// 等待表中带定时截止时间的任务数；为 0 时免扫 waiting 表。
+    deadline_waiters: usize,
     /// 已退出任务；切到其他栈后回收。
     #[allow(clippy::vec_box)] // 已退出任务的上下文仍须地址稳定直到切走。
     dead: Vec<Box<Task>>,
@@ -336,6 +341,9 @@ struct Scheduler {
     /// 上次处理过的时钟中断序号。
     last_timer_event: u64,
 }
+
+/// 是否有待回收的已退出任务；为 false 时切回后免锁 SCHED。
+static HAS_DEAD: AtomicBool = AtomicBool::new(false);
 
 static SCHED: DebugMutex<Option<Scheduler>> = DebugMutex::new("SCHED", None);
 
@@ -408,6 +416,7 @@ impl Scheduler {
             )
         };
         self.dead.clear();
+        HAS_DEAD.store(false, Ordering::Release);
         #[cfg(debug_assertions)]
         assert_eq!(
             crate::mm::frame::stats().1 + crate::mm::kstack::pooled_frames(),
@@ -568,11 +577,11 @@ impl Scheduler {
                     _ => false,
                 };
                 if should_wake {
-                    let (mut task, _) = self.waiting.swap_remove(i);
-                    task.state = TaskState::Ready;
-                    if task.pid == task.tgid {
-                        super::proc_table_set_state(task.tgid, b'R');
+                    let (mut task, reason) = self.waiting.swap_remove(i);
+                    if reason.deadline().is_some() {
+                        self.deadline_waiters = self.deadline_waiters.saturating_sub(1);
                     }
+                    task.state = TaskState::Ready;
                     self.ready.push_back(task);
                     moved = true;
                 } else {
@@ -591,53 +600,55 @@ impl Scheduler {
     /// 到期扫描：Deadline 已到的等待者搬回就绪表，并触发已到期的 ITIMER_REAL。
     fn wake_expired(&mut self) {
         let now = crate::time::monotonic();
-        let now_real = crate::time::realtime();
         let itimer_fired = super::fire_expired_itimers(now);
         let mut adjusted = false;
-        let mut i = 0;
         let mut moved = false;
-        while i < self.waiting.len() {
-            let wake = match &mut self.waiting[i].1 {
-                WaitReason::Deadline(d)
-                | WaitReason::RealtimeDeadline(d)
-                | WaitReason::SigTimedWait { deadline: d, .. } => now >= *d,
-                WaitReason::Poll {
-                    deadline: Some(d), ..
-                }
-                | WaitReason::Ipc {
-                    deadline: Some(d), ..
-                } => now >= *d,
-                WaitReason::Futex {
-                    deadline: Some(d),
-                    realtime_target,
-                    ..
-                } if now >= *d => {
-                    if let Some(target) = realtime_target {
-                        if now_real < *target {
-                            *d = now.saturating_add(*target - now_real);
-                            adjusted = true;
-                            false
+        if self.deadline_waiters > 0 {
+            let now_real = crate::time::realtime();
+            let mut i = 0;
+            while i < self.waiting.len() {
+                let wake = match &mut self.waiting[i].1 {
+                    WaitReason::Deadline(d)
+                    | WaitReason::RealtimeDeadline(d)
+                    | WaitReason::SigTimedWait { deadline: d, .. } => now >= *d,
+                    WaitReason::Poll {
+                        deadline: Some(d), ..
+                    }
+                    | WaitReason::Ipc {
+                        deadline: Some(d), ..
+                    } => now >= *d,
+                    WaitReason::Futex {
+                        deadline: Some(d),
+                        realtime_target,
+                        ..
+                    } if now >= *d => {
+                        if let Some(target) = realtime_target {
+                            if now_real < *target {
+                                *d = now.saturating_add(*target - now_real);
+                                adjusted = true;
+                                false
+                            } else {
+                                self.waiting[i].0.futex_end = Some(FutexEnd::TimedOut);
+                                true
+                            }
                         } else {
                             self.waiting[i].0.futex_end = Some(FutexEnd::TimedOut);
                             true
                         }
-                    } else {
-                        self.waiting[i].0.futex_end = Some(FutexEnd::TimedOut);
-                        true
                     }
+                    _ => false,
+                };
+                if wake {
+                    let (mut task, reason) = self.waiting.swap_remove(i);
+                    if reason.deadline().is_some() {
+                        self.deadline_waiters = self.deadline_waiters.saturating_sub(1);
+                    }
+                    task.state = TaskState::Ready;
+                    self.ready.push_back(task);
+                    moved = true;
+                } else {
+                    i += 1;
                 }
-                _ => false,
-            };
-            if wake {
-                let (mut task, _) = self.waiting.swap_remove(i);
-                task.state = TaskState::Ready;
-                if task.pid == task.tgid {
-                    super::proc_table_set_state(task.tgid, b'R');
-                }
-                self.ready.push_back(task);
-                moved = true;
-            } else {
-                i += 1;
             }
         }
         if moved || adjusted {
@@ -658,14 +669,16 @@ impl Scheduler {
         debug_assert!(self.ready.capacity() >= self.ready.len() + self.waiting.len());
         let mut i = 0;
         let mut moved = false;
+        let mut removed_deadline = false;
         while i < self.waiting.len() {
             let (task, reason) = &mut self.waiting[i];
             if f(task, reason) {
-                let (mut task, _) = self.waiting.swap_remove(i);
-                task.state = TaskState::Ready;
-                if task.pid == task.tgid {
-                    super::proc_table_set_state(task.tgid, b'R');
+                let (mut task, reason) = self.waiting.swap_remove(i);
+                if reason.deadline().is_some() {
+                    self.deadline_waiters = self.deadline_waiters.saturating_sub(1);
+                    removed_deadline = true;
                 }
+                task.state = TaskState::Ready;
                 self.ready.push_back(task);
                 moved = true;
             } else {
@@ -674,13 +687,19 @@ impl Scheduler {
         }
         if moved {
             self.sync_ready_flag();
-            self.refresh_deadline();
+            if removed_deadline {
+                self.refresh_deadline();
+            }
         }
     }
 
     /// 计算等待表与活动 ITIMER_REAL 中最早的到期时刻。
     fn earliest_deadline(&self) -> Option<core::time::Duration> {
-        let wait_min = self.waiting.iter().filter_map(|(_, r)| r.deadline()).min();
+        let wait_min = if self.deadline_waiters > 0 {
+            self.waiting.iter().filter_map(|(_, r)| r.deadline()).min()
+        } else {
+            None
+        };
         let itimer_min = super::next_itimer_deadline();
         match (wait_min, itimer_min) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -712,10 +731,35 @@ pub(super) fn init() {
         ready: VecDeque::new(),
         current: None,
         waiting: Vec::new(),
+        deadline_waiters: 0,
         dead: Vec::new(),
         idle_ctx: KContext::blank(),
         last_timer_event: 0,
     });
+    HAS_DEAD.store(false, Ordering::Release);
+}
+
+/// 按需查询存活线程组主线程的实时调度状态（`'R'`/`'S'`/`'T'`），供 `/proc` 延迟读取，
+/// 避免每次 `park`/`wake` 上下文切换争用 `PROC_TABLE` 锁。
+pub(super) fn live_proc_state(tgid: Pid) -> Option<u8> {
+    let slot = SCHED.lock();
+    let s = slot.as_ref()?;
+    if s.current.as_ref().is_some_and(|t| t.pid == tgid) {
+        return Some(b'R');
+    }
+    if s.ready.iter().any(|t| t.pid == tgid) {
+        return Some(b'R');
+    }
+    for (t, r) in &s.waiting {
+        if t.pid == tgid {
+            return Some(if matches!(r, WaitReason::Stopped) {
+                b'T'
+            } else {
+                b'S'
+            });
+        }
+    }
+    None
 }
 
 /// 孵化提交前为全部存活任务预留就绪/等待/退出队列容量。
@@ -938,13 +982,8 @@ pub(super) fn park(reason: WaitReason) -> Option<FutexEnd> {
         s.wake_expired();
         if s.waiting.len() < s.waiting.capacity() {
             cur.state = TaskState::Waiting;
-            if cur.pid == cur.tgid {
-                let state_ch = if matches!(reason, WaitReason::Stopped) {
-                    b'T'
-                } else {
-                    b'S'
-                };
-                super::proc_table_set_state(cur.tgid, state_ch);
+            if reason.deadline().is_some() {
+                s.deadline_waiters += 1;
             }
             s.waiting.push((cur, reason));
         } else {
@@ -966,6 +1005,9 @@ pub(super) fn park(reason: WaitReason) -> Option<FutexEnd> {
         (from, to)
     };
     switch_context(from, to);
+    if !matches!(reason, WaitReason::Futex { .. }) && !HAS_DEAD.load(Ordering::Acquire) {
+        return None;
+    }
     let mut slot = SCHED.lock();
     let s = slot.as_mut().expect("scheduler not initialized");
     s.reap_dead();
@@ -994,12 +1036,13 @@ pub(super) fn wake_futex(
         {
             if *key == from && *bitset & bits != 0 {
                 if woken < nr_wake {
-                    removed_deadline |= deadline.is_some();
+                    let had_dl = deadline.is_some();
+                    removed_deadline |= had_dl;
                     let (mut task, _) = s.waiting.swap_remove(i);
-                    task.state = TaskState::Ready;
-                    if task.pid == task.tgid {
-                        super::proc_table_set_state(task.tgid, b'R');
+                    if had_dl {
+                        s.deadline_waiters = s.deadline_waiters.saturating_sub(1);
                     }
+                    task.state = TaskState::Ready;
                     task.futex_end = Some(FutexEnd::Notified);
                     s.ready.push_back(task);
                     woken += 1;
@@ -1022,6 +1065,9 @@ pub(super) fn wake_futex(
 
 /// 切到当前任务的栈后，回收此前退出任务的内核栈。
 pub(super) fn reap_switched() {
+    if !HAS_DEAD.load(Ordering::Acquire) {
+        return;
+    }
     let mut slot = SCHED.lock();
     slot.as_mut()
         .expect("scheduler not initialized")
@@ -1084,8 +1130,14 @@ pub(super) fn exit_group_current(exit: ExitInfo) -> ! {
         debug_assert_eq!(cur_ptr, &mut *cur as *mut Task);
         cur.state = TaskState::Exited;
         s.dead.push(cur);
+        HAS_DEAD.store(true, Ordering::Release);
         s.ready.retain(|task| task.tgid != tgid);
         s.waiting.retain(|(task, _)| task.tgid != tgid);
+        s.deadline_waiters = s
+            .waiting
+            .iter()
+            .filter(|(_, r)| r.deadline().is_some())
+            .count();
         s.drain_wake_requests();
         s.wake_expired();
         timer::set_deadline_only(s.earliest_deadline());
@@ -1182,6 +1234,7 @@ pub(super) fn exit_current(exit: ExitInfo) -> ! {
         debug_assert_eq!(cur_ptr, &mut *cur as *mut Task);
         cur.state = TaskState::Exited;
         s.dead.push(cur);
+        HAS_DEAD.store(true, Ordering::Release);
         s.drain_wake_requests();
         s.wake_expired();
         match s.pick_next() {

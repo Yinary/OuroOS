@@ -1475,26 +1475,42 @@ pub(crate) fn proc_table_remove_all<F: Fn(u32) -> bool>(pred: F) {
 /// procfs 快照条目：(pid, 登记名, 状态字符, 父 pid, exec 后 argv)
 pub type ProcRow = (u32, &'static str, u8, u32, Option<alloc::vec::Vec<u8>>);
 
-/// FS 读接口：有界快照（克隆必要字段）。
+/// FS 读接口：有界快照（克隆必要字段，非僵尸态延迟查询调度器实时状态）。
 pub fn proc_table_snapshot() -> alloc::vec::Vec<ProcRow> {
-    let table = PROC_TABLE.lock();
-    let mut out = alloc::vec::Vec::new();
-    for e in table.iter() {
-        if out.try_reserve_exact(1).is_err() {
-            break; // 分配失败：返回已有部分并丢弃余量（上限 = 表长）
+    let mut out = {
+        let table = PROC_TABLE.lock();
+        let mut v = alloc::vec::Vec::new();
+        for e in table.iter() {
+            if v.try_reserve_exact(1).is_err() {
+                break; // 分配失败：返回已有部分并丢弃余量（上限 = 表长）
+            }
+            v.push((e.pid, e.name, e.state, e.ppid, e.cmdline.clone()));
         }
-        out.push((e.pid, e.name, e.state, e.ppid, e.cmdline.clone()));
+        v
+    };
+    for row in &mut out {
+        if row.2 != b'Z' {
+            if let Some(st) = sched::live_proc_state(row.0 as Pid) {
+                row.2 = st;
+            }
+        }
     }
     out
 }
 
-/// procfs 属性读取：按 pid 查快照（不存在 → None，新打开报 ENOENT）。
+/// procfs 属性读取：按 pid 查快照（不存在 → None，新打开报 ENOENT）；非僵尸态延迟查实时调度态。
 pub fn proc_table_lookup(pid: u32) -> Option<(&'static str, u8, u32, Option<alloc::vec::Vec<u8>>)> {
-    PROC_TABLE
+    let mut entry = PROC_TABLE
         .lock()
         .iter()
         .find(|e| e.pid == pid)
-        .map(|e| (e.name, e.state, e.ppid, e.cmdline.clone()))
+        .map(|e| (e.name, e.state, e.ppid, e.cmdline.clone()))?;
+    if entry.1 != b'Z' {
+        if let Some(st) = sched::live_proc_state(pid as Pid) {
+            entry.1 = st;
+        }
+    }
+    Some(entry)
 }
 
 /// 最早到期的 ITIMER_REAL 单调时刻（纳秒；u64::MAX 表示当前无活动定时器）。

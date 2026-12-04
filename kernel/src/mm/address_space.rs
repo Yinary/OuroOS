@@ -733,14 +733,19 @@ impl UserAddressSpace {
             return Ok(());
         }
         if area.kind == AreaKind::File {
-            let page = self.page_at(page_va).ok_or(MapError::NotMapped)?;
+            let idx = self
+                .pages
+                .binary_search_by_key(&page_va, |p| p.va)
+                .map_err(|_| MapError::NotMapped)?;
+            let page = &self.pages[idx];
             let Backing::File(file) = &*page.backing() else {
                 return Err(MapError::NotMapped);
             };
             let is_write = required.contains(MappingFlags::W);
+            let need_icache = area.flags.contains(MappingFlags::X);
             if file.addr().is_none() {
                 let pa = file.fault_for(is_write)?;
-                let flags = if !is_write && file.needs_dirty_trap() {
+                let flags = if (!is_write && file.needs_dirty_trap()) || file.is_cow_shared() {
                     area.flags - MappingFlags::W
                 } else {
                     area.flags
@@ -749,9 +754,88 @@ impl UserAddressSpace {
                     file.discard();
                     return Err(e.into());
                 }
-                super::fence_icache();
                 self.majflt.set(self.majflt.get().saturating_add(1));
                 self.note_rss_inc();
+                // 标准 Linux `fault_around`：只读文件缺页时顺带预填同一区域内后续至多 15 页，
+                // 大幅减少顺序读映射的缺页陷入与页缓存锁竞争。
+                if !is_write {
+                    const FAULT_AROUND_MAX: usize = 15;
+                    let (ino, base_off) = file.identity();
+                    let next_off = base_off.saturating_add(PAGE_SIZE);
+                    if let Some(file_len) = file.file_len() {
+                        if next_off < file_len {
+                            let mut cand_count = 0usize;
+                            let mut expected_va = page_va.saturating_add(PAGE_SIZE);
+                            let mut expected_off = next_off;
+                            let pt_ref = self.pt.borrow();
+                            for next_page in self.pages[idx + 1..].iter().take(FAULT_AROUND_MAX) {
+                                if next_page.va != expected_va || next_page.va >= area.end {
+                                    break;
+                                }
+                                let Backing::File(nf) = &*next_page.backing() else {
+                                    break;
+                                };
+                                let (nino, noff) = nf.identity();
+                                if nino != ino
+                                    || noff != expected_off
+                                    || noff >= file_len
+                                    || nf.addr().is_some()
+                                    || pt_ref.translate(next_page.va).is_some()
+                                {
+                                    break;
+                                }
+                                cand_count += 1;
+                                expected_va = expected_va.saturating_add(PAGE_SIZE);
+                                expected_off = expected_off.saturating_add(PAGE_SIZE);
+                            }
+                            drop(pt_ref);
+                            if cand_count > 0 {
+                                let mut fetched: [Option<
+                                    alloc::sync::Arc<crate::fs::cache::SharedPage>,
+                                >;
+                                    FAULT_AROUND_MAX] = [const { None }; FAULT_AROUND_MAX];
+                                let loaded = crate::fs::cache::pages_for_fault_around(
+                                    ino,
+                                    next_off,
+                                    file_len,
+                                    &mut fetched[..cand_count],
+                                );
+                                if loaded > 0 {
+                                    let mut pt_mut = self.pt.borrow_mut();
+                                    let mut mapped_extra = 0usize;
+                                    for (k, slot) in fetched[..loaded].iter_mut().enumerate() {
+                                        let Some(sp) = slot.take() else {
+                                            break;
+                                        };
+                                        let np = &self.pages[idx + 1 + k];
+                                        let Backing::File(nf) = &*np.backing() else {
+                                            break;
+                                        };
+                                        let Ok(npa) = nf.attach_shared(sp) else {
+                                            break;
+                                        };
+                                        let nflags = if nf.needs_dirty_trap() || nf.is_cow_shared()
+                                        {
+                                            area.flags - MappingFlags::W
+                                        } else {
+                                            area.flags
+                                        };
+                                        if pt_mut.map(np.va, npa, nflags).is_err() {
+                                            nf.discard();
+                                            break;
+                                        }
+                                        mapped_extra += 1;
+                                    }
+                                    drop(pt_mut);
+                                    self.note_rss_add(mapped_extra);
+                                }
+                            }
+                        }
+                    }
+                }
+                if need_icache {
+                    super::fence_icache();
+                }
             } else {
                 let shared = file.is_cow_shared();
                 let split = shared && is_write;
@@ -774,7 +858,9 @@ impl UserAddressSpace {
                     self.pt.borrow_mut().map(page_va, pa, flags)?;
                 }
                 if split || leaf.is_none() {
-                    super::fence_icache();
+                    if need_icache {
+                        super::fence_icache();
+                    }
                     self.minflt.set(self.minflt.get().saturating_add(1));
                 }
             }
@@ -824,7 +910,9 @@ impl UserAddressSpace {
                         *frame = new;
                     }
                     if split || leaf.is_none() {
-                        super::fence_icache();
+                        if area.kind == AreaKind::Elf || area.flags.contains(MappingFlags::X) {
+                            super::fence_icache();
+                        }
                         self.minflt.set(self.minflt.get().saturating_add(1));
                     }
                     return Ok(());
@@ -1788,6 +1876,48 @@ impl UserAddressSpace {
         reserve(&mut self.pages, frames.len())?;
         let mut fresh = Vec::new();
         reserve(&mut fresh, frames.len())?;
+        if !fixed {
+            // 非固定映射已确认目标区间为空，直接在当前页表原地安装，免除整表克隆与全量 TLB 刷洗。
+            for (i, frame) in frames.into_iter().enumerate() {
+                let va = start + i * PAGE_SIZE;
+                if self.lock_future && !self.lock_onfault && !self.defer_map_population {
+                    let pop_res = match &frame {
+                        Backing::File(f) => {
+                            if f.addr().is_none() {
+                                f.fault().map(|_| ())
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        Backing::AnonymousShared(s) => s.fault(|_| Ok(())),
+                        _ => Ok(()),
+                    };
+                    if let Err(e) = pop_res {
+                        if i > 0 {
+                            self.pt
+                                .borrow_mut()
+                                .unmap_pages((0..i).map(|k| start + k * PAGE_SIZE));
+                        }
+                        return Err(e);
+                    }
+                }
+                let page = Page::new(va, frame);
+                if let Err(e) = page.install(self.pt.get_mut(), va, flags) {
+                    if i > 0 {
+                        self.pt
+                            .borrow_mut()
+                            .unmap_pages((0..i).map(|k| start + k * PAGE_SIZE));
+                    }
+                    return Err(e);
+                }
+                fresh.push(page);
+            }
+            let ordered = self.pages.last().is_none_or(|p| p.va < start);
+            self.append_pages(fresh, ordered);
+            self.areas = areas;
+            self.coalesce();
+            return Ok(());
+        }
         let mut pt = UserPageTable::new()?;
         for entry in self.pages_with_areas() {
             let (p, area) = entry?;
@@ -1809,8 +1939,9 @@ impl UserAddressSpace {
                     _ => {}
                 }
             }
-            frame.install(&mut pt, va, flags)?;
-            fresh.push(Page::new(va, frame));
+            let page = Page::new(va, frame);
+            page.install(&mut pt, va, flags)?;
+            fresh.push(page);
         }
         let active = self.pt.borrow_mut().is_active();
         core::mem::swap(self.pt.get_mut(), &mut pt);

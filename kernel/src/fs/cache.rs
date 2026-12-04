@@ -260,6 +260,12 @@ impl SharedPage {
         self.touch();
     }
 
+    /// 将缓存页内容整页拷贝到目标物理帧（供私有文件映射写时复制拆分）。
+    #[cfg(not(test))]
+    pub(crate) fn copy_into(&self, dst: &OwnedFrame) {
+        dst.copy_from(&self.frame);
+    }
+
     /// 返回该页是否处于显式脏状态。
     pub fn is_dirty(&self) -> bool {
         self.dirty.load(Ordering::Acquire)
@@ -1075,13 +1081,16 @@ pub(super) fn write_ext4_cached(
     if DIRTY_WRITE_PAGES.load(Ordering::Acquire) >= MAX_DIRTY_WRITE_PAGES {
         flush_dirty_ext4_for_pressure()?;
     }
-    let cached_old = PAGES.lock().inode_sizes.get(&ino).copied();
-    let stat_old = match cached_old {
-        Some(sz) => sz,
-        None => super::ext4::stat(ino)?.1 as usize,
-    };
     let mut state = PAGES.lock();
-    let old_size = state.inode_sizes.get(&ino).copied().unwrap_or(stat_old);
+    let old_size = match state.inode_sizes.get(&ino).copied() {
+        Some(sz) => sz,
+        None => {
+            drop(state);
+            let stat_old = super::ext4::stat(ino)?.1 as usize;
+            state = PAGES.lock();
+            state.inode_sizes.get(&ino).copied().unwrap_or(stat_old)
+        }
+    };
     let mut done = 0usize;
     while done < data.len() {
         let pos = offset + done;
@@ -1128,6 +1137,35 @@ pub(super) fn write_ext4_cached(
 pub fn page_for_mapping(ino: u32, offset: usize, writable: bool) -> Result<Arc<SharedPage>, Errno> {
     let mut state = PAGES.lock();
     load_page_locked(&mut state, ino, offset, writable)
+}
+
+/// 批量取得连续只读映射页（Linux `fault_around` 机制）：单次持锁按需加载至多 `out.len()` 页，
+/// 遇到文件尾或内存紧张即停止，返回实际装入页数。
+#[cfg(not(test))]
+pub(crate) fn pages_for_fault_around(
+    ino: u32,
+    start_offset: usize,
+    file_len: usize,
+    out: &mut [Option<Arc<SharedPage>>],
+) -> usize {
+    let mut state = PAGES.lock();
+    let mut loaded = 0usize;
+    for slot in out.iter_mut() {
+        let Some(off) = start_offset.checked_add(loaded.saturating_mul(PAGE_BYTES)) else {
+            break;
+        };
+        if off >= file_len {
+            break;
+        }
+        match load_page_locked(&mut state, ino, off, false) {
+            Ok(page) => {
+                *slot = Some(page);
+                loaded += 1;
+            }
+            Err(_) => break,
+        }
+    }
+    loaded
 }
 
 /// 取得同一 inode/offset 的唯一共享页（默认按可写共享语义加载，兼容现有主机测试）。

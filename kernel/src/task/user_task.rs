@@ -164,6 +164,8 @@ pub fn user_task_entry() -> ! {
     // 最近一次等待的 syscall 是否尚未完成（PC 停在 ecall），供
     // sigsuspend 期间的投递检查点补 -EINTR 完成。
     let mut wait_uncompleted = false;
+    // 阻塞管道唤醒且无待处理信号时，直接在内核态重入原系统调用，省去一次完整用户态重陷往返。
+    let mut retry_syscall = false;
 
     loop {
         // 排空系统调用期间入队的异步 I/O 通知（无锁投递 SIGIO/F_SETSIG，赶在本轮信号检查点前生效）。
@@ -259,6 +261,7 @@ pub fn user_task_entry() -> ! {
                                             reset.handler = SIG_DFL;
                                             rec.signal.set_disposition(sig, reset);
                                         }
+                                        retry_syscall = false;
                                         SignalCheckpoint::Continue
                                     }
                                     Err(_) => SignalCheckpoint::Exit(ExitInfo::Signaled {
@@ -276,17 +279,25 @@ pub fn user_task_entry() -> ! {
                 SignalCheckpoint::Continue => {}
                 SignalCheckpoint::Exit(info) => sched::exit_group_current(info),
                 SignalCheckpoint::Stop(sig) => {
+                    retry_syscall = false;
                     enter_job_control_stop(pid, sig);
                     continue;
                 }
             }
-            let user_start = crate::time::monotonic();
-            let trap_type = run_user_task(&mut frame);
-            kernel_start = crate::time::monotonic();
-            let user_delta = kernel_start
-                .saturating_sub(user_start)
-                .as_nanos()
-                .min(u64::MAX as u128) as u64;
+            let (trap_type, user_delta) = if retry_syscall {
+                retry_syscall = false;
+                kernel_start = crate::time::monotonic();
+                (TrapType::SysCall, 0u64)
+            } else {
+                let user_start = crate::time::monotonic();
+                let tt = run_user_task(&mut frame);
+                kernel_start = crate::time::monotonic();
+                let delta = kernel_start
+                    .saturating_sub(user_start)
+                    .as_nanos()
+                    .min(u64::MAX as u128) as u64;
+                (tt, delta)
+            };
             let mut sys_accounted = false;
             let mut need_itimer_refresh = false;
             let action = match trap_type {
@@ -716,6 +727,9 @@ pub fn user_task_entry() -> ! {
                             break;
                         }
                     }
+                }
+                if wait_uncompleted && matches!(reason, WaitReason::Pipe | WaitReason::PipeId(_)) {
+                    retry_syscall = true;
                 }
                 if frame[TrapFrameArgs::SYSCALL] == sysnr::FCNTL {
                     crate::fs::locks::clear_waiter(pid as u32);
