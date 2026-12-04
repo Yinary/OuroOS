@@ -2014,7 +2014,10 @@ fn process_call(
         sysnr::SETFSGID => set_fs_id(parent, args, true),
         sysnr::SETGROUPS => set_groups(parent, args),
         sysnr::EXECVE => match super::exec::exec(parent, [args[0], args[1], args[2]], frame) {
-            Ok(()) => return ProcessResult::Replaced,
+            Ok(()) => {
+                sched::refresh_slice_after_exec();
+                return ProcessResult::Replaced;
+            }
             Err(e) => Err(e),
         },
         sysnr::EXECVEAT => {
@@ -2028,7 +2031,10 @@ fn process_call(
                 args[4] as u32,
                 frame,
             ) {
-                Ok(()) => return ProcessResult::Replaced,
+                Ok(()) => {
+                    sched::refresh_slice_after_exec();
+                    return ProcessResult::Replaced;
+                }
                 Err(e) => Err(e),
             }
         }
@@ -2042,7 +2048,10 @@ fn process_call(
                         *vfork_child = Some(pid);
                         return ProcessResult::Wait(WaitReason::Vfork(pid));
                     }
-                    Ok((pid, false)) => Ok(pid),
+                    Ok((pid, false)) => {
+                        sched::yield_if_timesliced();
+                        Ok(pid)
+                    }
                     Err(e) => Err(e),
                 }
             }
@@ -2068,7 +2077,10 @@ fn process_call(
                         *vfork_child = Some(pid);
                         return ProcessResult::Wait(WaitReason::Vfork(pid));
                     }
-                    Ok((pid, false)) => Ok(pid),
+                    Ok((pid, false)) => {
+                        sched::yield_if_timesliced();
+                        Ok(pid)
+                    }
                     Err(e) => Err(e),
                 }
             }
@@ -5629,7 +5641,7 @@ fn fork_clone(
         reg.group(pid).map_or(0, |r| r.keyring.session_keyring)
     };
     super::keyring::inc_session_ref(inherited_session_kr);
-    sched::enqueue(task);
+    sched::enqueue_front(task);
     Ok((pid, is_vfork))
 }
 

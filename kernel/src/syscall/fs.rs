@@ -2431,6 +2431,34 @@ fn transfer(
     if total == 0 {
         return file.check_zero_rw(reading);
     }
+    // 套接字单缓冲 read/write 零中间缓冲直通（消除 64 KiB IO_SCRATCH 二次拷贝与切片拆分）。
+    if position.is_none() && buffers.len() == 1 {
+        if let Some((sock_id, nonblock)) = file.socket_info() {
+            let b = buffers[0];
+            let take = b.len.min(131_072);
+            if reading {
+                return crate::net::recvfrom_slices(sock_id, take, 0, nonblock, |s1, s2, _| {
+                    let count = s1.len() + s2.len();
+                    if !s1.is_empty() {
+                        user_access::copy_to_user(space, b.address, s1)
+                            .map_err(|_| Errno::Fault)?;
+                    }
+                    if !s2.is_empty() {
+                        let ptr2 = b.address.checked_add(s1.len()).ok_or(Errno::Fault)?;
+                        user_access::copy_to_user(space, ptr2, s2).map_err(|_| Errno::Fault)?;
+                    }
+                    Ok(count)
+                });
+            }
+            let res = crate::net::sendto_from(sock_id, take, 0, None, nonblock, |dst| {
+                user_access::copy_from_user(space, b.address, dst).map_err(|_| Errno::Fault)
+            });
+            if res == Err(Errno::Pipe) {
+                *sigpipe = true;
+            }
+            return res;
+        }
+    }
     if total <= STACK_IO_BUF {
         let mut stack_buf = [0u8; STACK_IO_BUF];
         return transfer_with_buf(

@@ -4228,6 +4228,14 @@ impl OpenFile {
         }
     }
 
+    /// 若为套接字描述符，返回 `(SocketId, nonblock)` 供 `read`/`write` 零中间缓冲快路径使用。
+    pub(crate) fn socket_info(&self) -> Option<(crate::net::SocketId, bool)> {
+        match &self.kind {
+            Kind::Socket(id) => Some((*id, self.flags & 0x800 != 0)),
+            _ => None,
+        }
+    }
+
     /// 是否为阻塞模式的管道/命名管道（大块写满时需挂起等待直至写完请求长度）。
     pub(crate) fn is_blocking_pipe(&self) -> bool {
         matches!(self.kind, Kind::Pipe { .. }) && (self.flags & 0x800 == 0)

@@ -24,42 +24,6 @@ use crate::{
 
 const MAX_OPTVAL_LEN: usize = 512;
 const MAX_SENDRECV_CHUNK: usize = 131_072;
-const STACK_NET_BUF: usize = 256;
-
-static NET_SEND_SCRATCH: spin::Mutex<Option<Vec<u8>>> = spin::Mutex::new(None);
-
-struct NetScratch(Vec<u8>);
-
-impl NetScratch {
-    fn acquire(len: usize) -> Result<Self, Errno> {
-        if let Some(mut buf) = NET_SEND_SCRATCH.lock().take() {
-            if buf.len() >= len {
-                return Ok(Self(buf));
-            }
-            let target = MAX_SENDRECV_CHUNK.max(len);
-            buf.clear();
-            buf.try_reserve_exact(target).map_err(|_| Errno::NoMem)?;
-            buf.resize(target, 0);
-            return Ok(Self(buf));
-        }
-        let target = MAX_SENDRECV_CHUNK.max(len);
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(target).map_err(|_| Errno::NoMem)?;
-        buf.resize(target, 0);
-        Ok(Self(buf))
-    }
-}
-
-impl Drop for NetScratch {
-    fn drop(&mut self) {
-        if self.0.len() == MAX_SENDRECV_CHUNK {
-            let mut slot = NET_SEND_SCRATCH.lock();
-            if slot.is_none() {
-                *slot = Some(core::mem::take(&mut self.0));
-            }
-        }
-    }
-}
 
 /// 阻塞型套接字调用的结果：立即完成或挂起等待。
 pub(crate) enum NetFlow {
@@ -528,7 +492,7 @@ pub(crate) fn dispatch_blocking(
             Ok(0)
         })(),
         sysnr::SENDTO => (|| {
-            // sendto(2)：向套接字发送数据；对端关闭且未置 MSG_NOSIGNAL 时投递 SIGPIPE。
+            // sendto(2)：零中间缓冲直拷发送；对端关闭且未置 MSG_NOSIGNAL 时投递 SIGPIPE。
             let (id, nonblock) = fs.socket_id(args[0])?;
             let buf_ptr = args[1];
             let len = args[2];
@@ -541,17 +505,9 @@ pub(crate) fn dispatch_blocking(
                 if buf_ptr == 0 {
                     return Err(Errno::Fault);
                 }
-                if take <= STACK_NET_BUF {
-                    let mut sbuf = [0u8; STACK_NET_BUF];
-                    user_access::copy_from_user(space, buf_ptr, &mut sbuf[..take])
-                        .map_err(|_| Errno::Fault)?;
-                    net::sendto(id, &sbuf[..take], flags, dst, nonblock)
-                } else {
-                    let mut scratch = NetScratch::acquire(take)?;
-                    user_access::copy_from_user(space, buf_ptr, &mut scratch.0[..take])
-                        .map_err(|_| Errno::Fault)?;
-                    net::sendto(id, &scratch.0[..take], flags, dst, nonblock)
-                }
+                net::sendto_from(id, take, flags, dst, nonblock, |dst_buf| {
+                    user_access::copy_from_user(space, buf_ptr, dst_buf).map_err(|_| Errno::Fault)
+                })
             };
             if res == Err(Errno::Pipe) && (flags & MSG_NOSIGNAL == 0) {
                 signal.generate(

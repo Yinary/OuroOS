@@ -77,12 +77,12 @@ pub const SHUT_RD: i32 = 0;
 pub const SHUT_WR: i32 = 1;
 pub const SHUT_RDWR: i32 = 2;
 
-/// IPv4 sockaddr_in 长度（字节）。
-
 const EPHEMERAL_START: u16 = 49152;
 const EPHEMERAL_END: u16 = 65535;
-const STREAM_BUF_DEFAULT: usize = 524_288;
+const STREAM_BUF_DEFAULT: usize = 1_048_576;
 const UNIX_BUF_DEFAULT: usize = 131_072;
+const MAX_FREE_BUFS: usize = 16;
+const MAX_RECYCLE_BUF_CAP: usize = 262_144;
 /// 回环接口默认 MSS：对齐回环 MTU 65536（65535 - IPv4/TCP 头），避免按以太网 1460 退化包长。
 const TCP_DEFAULT_MSS: i32 = 65483;
 const MAX_UDP_PAYLOAD: usize = 65507;
@@ -127,6 +127,116 @@ struct UdpSocket {
     rx_bytes: usize,
 }
 
+struct StreamChunk {
+    data: Vec<u8>,
+    off: usize,
+}
+
+/// 分块流式接收队列：发送端直拷入复用缓冲并 O(1) 入队，接收端按切片直拷用户态并归还池。
+struct StreamQueue {
+    chunks: VecDeque<StreamChunk>,
+    bytes: usize,
+}
+
+impl StreamQueue {
+    fn new() -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            bytes: 0,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.bytes == 0
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.bytes
+    }
+
+    fn push_chunk(&mut self, data: Vec<u8>) -> Result<(), Errno> {
+        let len = data.len();
+        if len == 0 {
+            return Ok(());
+        }
+        self.chunks.try_reserve(1).map_err(|_| Errno::NoMem)?;
+        self.chunks.push_back(StreamChunk { data, off: 0 });
+        self.bytes = self.bytes.saturating_add(len);
+        Ok(())
+    }
+
+    /// 最多返回前两块的可读切片视图，供 `recvmsg_slices` 零中间缓冲交付。
+    fn peek_two(&self, max_len: usize) -> (&[u8], &[u8]) {
+        let Some(c0) = self.chunks.front() else {
+            return (&[], &[]);
+        };
+        let s0_full = &c0.data[c0.off..];
+        let take0 = max_len.min(s0_full.len());
+        let s0 = &s0_full[..take0];
+        let rem = max_len - take0;
+        if rem == 0 {
+            return (s0, &[]);
+        }
+        let Some(c1) = self.chunks.get(1) else {
+            return (s0, &[]);
+        };
+        let s1_full = &c1.data[c1.off..];
+        let take1 = rem.min(s1_full.len());
+        (s0, &s1_full[..take1])
+    }
+
+    fn consume(&mut self, mut n: usize, free_bufs: &mut Vec<Vec<u8>>) {
+        while n > 0 {
+            let Some(front) = self.chunks.front_mut() else {
+                break;
+            };
+            let avail = front.data.len() - front.off;
+            if n < avail {
+                front.off += n;
+                self.bytes = self.bytes.saturating_sub(n);
+                break;
+            }
+            n -= avail;
+            self.bytes = self.bytes.saturating_sub(avail);
+            if let Some(done) = self.chunks.pop_front() {
+                recycle_buf(free_bufs, done.data);
+            }
+        }
+    }
+}
+
+fn take_buf(free_bufs: &mut Vec<Vec<u8>>, len: usize) -> Result<Vec<u8>, Errno> {
+    let small = len <= 4096;
+    if let Some(pos) = free_bufs.iter().position(|b| {
+        b.capacity() >= len
+            && (!small || b.capacity() <= 8192)
+            && (small || b.capacity() <= len.saturating_mul(2).max(16384))
+    }) {
+        let mut buf = free_bufs.swap_remove(pos);
+        buf.resize(len, 0);
+        return Ok(buf);
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| Errno::NoMem)?;
+    buf.resize(len, 0);
+    Ok(buf)
+}
+
+fn recycle_buf(free_bufs: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
+    if buf.capacity() == 0
+        || buf.capacity() > MAX_RECYCLE_BUF_CAP
+        || free_bufs.len() >= MAX_FREE_BUFS
+    {
+        return;
+    }
+    buf.clear();
+    if free_bufs.try_reserve(1).is_ok() {
+        free_bufs.push(buf);
+    }
+}
+
 enum TcpState {
     Unbound,
     Bound {
@@ -141,7 +251,7 @@ enum TcpState {
         local: Endpoint,
         peer: Endpoint,
         peer_id: Option<SocketId>,
-        rx: VecDeque<u8>,
+        rx: StreamQueue,
         peer_closed: bool,
     },
 }
@@ -238,6 +348,9 @@ struct SocketEntry {
     opts: SocketOptions,
     shut_rd: bool,
     shut_wr: bool,
+    read_waiters: bool,
+    write_waiters: bool,
+    poll_watched: bool,
 }
 
 impl SocketEntry {
@@ -272,6 +385,7 @@ struct NetState {
     next_id: u64,
     next_port: u16,
     sockets: BTreeMap<SocketId, SocketEntry>,
+    free_bufs: Vec<Vec<u8>>,
 }
 
 impl NetState {
@@ -280,6 +394,7 @@ impl NetState {
             next_id: 1,
             next_port: EPHEMERAL_START,
             sockets: BTreeMap::new(),
+            free_bufs: Vec::new(),
         }
     }
 
@@ -484,6 +599,9 @@ pub fn create(sock_type: SockType, v6: bool) -> Result<SocketId, Errno> {
             },
             shut_rd: false,
             shut_wr: false,
+            read_waiters: false,
+            write_waiters: false,
+            poll_watched: false,
         },
     );
     Ok(id)
@@ -522,6 +640,9 @@ pub fn create_unix(sock_type: SockType) -> Result<SocketId, Errno> {
             },
             shut_rd: false,
             shut_wr: false,
+            read_waiters: false,
+            write_waiters: false,
+            poll_watched: false,
         },
     );
     Ok(id)
@@ -558,6 +679,9 @@ pub fn create_unix_pair(sock_type: SockType) -> Result<(SocketId, SocketId), Err
         },
         shut_rd: false,
         shut_wr: false,
+        read_waiters: false,
+        write_waiters: false,
+        poll_watched: false,
     };
     net.sockets.insert(id0, make_entry(id1));
     net.sockets.insert(id1, make_entry(id0));
@@ -577,6 +701,9 @@ pub fn create_netlink() -> Result<SocketId, Errno> {
             opts: SocketOptions::default(),
             shut_rd: false,
             shut_wr: false,
+            read_waiters: false,
+            write_waiters: false,
+            poll_watched: false,
         },
     );
     Ok(id)
@@ -921,6 +1048,9 @@ pub fn connect(id: SocketId, dst: Option<SocketAddr>, nonblock: bool) -> Result<
             },
             shut_rd: false,
             shut_wr: false,
+            read_waiters: false,
+            write_waiters: false,
+            poll_watched: false,
         };
         net.sockets.insert(server_id, server_entry);
         if let Some(SocketEntry {
@@ -1099,7 +1229,7 @@ pub fn connect(id: SocketId, dst: Option<SocketAddr>, nonblock: bool) -> Result<
             local: listener_local,
             peer: client_local,
             peer_id: Some(id),
-            rx: VecDeque::new(),
+            rx: StreamQueue::new(),
             peer_closed: false,
         }),
         opts: SocketOptions {
@@ -1108,6 +1238,9 @@ pub fn connect(id: SocketId, dst: Option<SocketAddr>, nonblock: bool) -> Result<
         },
         shut_rd: false,
         shut_wr: false,
+        read_waiters: false,
+        write_waiters: false,
+        poll_watched: false,
     };
     net.sockets.insert(server_id, server_entry);
     if let Some(client) = net.sockets.get_mut(&id) {
@@ -1115,7 +1248,7 @@ pub fn connect(id: SocketId, dst: Option<SocketAddr>, nonblock: bool) -> Result<
             local: client_local,
             peer: listener_local,
             peer_id: Some(server_id),
-            rx: VecDeque::new(),
+            rx: StreamQueue::new(),
             peer_closed: false,
         });
     }
@@ -1255,6 +1388,18 @@ pub fn sendto(
     sendmsg_with_rights(id, data, flags, dst, nonblock, Vec::new())
 }
 
+/// 零中间缓冲发送：由调用方通过 `fill` 直接把用户态字节拷入复用的套接字块缓冲。
+pub fn sendto_from(
+    id: SocketId,
+    data_len: usize,
+    flags: u32,
+    dst: Option<SocketAddr>,
+    nonblock: bool,
+    fill: impl FnOnce(&mut [u8]) -> Result<(), Errno>,
+) -> Result<usize, Errno> {
+    sendto_from_with_rights(id, data_len, flags, dst, nonblock, Vec::new(), fill)
+}
+
 /// 向套接字发送数据并可选附带 AF_UNIX SCM_RIGHTS 文件句柄。
 pub fn sendmsg_with_rights(
     id: SocketId,
@@ -1263,6 +1408,21 @@ pub fn sendmsg_with_rights(
     dst: Option<SocketAddr>,
     nonblock: bool,
     rights: Vec<crate::fs::context::Handle>,
+) -> Result<usize, Errno> {
+    sendto_from_with_rights(id, data.len(), flags, dst, nonblock, rights, |dst_buf| {
+        dst_buf.copy_from_slice(&data[..dst_buf.len()]);
+        Ok(())
+    })
+}
+
+fn sendto_from_with_rights(
+    id: SocketId,
+    data_len: usize,
+    flags: u32,
+    dst: Option<SocketAddr>,
+    nonblock: bool,
+    rights: Vec<crate::fs::context::Handle>,
+    fill: impl FnOnce(&mut [u8]) -> Result<(), Errno>,
 ) -> Result<usize, Errno> {
     let mut unused_rights = rights;
     let mut notify_peer: Option<u64> = None;
@@ -1298,7 +1458,7 @@ pub fn sendmsg_with_rights(
         }
         match &entry.kind {
             SockKind::Udp(u) => {
-                if data.len() > MAX_UDP_PAYLOAD {
+                if data_len > MAX_UDP_PAYLOAD {
                     return Err(Errno::MsgSize);
                 }
                 let target = match dst {
@@ -1331,30 +1491,47 @@ pub fn sendmsg_with_rights(
                     return Err(Errno::NetUnreach);
                 }
                 let src = sender_local.resolve(target.ip.is_ipv6());
-                if let Some(recv_id) = net.find_udp_receiver(target, src) {
-                    let mut payload = Vec::new();
-                    payload
-                        .try_reserve_exact(data.len())
-                        .map_err(|_| Errno::NoMem)?;
-                    payload.extend_from_slice(data);
-                    if let Some(recv_entry) = net.sockets.get_mut(&recv_id) {
+                let recv_id = net.find_udp_receiver(target, src);
+                let mut payload = take_buf(&mut net.free_bufs, data_len)?;
+                if data_len > 0 {
+                    if let Err(e) = fill(&mut payload) {
+                        recycle_buf(&mut net.free_bufs, payload);
+                        return Err(e);
+                    }
+                }
+                if let Some(recv_id) = recv_id {
+                    let NetState {
+                        sockets, free_bufs, ..
+                    } = &mut *net;
+                    if let Some(recv_entry) = sockets.get_mut(&recv_id) {
                         if !recv_entry.shut_rd {
                             if let SockKind::Udp(recv_u) = &mut recv_entry.kind {
                                 if recv_u.rx.len() < MAX_UDP_QUEUE_PACKETS
                                     && recv_u.rx_bytes.saturating_add(payload.len())
                                         <= MAX_UDP_QUEUE_BYTES
                                 {
+                                    let was_empty = recv_u.rx.is_empty();
                                     recv_u.rx_bytes += payload.len();
                                     recv_u.rx.push_back(UdpDatagram { src, data: payload });
                                     let wid = recv_id.wake_id();
-                                    crate::task::sched::request_pipe_id_wake(wid);
+                                    if was_empty
+                                        || recv_entry.read_waiters
+                                        || recv_entry.poll_watched
+                                    {
+                                        recv_entry.read_waiters = false;
+                                        crate::task::sched::request_pipe_id_wake(wid);
+                                    }
                                     notify_peer = Some(wid);
+                                    return Ok(data_len);
                                 }
                             }
                         }
                     }
+                    recycle_buf(free_bufs, payload);
+                } else {
+                    recycle_buf(&mut net.free_bufs, payload);
                 }
-                Ok(data.len())
+                Ok(data_len)
             }
             SockKind::Tcp(TcpState::Connected {
                 peer_id,
@@ -1366,7 +1543,8 @@ pub fn sendmsg_with_rights(
                 peer_closed,
                 ..
             } => {
-                if matches!(entry.kind, SockKind::UnixStream { .. }) && dst.is_some() {
+                let is_unix = matches!(entry.kind, SockKind::UnixStream { .. });
+                if is_unix && dst.is_some() {
                     return Err(if peer_id.is_some() {
                         Errno::IsConn
                     } else {
@@ -1377,79 +1555,127 @@ pub fn sendmsg_with_rights(
                     return Err(Errno::Pipe);
                 }
                 let Some(pid) = *peer_id else {
-                    return Err(if matches!(entry.kind, SockKind::UnixStream { .. }) {
-                        Errno::NotConn
-                    } else {
-                        Errno::Pipe
-                    });
+                    return Err(if is_unix { Errno::NotConn } else { Errno::Pipe });
                 };
-                if data.is_empty() && unused_rights.is_empty() {
+                if data_len == 0 && unused_rights.is_empty() {
                     return Ok(0);
                 }
-                let peer = net.sockets.get_mut(&pid).ok_or(Errno::Pipe)?;
-                let cap = peer.opts.rcv_buf.max(4096);
-                if peer.shut_rd {
-                    return Err(Errno::Pipe);
-                }
-                match &mut peer.kind {
-                    SockKind::Tcp(TcpState::Connected { rx, .. }) => {
-                        let avail = cap.saturating_sub(rx.len());
-                        let min_need = if !dontwait && data.len() <= cap / 2 {
-                            data.len()
+                let NetState {
+                    sockets, free_bufs, ..
+                } = &mut *net;
+                let (avail, cap, peer_is_tcp) = {
+                    let peer = sockets.get(&pid).ok_or(Errno::Pipe)?;
+                    if peer.shut_rd {
+                        return Err(Errno::Pipe);
+                    }
+                    let cap = peer.opts.rcv_buf.max(4096);
+                    match &peer.kind {
+                        SockKind::Tcp(TcpState::Connected { rx, .. }) => {
+                            (cap.saturating_sub(rx.len()), cap, true)
+                        }
+                        SockKind::UnixStream { rx, .. } => {
+                            (cap.saturating_sub(rx.len()), cap, false)
+                        }
+                        _ => return Err(Errno::Pipe),
+                    }
+                };
+                if peer_is_tcp {
+                    let min_need = if !dontwait && data_len <= cap / 2 {
+                        data_len
+                    } else {
+                        1
+                    };
+                    if avail < min_need {
+                        if !dontwait {
+                            if let Some(sender) = sockets.get_mut(&id) {
+                                sender.write_waiters = true;
+                            }
+                            return Err(Errno::WouldBlock);
+                        }
+                        return Err(Errno::Again);
+                    }
+                    let count = data_len.min(avail);
+                    let mut chunk = take_buf(free_bufs, count)?;
+                    if let Err(e) = fill(&mut chunk) {
+                        recycle_buf(free_bufs, chunk);
+                        return Err(e);
+                    }
+                    let peer = sockets.get_mut(&pid).ok_or(Errno::Pipe)?;
+                    let SockKind::Tcp(TcpState::Connected { rx, .. }) = &mut peer.kind else {
+                        recycle_buf(free_bufs, chunk);
+                        return Err(Errno::Pipe);
+                    };
+                    let was_empty = rx.is_empty();
+                    rx.push_chunk(chunk)?;
+                    let wid = pid.wake_id();
+                    if was_empty || peer.read_waiters || peer.poll_watched {
+                        peer.read_waiters = false;
+                        crate::task::sched::request_pipe_id_wake(wid);
+                    }
+                    notify_peer = Some(wid);
+                    Ok(count)
+                } else {
+                    let count = if data_len == 0 {
+                        0
+                    } else {
+                        let min_need = if !dontwait && data_len <= cap / 2 {
+                            data_len
                         } else {
                             1
                         };
                         if avail < min_need {
-                            return Err(if dontwait {
-                                Errno::Again
-                            } else {
-                                Errno::WouldBlock
-                            });
+                            if !dontwait {
+                                if let Some(sender) = sockets.get_mut(&id) {
+                                    sender.write_waiters = true;
+                                }
+                                return Err(Errno::WouldBlock);
+                            }
+                            return Err(Errno::Again);
                         }
-                        let count = data.len().min(avail);
-                        rx.try_reserve(count).map_err(|_| Errno::NoMem)?;
-                        rx.extend(&data[..count]);
-                        let wid = pid.wake_id();
-                        crate::task::sched::request_pipe_id_wake(wid);
-                        notify_peer = Some(wid);
-                        Ok(count)
-                    }
-                    SockKind::UnixStream {
+                        data_len.min(avail)
+                    };
+                    let mut tmp = if count > 0 {
+                        let mut b = take_buf(free_bufs, count)?;
+                        if let Err(e) = fill(&mut b) {
+                            recycle_buf(free_bufs, b);
+                            return Err(e);
+                        }
+                        Some(b)
+                    } else {
+                        None
+                    };
+                    let peer = sockets.get_mut(&pid).ok_or(Errno::Pipe)?;
+                    let SockKind::UnixStream {
                         rx,
                         rights: peer_rights,
                         ..
-                    } => {
-                        let count = if data.is_empty() {
-                            0
-                        } else {
-                            let avail = cap.saturating_sub(rx.len());
-                            let min_need = if !dontwait && data.len() <= cap / 2 {
-                                data.len()
-                            } else {
-                                1
-                            };
-                            if avail < min_need {
-                                return Err(if dontwait {
-                                    Errno::Again
-                                } else {
-                                    Errno::WouldBlock
-                                });
-                            }
-                            let count = data.len().min(avail);
-                            rx.try_reserve(count).map_err(|_| Errno::NoMem)?;
-                            rx.extend(&data[..count]);
-                            count
-                        };
-                        if !unused_rights.is_empty() {
-                            peer_rights.try_reserve(1).map_err(|_| Errno::NoMem)?;
-                            peer_rights.push_back(core::mem::take(&mut unused_rights));
+                    } = &mut peer.kind
+                    else {
+                        if let Some(b) = tmp {
+                            recycle_buf(free_bufs, b);
                         }
-                        let wid = pid.wake_id();
-                        crate::task::sched::request_pipe_id_wake(wid);
-                        notify_peer = Some(wid);
-                        Ok(count)
+                        return Err(Errno::Pipe);
+                    };
+                    let was_empty = rx.is_empty() && peer_rights.is_empty();
+                    if let Some(b) = tmp.take() {
+                        if rx.try_reserve(b.len()).is_err() {
+                            recycle_buf(free_bufs, b);
+                            return Err(Errno::NoMem);
+                        }
+                        rx.extend(&b);
+                        recycle_buf(free_bufs, b);
                     }
-                    _ => Err(Errno::Pipe),
+                    if !unused_rights.is_empty() {
+                        peer_rights.try_reserve(1).map_err(|_| Errno::NoMem)?;
+                        peer_rights.push_back(core::mem::take(&mut unused_rights));
+                    }
+                    let wid = pid.wake_id();
+                    if was_empty || peer.read_waiters || peer.poll_watched {
+                        peer.read_waiters = false;
+                        crate::task::sched::request_pipe_id_wake(wid);
+                    }
+                    notify_peer = Some(wid);
+                    Ok(count)
                 }
             }
             SockKind::UnixDgram {
@@ -1499,30 +1725,46 @@ pub fn sendmsg_with_rights(
                         }
                     }
                 };
-                let peer = net.sockets.get_mut(&pid).ok_or(Errno::Pipe)?;
-                let cap = peer.opts.rcv_buf.max(4096);
-                if data.len() > cap {
-                    return Err(Errno::MsgSize);
+                let NetState {
+                    sockets, free_bufs, ..
+                } = &mut *net;
+                {
+                    let peer = sockets.get(&pid).ok_or(Errno::Pipe)?;
+                    let cap = peer.opts.rcv_buf.max(4096);
+                    if data_len > cap {
+                        return Err(Errno::MsgSize);
+                    }
+                    if peer.shut_rd {
+                        return Err(Errno::Pipe);
+                    }
+                    let SockKind::UnixDgram { rx, rx_bytes, .. } = &peer.kind else {
+                        return Err(Errno::Pipe);
+                    };
+                    if rx.len() >= MAX_UDP_QUEUE_PACKETS || rx_bytes.saturating_add(data_len) > cap
+                    {
+                        if !dontwait {
+                            if let Some(sender) = sockets.get_mut(&id) {
+                                sender.write_waiters = true;
+                            }
+                            return Err(Errno::WouldBlock);
+                        }
+                        return Err(Errno::Again);
+                    }
                 }
-                if peer.shut_rd {
-                    return Err(Errno::Pipe);
+                let mut payload = take_buf(free_bufs, data_len)?;
+                if data_len > 0 {
+                    if let Err(e) = fill(&mut payload) {
+                        recycle_buf(free_bufs, payload);
+                        return Err(e);
+                    }
                 }
+                let peer = sockets.get_mut(&pid).ok_or(Errno::Pipe)?;
                 let SockKind::UnixDgram { rx, rx_bytes, .. } = &mut peer.kind else {
+                    recycle_buf(free_bufs, payload);
                     return Err(Errno::Pipe);
                 };
-                if rx.len() >= MAX_UDP_QUEUE_PACKETS || rx_bytes.saturating_add(data.len()) > cap {
-                    return Err(if dontwait {
-                        Errno::Again
-                    } else {
-                        Errno::WouldBlock
-                    });
-                }
-                let mut payload = Vec::new();
-                payload
-                    .try_reserve_exact(data.len())
-                    .map_err(|_| Errno::NoMem)?;
-                payload.extend_from_slice(data);
                 rx.try_reserve(1).map_err(|_| Errno::NoMem)?;
+                let was_empty = rx.is_empty();
                 *rx_bytes += payload.len();
                 rx.push_back(UnixDatagram {
                     src: sender_path,
@@ -1530,9 +1772,12 @@ pub fn sendmsg_with_rights(
                     rights: core::mem::take(&mut unused_rights),
                 });
                 let wid = pid.wake_id();
-                crate::task::sched::request_pipe_id_wake(wid);
+                if was_empty || peer.read_waiters || peer.poll_watched {
+                    peer.read_waiters = false;
+                    crate::task::sched::request_pipe_id_wake(wid);
+                }
                 notify_peer = Some(wid);
-                Ok(data.len())
+                Ok(data_len)
             }
             SockKind::Tcp(_) => Err(Errno::Pipe),
             SockKind::Netlink { .. } => Err(Errno::NotSupported),
@@ -1633,7 +1878,10 @@ pub fn recvmsg_slices(
         let peek = flags & MSG_PEEK != 0;
         let report_trunc = flags & MSG_TRUNC != 0;
         let mut net = NET.lock();
-        let entry = net.sockets.get_mut(&id).ok_or(Errno::BadF)?;
+        let NetState {
+            sockets, free_bufs, ..
+        } = &mut *net;
+        let entry = sockets.get_mut(&id).ok_or(Errno::BadF)?;
         let shut_rd = entry.shut_rd;
         if flags & MSG_OOB != 0 {
             return Err(if matches!(entry.kind, SockKind::Tcp(_)) {
@@ -1651,17 +1899,18 @@ pub fn recvmsg_slices(
                 },
             );
         }
-        match &mut entry.kind {
+        let mut maybe_wake_peer: Option<SocketId> = None;
+        let out = match &mut entry.kind {
             SockKind::Udp(u) => {
                 let Some(front) = u.rx.front() else {
                     if shut_rd {
                         return deliver(&[], &[], 0, None, false, &[]);
                     }
-                    return Err(if dontwait {
-                        Errno::Again
-                    } else {
-                        Errno::WouldBlock
-                    });
+                    if !dontwait {
+                        entry.read_waiters = true;
+                        return Err(Errno::WouldBlock);
+                    }
+                    return Err(Errno::Again);
                 };
                 let src = front.src;
                 let orig_len = front.data.len();
@@ -1678,8 +1927,8 @@ pub fn recvmsg_slices(
                 if !peek {
                     if let Some(dgram) = u.rx.pop_front() {
                         u.rx_bytes = u.rx_bytes.saturating_sub(dgram.data.len());
+                        recycle_buf(free_bufs, dgram.data);
                     }
-                    crate::task::sched::request_pipe_id_wake(id.wake_id());
                 }
                 Ok(if report_trunc { orig_len } else { delivered })
             }
@@ -1693,32 +1942,21 @@ pub fn recvmsg_slices(
                     if *peer_closed || shut_rd {
                         return deliver(&[], &[], 0, None, false, &[]);
                     }
-                    return Err(if dontwait {
-                        Errno::Again
-                    } else {
-                        Errno::WouldBlock
-                    });
+                    if !dontwait {
+                        entry.read_waiters = true;
+                        return Err(Errno::WouldBlock);
+                    }
+                    return Err(Errno::Again);
                 }
-                let count = max_len.min(rx.len());
-                let (first, second) = rx.as_slices();
-                let take_first = count.min(first.len());
-                let take_second = count - take_first;
-                let delivered = deliver(
-                    &first[..take_first],
-                    &second[..take_second],
-                    count,
-                    None,
-                    false,
-                    &[],
-                )?;
+                let (s1, s2) = rx.peek_two(max_len);
+                let count = s1.len() + s2.len();
+                let delivered = deliver(s1, s2, count, None, false, &[])?;
                 if delivered > count {
                     return Err(Errno::Invalid);
                 }
                 if !peek {
-                    rx.drain(..delivered);
-                    if let Some(pid) = *peer_id {
-                        crate::task::sched::request_pipe_id_wake(pid.wake_id());
-                    }
+                    rx.consume(delivered, free_bufs);
+                    maybe_wake_peer = *peer_id;
                 }
                 Ok(delivered)
             }
@@ -1736,11 +1974,11 @@ pub fn recvmsg_slices(
                     if peer_id.is_none() {
                         return Err(Errno::NotConn);
                     }
-                    return Err(if dontwait {
-                        Errno::Again
-                    } else {
-                        Errno::WouldBlock
-                    });
+                    if !dontwait {
+                        entry.read_waiters = true;
+                        return Err(Errno::WouldBlock);
+                    }
+                    return Err(Errno::Again);
                 }
                 let count = max_len.min(rx.len());
                 let (first, second) = rx.as_slices();
@@ -1763,9 +2001,7 @@ pub fn recvmsg_slices(
                     if let Some(popped) = rights.pop_front() {
                         dropped_rights = popped;
                     }
-                    if let Some(pid) = *peer_id {
-                        crate::task::sched::request_pipe_id_wake(pid.wake_id());
-                    }
+                    maybe_wake_peer = *peer_id;
                 }
                 Ok(delivered)
             }
@@ -1779,11 +2015,11 @@ pub fn recvmsg_slices(
                     if shut_rd {
                         return deliver(&[], &[], 0, None, false, &[]);
                     }
-                    return Err(if dontwait {
-                        Errno::Again
-                    } else {
-                        Errno::WouldBlock
-                    });
+                    if !dontwait {
+                        entry.read_waiters = true;
+                        return Err(Errno::WouldBlock);
+                    }
+                    return Err(Errno::Again);
                 };
                 let orig_len = front.data.len();
                 let truncated = max_len < orig_len;
@@ -1800,11 +2036,10 @@ pub fn recvmsg_slices(
                 if !peek {
                     if let Some(dgram) = rx.pop_front() {
                         *rx_bytes = rx_bytes.saturating_sub(dgram.data.len());
+                        recycle_buf(free_bufs, dgram.data);
                         dropped_rights = dgram.rights;
                     }
-                    if let Some(pid) = *peer_id {
-                        crate::task::sched::request_pipe_id_wake(pid.wake_id());
-                    }
+                    maybe_wake_peer = *peer_id;
                 }
                 Ok(if report_trunc { orig_len } else { delivered })
             }
@@ -1813,11 +2048,11 @@ pub fn recvmsg_slices(
                     if shut_rd {
                         return deliver(&[], &[], 0, None, false, &[]);
                     }
-                    return Err(if dontwait {
-                        Errno::Again
-                    } else {
-                        Errno::WouldBlock
-                    });
+                    if !dontwait {
+                        entry.read_waiters = true;
+                        return Err(Errno::WouldBlock);
+                    }
+                    return Err(Errno::Again);
                 };
                 let orig_len = front.len();
                 let truncated = max_len < orig_len;
@@ -1825,12 +2060,20 @@ pub fn recvmsg_slices(
                 let delivered = deliver(&front[..count], &[], orig_len, None, truncated, &[])?;
                 if !peek {
                     rx.pop_front();
-                    crate::task::sched::request_pipe_id_wake(id.wake_id());
                 }
                 Ok(if report_trunc { orig_len } else { delivered })
             }
             SockKind::Tcp(_) => Err(Errno::NotConn),
+        };
+        if let Some(pid) = maybe_wake_peer {
+            if let Some(peer) = sockets.get_mut(&pid) {
+                if peer.write_waiters || peer.poll_watched {
+                    peer.write_waiters = false;
+                    crate::task::sched::request_pipe_id_wake(pid.wake_id());
+                }
+            }
         }
+        out
     })();
     drop(dropped_rights);
     res
@@ -2176,9 +2419,14 @@ pub fn snd_timeout(id: SocketId) -> Option<Duration> {
 
 /// 计算套接字在 poll(2) 中当前就绪的事件掩码。
 pub fn poll_events(id: SocketId, requested: u16) -> u16 {
-    let net = NET.lock();
-    let Some(entry) = net.sockets.get(&id) else {
+    let mut net = NET.lock();
+    if let Some(entry) = net.sockets.get_mut(&id) {
+        entry.poll_watched = true;
+    } else {
         return 32; // POLLNVAL
+    }
+    let Some(entry) = net.sockets.get(&id) else {
+        return 32;
     };
     let mut revents: u16 = 0;
     match &entry.kind {
@@ -2208,8 +2456,40 @@ pub fn poll_events(id: SocketId, requested: u16) -> u16 {
             rx,
             peer_closed,
             ..
-        })
-        | SockKind::UnixStream {
+        }) => {
+            if !rx.is_empty() || *peer_closed || entry.shut_rd {
+                revents |= 0x41 & requested;
+            }
+            if !entry.shut_wr && peer_id.is_some() {
+                let peer_space = peer_id
+                    .and_then(|pid| net.sockets.get(&pid))
+                    .is_some_and(|p| match &p.kind {
+                        SockKind::Tcp(TcpState::Connected { rx, .. }) => {
+                            !p.shut_rd && rx.len() < p.opts.rcv_buf.max(4096)
+                        }
+                        _ => false,
+                    });
+                if peer_space {
+                    revents |= 0x104 & requested;
+                }
+            }
+            if entry.opts.pending_error != 0 {
+                revents |= 0x08 | 0x10; // POLLERR | POLLHUP
+            }
+            if entry.shut_rd && entry.shut_wr {
+                revents |= 0x10; // POLLHUP
+            }
+            if *peer_closed {
+                revents |= 0x2000 & requested; // POLLRDHUP
+                if peer_id.is_none() {
+                    revents |= 0x104 & requested;
+                }
+                if entry.shut_wr {
+                    revents |= 0x10; // POLLHUP
+                }
+            }
+        }
+        SockKind::UnixStream {
             peer_id,
             rx,
             peer_closed,
@@ -2222,8 +2502,7 @@ pub fn poll_events(id: SocketId, requested: u16) -> u16 {
                 let peer_space = peer_id
                     .and_then(|pid| net.sockets.get(&pid))
                     .is_some_and(|p| match &p.kind {
-                        SockKind::Tcp(TcpState::Connected { rx, .. })
-                        | SockKind::UnixStream { rx, .. } => {
+                        SockKind::UnixStream { rx, .. } => {
                             !p.shut_rd && rx.len() < p.opts.rcv_buf.max(4096)
                         }
                         _ => false,

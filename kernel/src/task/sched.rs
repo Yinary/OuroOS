@@ -927,6 +927,39 @@ pub(super) fn enqueue(task: Box<Task>) {
     s.sync_ready_flag();
 }
 
+/// 新 fork 子进程入就绪队列队首（Linux `child_runs_first` 语义：避免父进程先写 COW 页及后台服务竞态）。
+pub(super) fn enqueue_front(task: Box<Task>) {
+    let mut slot = SCHED.lock();
+    let s = slot.as_mut().expect("scheduler not initialized");
+    s.ready.push_front(task);
+    s.sync_ready_flag();
+}
+
+/// 仅对非 `SCHED_FIFO` 的普通时间片任务执行让出（供 `fork` 子先运行，不破坏实时 FIFO 优先级语义）。
+pub(super) fn yield_if_timesliced() {
+    let should = {
+        let slot = SCHED.lock();
+        slot.as_ref()
+            .and_then(|s| s.current.as_ref())
+            .is_some_and(|cur| has_timeslice(cur.policy))
+    };
+    if should {
+        reschedule(false);
+    }
+}
+
+/// `execve` 装入新镜像后刷新当前任务时间片，避免冷盘读入 ELF 耗尽原时间片导致新程序入口尚未执行即被轮转。
+pub(super) fn refresh_slice_after_exec() {
+    let mut slot = SCHED.lock();
+    let Some(s) = slot.as_mut() else {
+        return;
+    };
+    let ready_len = s.ready.len();
+    if let Some(cur) = s.current.as_mut() {
+        refresh_current_slice(cur, monotonic(), ready_len);
+    }
+}
+
 /// 当前任务主动让出：回就绪队列队尾，切到最高等级就绪任务（只有自己时切回自己）。
 /// 切换前统一消费事件唤醒与到期扫描。
 pub fn yield_now() {
