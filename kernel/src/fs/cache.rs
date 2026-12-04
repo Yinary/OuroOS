@@ -169,6 +169,13 @@ static PAGE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
 static DIRTY_EXT4_INODES: AtomicUsize = AtomicUsize::new(0);
 /// 当前未刷盘的 Ext4 延迟写回脏页数估算（用于触发批量刷盘限流）。
 static DIRTY_WRITE_PAGES: AtomicUsize = AtomicUsize::new(0);
+/// 当前驻留在统一页缓存中的 tmpfs 页数（无 mmap 映射时让 tmpfs 读写/删名零锁跳过 `PAGES`）。
+static TMPFS_CACHED_PAGES: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn skip_tmpfs_cache(ino: u32) -> bool {
+    super::vfs::is_tmpfs(ino) && TMPFS_CACHED_PAGES.load(Ordering::Acquire) == 0
+}
 
 /// 快速判断是否存在未刷盘的 Ext4 延迟写回数据。
 #[inline]
@@ -419,13 +426,16 @@ impl Drop for SharedPage {
                 log::error!("shared page writeback failed: {:?}", e);
             }
         }
+        if super::vfs::is_tmpfs(self.ino) {
+            TMPFS_CACHED_PAGES.fetch_sub(1, Ordering::Release);
+        }
         super::release_from_cache(self.ino);
     }
 }
 
 /// 淘汰指定 inode 的全部干净闲置读缓存页，释放 inode 引用以避免阻塞删名或卸载。
 pub(super) fn evict_inode(ino: u32) {
-    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 {
+    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 || skip_tmpfs_cache(ino) {
         return;
     }
     let mut state = PAGES.lock();
@@ -464,7 +474,7 @@ pub(super) fn evict_clean() {
 
 /// 文件长度变化后调整缓存页：整页越过新 EOF 的失效，保留页清零新暴露/截掉区间。
 pub(crate) fn resize_inode(ino: u32, old: usize, new: usize) {
-    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 {
+    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 || skip_tmpfs_cache(ino) {
         return;
     }
     let mut state = PAGES.lock();
@@ -1014,6 +1024,9 @@ fn insert_fresh_page(
     super::retain(ino)?;
     let page_ref = Arc::get_mut(&mut page).ok_or(Errno::Io)?;
     page_ref.retained = true;
+    if super::vfs::is_tmpfs(ino) {
+        TMPFS_CACHED_PAGES.fetch_add(1, Ordering::Release);
+    }
     let cached = page.clone();
     state.pages.insert((ino, offset), page);
     if !writable_mapped {
@@ -1056,6 +1069,9 @@ fn alloc_dirty_page_locked(
     super::retain(ino)?;
     let page_ref = Arc::get_mut(&mut page).ok_or(Errno::Io)?;
     page_ref.retained = true;
+    if super::vfs::is_tmpfs(ino) {
+        TMPFS_CACHED_PAGES.fetch_add(1, Ordering::Release);
+    }
     let cached = page.clone();
     state.pages.insert((ino, offset), page);
     DIRTY_WRITE_PAGES.fetch_add(1, Ordering::Relaxed);
@@ -1299,7 +1315,7 @@ pub(super) fn read_cached(ino: u32, offset: usize, out: &mut [u8]) -> Result<usi
 
 /// 文件 read 覆盖页缓存中的最新内容，并将页内拷贝错误向上传播。
 pub(crate) fn coherent_read_checked(ino: u32, offset: usize, data: &mut [u8]) -> Result<(), Errno> {
-    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 || data.is_empty() {
+    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 || data.is_empty() || skip_tmpfs_cache(ino) {
         return Ok(());
     }
     let request_end = offset.checked_add(data.len()).ok_or(Errno::Invalid)?;
@@ -1358,7 +1374,7 @@ pub fn coherent(ino: u32, offset: usize, data: &mut [u8], write: bool) {
 
 /// 文件 write 同步更新已有缓存页并将错误向上传播；后端已写入完毕，不把干净读缓存页误标脏。
 pub(crate) fn coherent_write(ino: u32, offset: usize, data: &[u8]) -> Result<(), Errno> {
-    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 || data.is_empty() {
+    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 || data.is_empty() || skip_tmpfs_cache(ino) {
         return Ok(());
     }
     let request_end = offset.checked_add(data.len()).ok_or(Errno::Invalid)?;

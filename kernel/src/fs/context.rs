@@ -1139,13 +1139,51 @@ impl Context {
 
     /// 删除末项名称，符号链接按其自身的 inode 处理。
     pub(crate) fn unlink(&self, dir: usize, input: &str) -> Result<(), Errno> {
+        if !input.is_empty()
+            && !input.ends_with('/')
+            && !super::fat::has_mounts()
+            && !super::ext2_mount::has_mounts()
+            && super::tmpfs::has_mounts()
+        {
+            let full = if input.starts_with('/') {
+                None
+            } else {
+                Some(self.absolute_path(dir, input)?)
+            };
+            let abs = full.as_deref().unwrap_or(input);
+            if abs.starts_with('/')
+                && abs.len() < 4096
+                && !abs.contains("//")
+                && !abs.split('/').any(|s| s == "." || s == "..")
+            {
+                if let Some((parent, ino, mode)) = super::tmpfs::lookup_parent_and_child(abs)? {
+                    if mode & 0xf000 == 0x4000 {
+                        return Err(Errno::IsDir);
+                    }
+                    if let Some((_, name)) = abs.rsplit_once('/') {
+                        if !name.is_empty() {
+                            return fs::unlink(parent, ino, name);
+                        }
+                    }
+                }
+            }
+        }
         let path = input.trim_end_matches('/');
         let path = if path.is_empty() && !input.is_empty() {
             "/"
         } else {
             path
         };
-        let source = self.query(dir, path, false, false)?;
+        let source = match self.query(dir, path, false, false) {
+            Ok(info) => info,
+            Err(Errno::NoEntry) => {
+                if let Ok((_, parent, _)) = self.entry_path(dir, input, None) {
+                    fs::check_write_access(parent)?;
+                }
+                return Err(Errno::NoEntry);
+            }
+            Err(e) => return Err(e),
+        };
         if source.mode & 0xf000 == 0x4000 {
             return Err(Errno::IsDir);
         }

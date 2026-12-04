@@ -25,12 +25,13 @@ pub mod memfd;
 mod metadata;
 pub mod procfs;
 pub mod pty;
+pub mod tmpfs;
 pub mod vfs;
 pub mod xattr;
 
-/// 仍被文件系统页缓存与块缓存持有的物理页帧总数（任务退出帧守恒自检用）。
+/// 仍被文件系统页缓存、块缓存与 tmpfs 持有的物理页帧总数（任务退出帧守恒自检用）。
 pub(crate) fn retained_frames() -> usize {
-    cache::retained_frames() + block_cache::retained_frames()
+    cache::retained_frames() + block_cache::retained_frames() + tmpfs::retained_frames()
 }
 
 pub(crate) use metadata::{query, resolve, Metadata, ResolvedEntry, Timestamp};
@@ -65,11 +66,13 @@ pub(crate) fn update_times(
     times_was_null: bool,
     credentials: &crate::task::Credentials,
 ) -> Result<(), Errno> {
-    let is_ext2 = match vfs::classify(ino) {
-        vfs::BackendKind::Ext4 => false,
-        vfs::BackendKind::Ext2 => true,
-        _ => return Err(Errno::NotSupported),
-    };
+    let kind = vfs::classify(ino);
+    if !matches!(
+        kind,
+        vfs::BackendKind::Ext4 | vfs::BackendKind::Ext2 | vfs::BackendKind::TmpFs
+    ) {
+        return Err(Errno::NotSupported);
+    }
     let inode_flags = xattr::get_inode_flags(ino);
     if inode_flags & xattr::FS_IMMUTABLE_FL != 0 {
         return Err(Errno::Perm);
@@ -89,10 +92,11 @@ pub(crate) fn update_times(
     } else if !is_owner && !has_fowner {
         return Err(Errno::Perm);
     }
-    if is_ext2 {
-        ext2_mount::update_times(ino, times)?;
-    } else {
-        ext4::update_times(ino, times)?;
+    match kind {
+        vfs::BackendKind::Ext2 => ext2_mount::update_times(ino, times)?,
+        vfs::BackendKind::TmpFs => tmpfs::update_times(ino, times)?,
+        vfs::BackendKind::Ext4 => ext4::update_times(ino, times)?,
+        _ => return Err(Errno::NotSupported),
     }
     if inotify::has_watches() {
         let is_dir = meta.mode & 0xf000 == 0x4000;
@@ -117,6 +121,7 @@ pub(crate) fn set_owner(
     let info = match kind {
         vfs::BackendKind::Ext4 => ext4::metadata(ino)?,
         vfs::BackendKind::Ext2 => ext2_mount::metadata(ino)?,
+        vfs::BackendKind::TmpFs => tmpfs::metadata(ino)?,
         vfs::BackendKind::Memfd => memfd::metadata(ino)?,
         _ => return Err(Errno::NotSupported),
     };
@@ -134,6 +139,7 @@ pub(crate) fn set_owner(
     }
     match kind {
         vfs::BackendKind::Memfd => memfd::set_owner(ino, uid, gid)?,
+        vfs::BackendKind::TmpFs => tmpfs::set_owner(ino, uid, gid)?,
         vfs::BackendKind::Ext2 => ext2_mount::set_owner(ino, uid, gid)?,
         vfs::BackendKind::Ext4 => ext4::set_owner(ino, uid, gid)?,
         _ => return Err(Errno::NotSupported),
@@ -188,7 +194,7 @@ pub fn init() -> Result<(), Errno> {
 #[cfg(not(feature = "rsext4-readonly"))]
 pub(crate) fn sync_inode(ino: u32) -> Result<(), Errno> {
     match vfs::classify(ino) {
-        vfs::BackendKind::Memfd => cache::sync_inode(ino),
+        vfs::BackendKind::Memfd | vfs::BackendKind::TmpFs => cache::sync_inode(ino),
         vfs::BackendKind::ProcFs => Err(Errno::NotSupported),
         vfs::BackendKind::Fat => {
             cache::sync_inode(ino)?;
@@ -225,12 +231,63 @@ pub fn shutdown() -> Result<(), Errno> {
     ext4::unmount()
 }
 
-/// 挂载辅助卷，或把已挂载的 Ext2 卷切换到只读模式。
-pub(crate) fn mount(source: &str, target: &str, kind: &str, flags: usize) -> Result<(), Errno> {
+/// 挂载辅助卷，或把已挂载的 Ext2/tmpfs 卷重新挂载。
+pub(crate) fn mount(
+    source: &str,
+    target: &str,
+    kind: &str,
+    flags: usize,
+    data: Option<&str>,
+) -> Result<(), Errno> {
     const MS_RDONLY: usize = 1;
+    const MS_NOSUID: usize = 2;
+    const MS_NODEV: usize = 4;
+    const MS_NOEXEC: usize = 8;
+    const MS_SYNCHRONOUS: usize = 16;
     const MS_REMOUNT: usize = 32;
+    const MS_NOATIME: usize = 1024;
+    const MS_NODIRATIME: usize = 2048;
+    const MS_SILENT: usize = 32768;
+    const MS_RELATIME: usize = 1 << 21;
+    const MS_STRICTATIME: usize = 1 << 24;
 
     match kind {
+        "tmpfs" => {
+            let allowed = MS_RDONLY
+                | MS_NOSUID
+                | MS_NODEV
+                | MS_NOEXEC
+                | MS_SYNCHRONOUS
+                | MS_REMOUNT
+                | MS_NOATIME
+                | MS_NODIRATIME
+                | MS_SILENT
+                | MS_RELATIME
+                | MS_STRICTATIME;
+            if flags & !allowed != 0 {
+                return Err(Errno::NotSupported);
+            }
+            let (target, info) = metadata::resolve(target, true)?;
+            if info.mode & 0xf000 != 0x4000 {
+                return Err(Errno::NotDir);
+            }
+            let readonly = flags & MS_RDONLY != 0;
+            if flags & MS_REMOUNT != 0 {
+                cache::evict_clean();
+                return tmpfs::remount(&target, readonly, data);
+            }
+            if target == "/"
+                || target == "/proc"
+                || target.starts_with("/proc/")
+                || target == "/dev"
+                || target == "/dev/misc"
+                || target.starts_with("/dev/misc/")
+                || contains_mount(&target)
+            {
+                return Err(Errno::Busy);
+            }
+            tmpfs::mount(source, &target, readonly, data)
+        }
         "ext2" => {
             let (target, info) = metadata::resolve(target, true)?;
             if info.mode & 0xf000 != 0x4000 {
@@ -250,7 +307,8 @@ pub(crate) fn mount(source: &str, target: &str, kind: &str, flags: usize) -> Res
                 || target.starts_with("/dev/")
                 || context::directory_busy(&target)
                 || contains_mount(&target)
-                || info.dev != 1
+                || vfs::is_ext2(info.inode_handle())
+                || vfs::is_fat(info.inode_handle())
             {
                 return Err(Errno::Busy);
             }
@@ -282,14 +340,14 @@ pub(crate) fn mount(source: &str, target: &str, kind: &str, flags: usize) -> Res
     }
 }
 
-/// 卸载指定挂载点。Ext2 有存活引用时返回 EBUSY。
+/// 卸载指定挂载点。有存活引用或子挂载时返回 EBUSY。
 pub(crate) fn unmount(target: &str, privileged: bool) -> Result<(), Errno> {
-    let resolved;
+    let resolved_ext2;
     let ext2_target = if ext2_mount::is_mountpoint(target) {
         Some(target)
     } else if let Ok((path, _)) = metadata::resolve(target, true) {
-        resolved = path;
-        ext2_mount::is_mountpoint(&resolved).then_some(resolved.as_str())
+        resolved_ext2 = path;
+        ext2_mount::is_mountpoint(&resolved_ext2).then_some(resolved_ext2.as_str())
     } else {
         None
     };
@@ -297,6 +355,23 @@ pub(crate) fn unmount(target: &str, privileged: bool) -> Result<(), Errno> {
         return if privileged {
             cache::evict_clean();
             ext2_mount::unmount(path)
+        } else {
+            Err(Errno::Perm)
+        };
+    }
+    let resolved_tmp;
+    let tmp_target = if tmpfs::is_mountpoint(target) {
+        Some(target)
+    } else if let Ok((path, _)) = metadata::resolve(target, true) {
+        resolved_tmp = path;
+        tmpfs::is_mountpoint(&resolved_tmp).then_some(resolved_tmp.as_str())
+    } else {
+        None
+    };
+    if let Some(path) = tmp_target {
+        return if privileged {
+            cache::evict_clean();
+            tmpfs::unmount(path)
         } else {
             Err(Errno::Perm)
         };
@@ -574,12 +649,17 @@ pub fn lookup(path: &str) -> Result<u32, Errno> {
             _ => Err(Errno::NoEntry),
         };
     }
-    if let Some(ino) = ext2_mount::lookup(path)? {
-        return Ok(ino);
+    if !ext2_mount::has_mounts() && !fat::has_mounts() {
+        if let Some(ino) = tmpfs::lookup(path)? {
+            return Ok(ino);
+        }
+        return ext4::lookup(path);
     }
-    match fat::lookup(path)? {
-        Some(ino) => Ok(ino),
-        None => ext4::lookup(path),
+    match vfs::mount_kind_for_path(path) {
+        Some(vfs::MountKind::Ext2) => ext2_mount::lookup(path)?.ok_or(Errno::NoEntry),
+        Some(vfs::MountKind::Fat) => fat::lookup(path)?.ok_or(Errno::NoEntry),
+        Some(vfs::MountKind::TmpFs) => tmpfs::lookup(path)?.ok_or(Errno::NoEntry),
+        _ => ext4::lookup(path),
     }
 }
 
@@ -843,6 +923,7 @@ pub(super) fn stat_raw(ino: u32) -> Result<(u16, u64, u16, u64), Errno> {
     }
     match vfs::classify(ino) {
         vfs::BackendKind::Ext2 => ext2_mount::stat(ino),
+        vfs::BackendKind::TmpFs => tmpfs::stat(ino),
         vfs::BackendKind::Fat => fat::stat(ino),
         vfs::BackendKind::Ext4 => ext4::stat(ino),
         vfs::BackendKind::Memfd => memfd::stat(ino),
@@ -886,6 +967,7 @@ pub(crate) fn filesystem_stats(ino: u32) -> Result<FileSystemStats, Errno> {
     }
     match vfs::classify(ino) {
         vfs::BackendKind::Ext2 => ext2_mount::filesystem_stats(ino),
+        vfs::BackendKind::TmpFs => tmpfs::filesystem_stats(ino),
         vfs::BackendKind::Fat => fat::filesystem_stats(ino),
         vfs::BackendKind::Ext4 => ext4::filesystem_stats(),
         vfs::BackendKind::Memfd | vfs::BackendKind::ProcFs => Err(Errno::NotSupported),
@@ -896,6 +978,7 @@ pub(crate) fn filesystem_stats(ino: u32) -> Result<FileSystemStats, Errno> {
 pub(crate) fn read_link(ino: u32) -> Result<alloc::string::String, Errno> {
     match vfs::classify(ino) {
         vfs::BackendKind::Ext2 => ext2_mount::read_link(ino),
+        vfs::BackendKind::TmpFs => tmpfs::read_link(ino),
         vfs::BackendKind::Fat | vfs::BackendKind::Memfd | vfs::BackendKind::ProcFs => {
             Err(Errno::Invalid)
         }
@@ -918,6 +1001,8 @@ pub fn create(parent: u32, name: &str, mode: u16, owner: (u32, u32)) -> Result<u
             dev_ino,
             ext4::create_with_owner(dev_ino, name, mode, owner)?,
         )
+    } else if vfs::is_tmpfs(parent) {
+        (parent, tmpfs::create(parent, name, mode, owner)?)
     } else if vfs::is_ext2(parent) {
         if matches!(mode & 0xf000, 0 | 0x8000 | 0x4000) {
             (parent, ext2_mount::create(parent, name, mode, owner)?)
@@ -964,6 +1049,8 @@ pub fn create_node(
             dev_ino,
             ext4::create_node(dev_ino, name, mode, rdev, owner)?,
         )
+    } else if vfs::is_tmpfs(parent) {
+        (parent, tmpfs::create_node(parent, name, mode, rdev, owner)?)
     } else if vfs::is_ext2(parent) {
         if mode & 0xf000 == 0x8000 {
             (parent, ext2_mount::create(parent, name, mode, owner)?)
@@ -1013,6 +1100,9 @@ pub(crate) fn create_regular(
 
 /// 拒绝以可写模式打开只读辅助卷上的文件。
 pub(crate) fn check_write_open(ino: u32) -> Result<(), Errno> {
+    if vfs::is_tmpfs(ino) && tmpfs::readonly(ino)? {
+        return Err(Errno::ReadOnly);
+    }
     if ext2_mount::is_handle(ino) && ext2_mount::readonly(ino)? {
         return Err(Errno::ReadOnly);
     }
@@ -1025,7 +1115,9 @@ pub(crate) fn check_write_open(ino: u32) -> Result<(), Errno> {
 /// 查询普通文件、目录或链接的写访问是否受只读卷限制。
 pub(crate) fn check_write_access(ino: u32) -> Result<(), Errno> {
     match vfs::classify(ino) {
-        vfs::BackendKind::Ext2 | vfs::BackendKind::Fat => check_write_open(ino),
+        vfs::BackendKind::Ext2 | vfs::BackendKind::Fat | vfs::BackendKind::TmpFs => {
+            check_write_open(ino)
+        }
         vfs::BackendKind::ProcFs if procfs::is_writable_sysctl_ino(ino) => Ok(()),
         vfs::BackendKind::ProcFs => Err(Errno::ReadOnly),
         vfs::BackendKind::Ext4 if ext4::is_readonly() => Err(Errno::ReadOnly),
@@ -1033,7 +1125,7 @@ pub(crate) fn check_write_access(ino: u32) -> Result<(), Errno> {
     }
 }
 
-/// 在 Ext4 上创建命名管道节点，权限已由调用方应用 umask。
+/// 在 Ext4 或 tmpfs 上创建命名管道节点，权限已由调用方应用 umask。
 pub(crate) fn create_fifo(
     parent: u32,
     name: &str,
@@ -1042,6 +1134,14 @@ pub(crate) fn create_fifo(
 ) -> Result<(), Errno> {
     if parent == procfs::DEVDIR {
         return create_node(parent, name, 0x1000 | (mode & 0o7777), 0, owner).map(|_| ());
+    }
+    if vfs::is_tmpfs(parent) {
+        let ino = tmpfs::create_fifo(parent, name, mode, owner)?;
+        xattr::purge_inode(ino);
+        if inotify::has_dir_watches() {
+            inotify::notify_dir_child(parent, name, false, inotify::IN_CREATE);
+        }
+        return Ok(());
     }
     if !vfs::is_ext4(parent) {
         return Err(Errno::NotSupported);
@@ -1064,7 +1164,7 @@ pub(crate) fn check_raw_disk_write(disk: usize) -> Result<(), Errno> {
     Ok(())
 }
 
-/// 在 Ext4 父目录中添加符号链接。
+/// 在 Ext4 或 tmpfs 父目录中添加符号链接。
 pub(crate) fn symlink(
     parent: u32,
     name: &str,
@@ -1072,6 +1172,14 @@ pub(crate) fn symlink(
     uid: u32,
     gid: u32,
 ) -> Result<(), Errno> {
+    if vfs::is_tmpfs(parent) {
+        let ino = tmpfs::symlink(parent, name, target, uid, gid)?;
+        xattr::purge_inode(ino);
+        if inotify::has_dir_watches() {
+            inotify::notify_dir_child(parent, name, false, inotify::IN_CREATE);
+        }
+        return Ok(());
+    }
     if !vfs::is_ext4(parent) {
         return Err(Errno::Perm);
     }
@@ -1084,6 +1192,14 @@ pub(crate) fn link(source: &Metadata, parent: u32, name: &str) -> Result<(), Err
         return Err(Errno::CrossDevice);
     }
     let ino = source.inode_handle();
+    if vfs::is_tmpfs(parent) {
+        tmpfs::link(ino, parent, name)?;
+        if inotify::has_watches() {
+            inotify::notify_inode(ino, inotify::IN_ATTRIB, false);
+            inotify::notify_dir_child(parent, name, false, inotify::IN_CREATE);
+        }
+        return Ok(());
+    }
     if vfs::is_ext2(parent) {
         return ext2_mount::link(ino, parent, name);
     }
@@ -1120,6 +1236,13 @@ pub(crate) fn rename(
 ) -> Result<Option<u32>, Errno> {
     if metadata::metadata(old)?.dev != metadata::metadata(new)?.dev {
         return Err(Errno::CrossDevice);
+    }
+    if vfs::is_tmpfs(old) && vfs::is_tmpfs(new) {
+        let reclaimed = tmpfs::rename(old, name, new, target, flags, owner)?;
+        if let Some(ino) = reclaimed {
+            cache::evict_inode(ino);
+        }
+        return Ok(reclaimed);
     }
     if vfs::is_fat(old) && vfs::is_fat(new) {
         if flags & (RENAME_EXCHANGE | RENAME_WHITEOUT) != 0 {
@@ -1159,6 +1282,7 @@ pub(crate) fn rename(
 pub fn read_raw(ino: u32, offset: usize, data: &mut [u8]) -> Result<usize, Errno> {
     match vfs::classify(ino) {
         vfs::BackendKind::Memfd => memfd::read_raw(ino, offset, data),
+        vfs::BackendKind::TmpFs => tmpfs::read_raw(ino, offset, data),
         vfs::BackendKind::Ext2 => ext2_mount::read_raw(ino, offset, data),
         vfs::BackendKind::Fat => fat::read(ino, offset, data),
         vfs::BackendKind::Ext4 => ext4::read_raw(ino, offset, data),
@@ -1281,6 +1405,7 @@ pub(crate) fn read_dir(
     }
     match vfs::classify(ino) {
         vfs::BackendKind::Ext2 => ext2_mount::read_dir(ino, offset, visit),
+        vfs::BackendKind::TmpFs => tmpfs::read_dir(ino, offset, visit),
         vfs::BackendKind::Fat => fat::read_dir(ino, offset, visit),
         vfs::BackendKind::Ext4 => ext4::read_dir(ino, offset, visit),
         vfs::BackendKind::Memfd | vfs::BackendKind::ProcFs => Err(Errno::NotDir),
@@ -1298,6 +1423,9 @@ pub fn write_raw(ino: u32, offset: usize, data: &[u8]) -> Result<usize, Errno> {
         vfs::BackendKind::Memfd => {
             memfd::write_raw_with_old_size(ino, offset, data).map(|(n, _)| n)
         }
+        vfs::BackendKind::TmpFs => {
+            tmpfs::write_raw_with_old_size(ino, offset, data).map(|(n, _)| n)
+        }
         vfs::BackendKind::Ext2 => ext2_mount::write_raw(ino, offset, data),
         vfs::BackendKind::Fat => fat::write(ino, offset, data),
         vfs::BackendKind::Ext4 => ext4::write_raw(ino, offset, data),
@@ -1314,7 +1442,7 @@ pub fn truncate(ino: u32, length: u64) -> Result<(), Errno> {
     if mode & 0xf000 != 0x8000 {
         return Err(Errno::Invalid);
     }
-    if ext2_mount::is_handle(ino) {
+    if ext2_mount::is_handle(ino) || vfs::is_tmpfs(ino) {
         check_write_open(ino)?;
     }
     if current != length {
@@ -1325,6 +1453,7 @@ pub fn truncate(ino: u32, length: u64) -> Result<(), Errno> {
     }
     let result = match vfs::classify(ino) {
         vfs::BackendKind::Memfd => memfd::truncate(ino, length),
+        vfs::BackendKind::TmpFs => tmpfs::truncate(ino, length),
         vfs::BackendKind::Fat => fat::truncate(ino, length),
         vfs::BackendKind::Ext2 => ext2_mount::truncate(ino, length),
         vfs::BackendKind::Ext4 => {
@@ -1350,7 +1479,7 @@ pub fn truncate(ino: u32, length: u64) -> Result<(), Errno> {
 #[cfg(not(feature = "rsext4-readonly"))]
 pub fn sync_mapping(ino: u32, offset: usize, length: usize) -> Result<(), Errno> {
     match vfs::classify(ino) {
-        vfs::BackendKind::Memfd => cache::sync_span(ino, offset, length),
+        vfs::BackendKind::Memfd | vfs::BackendKind::TmpFs => cache::sync_span(ino, offset, length),
         vfs::BackendKind::ProcFs => Err(Errno::NotSupported),
         vfs::BackendKind::Fat => {
             cache::sync_span(ino, offset, length)?;
@@ -1370,7 +1499,7 @@ pub fn sync_mapping(ino: u32, offset: usize, length: usize) -> Result<(), Errno>
 /// 只读构建没有可写回的后端。
 #[cfg(feature = "rsext4-readonly")]
 pub fn sync_mapping(ino: u32, offset: usize, length: usize) -> Result<(), Errno> {
-    if vfs::is_memfd(ino) {
+    if vfs::is_memfd(ino) || vfs::is_tmpfs(ino) {
         return cache::sync_span(ino, offset, length);
     }
     Err(Errno::ReadOnly)
@@ -1380,6 +1509,7 @@ pub fn sync_mapping(ino: u32, offset: usize, length: usize) -> Result<(), Errno>
 pub fn retain(ino: u32) -> Result<(), Errno> {
     match vfs::classify(ino) {
         vfs::BackendKind::Memfd => memfd::retain(ino),
+        vfs::BackendKind::TmpFs => tmpfs::retain(ino),
         vfs::BackendKind::ProcFs => Ok(()),
         vfs::BackendKind::Ext2 => ext2_mount::retain(ino),
         vfs::BackendKind::Fat => fat::retain(ino),
@@ -1394,6 +1524,7 @@ pub(super) fn release_from_cache(ino: u32) {
             memfd::release(ino);
             return;
         }
+        vfs::BackendKind::TmpFs => tmpfs::release(ino),
         vfs::BackendKind::ProcFs => return,
         vfs::BackendKind::Ext2 => {
             ext2_mount::release(ino);
@@ -1417,6 +1548,7 @@ pub fn release(ino: u32) {
             memfd::release(ino);
             return;
         }
+        vfs::BackendKind::TmpFs => tmpfs::release(ino),
         vfs::BackendKind::ProcFs => return,
         vfs::BackendKind::Ext2 => {
             ext2_mount::release(ino);
@@ -1438,8 +1570,14 @@ pub fn release(ino: u32) {
 
 /// 删除目录中的文件名，已打开的 inode 仍可访问。
 pub fn unlink(parent: u32, ino: u32, name: &str) -> Result<(), Errno> {
+    if xattr::get_inode_flags(ino) & (xattr::FS_IMMUTABLE_FL | xattr::FS_APPEND_FL) != 0
+        || xattr::get_inode_flags(parent) & (xattr::FS_IMMUTABLE_FL | xattr::FS_APPEND_FL) != 0
+    {
+        return Err(Errno::Perm);
+    }
     cache::evict_inode(ino);
     let mut reclaimed = match (vfs::classify(parent), vfs::classify(ino)) {
+        (vfs::BackendKind::TmpFs, vfs::BackendKind::TmpFs) => tmpfs::unlink(parent, ino, name)?,
         (vfs::BackendKind::Ext2, _) | (_, vfs::BackendKind::Ext2) => {
             ext2_mount::unlink(parent, ino, name)?;
             false
@@ -1607,7 +1745,10 @@ pub fn chmod_apply(
     match vfs::classify(ino) {
         vfs::BackendKind::Fat => return Err(Errno::NotSupported),
         vfs::BackendKind::ProcFs => return Err(Errno::Perm),
-        vfs::BackendKind::Ext4 | vfs::BackendKind::Ext2 | vfs::BackendKind::Memfd => {}
+        vfs::BackendKind::Ext4
+        | vfs::BackendKind::Ext2
+        | vfs::BackendKind::TmpFs
+        | vfs::BackendKind::Memfd => {}
     }
     let info = metadata::metadata(ino)?;
     if info.mode & 0xf000 == 0xa000 {
@@ -1642,6 +1783,7 @@ pub fn chmod_apply(
 pub fn chmod_by_ino(ino: u32, path: &str, mode: u16) -> Result<(), Errno> {
     match vfs::classify(ino) {
         vfs::BackendKind::Memfd => return memfd::chmod(ino, mode),
+        vfs::BackendKind::TmpFs => tmpfs::chmod(ino, mode)?,
         vfs::BackendKind::Ext2 => ext2_mount::chmod(ino, mode)?,
         vfs::BackendKind::Ext4 => ext4::chmod_by_ino(ino, mode)?,
         vfs::BackendKind::ProcFs => return Err(Errno::Perm),
@@ -1654,8 +1796,17 @@ pub fn chmod_by_ino(ino: u32, path: &str, mode: u16) -> Result<(), Errno> {
     Ok(())
 }
 
-/// 删除空目录（rmdir 语义），支持 Ext4、Ext2 与 FAT 卷。
+/// 删除空目录（rmdir 语义），支持 Ext4、Ext2、tmpfs 与 FAT 卷。
 pub fn rmdir(parent: u32, ino: u32, name: &str) -> Result<(), Errno> {
+    if vfs::is_tmpfs(parent) && vfs::is_tmpfs(ino) {
+        tmpfs::rmdir(parent, ino, name)?;
+        context::detach_directory(ino);
+        if inotify::has_watches() {
+            inotify::notify_dir_child(parent, name, true, inotify::IN_DELETE);
+            inotify::notify_delete_self(ino);
+        }
+        return Ok(());
+    }
     if vfs::is_fat(parent) && vfs::is_fat(ino) {
         fat::rmdir(ino)?;
         context::detach_directory(ino);
@@ -1723,6 +1874,7 @@ pub fn write(ino: u32, offset: usize, data: &[u8]) -> Result<usize, Errno> {
             memfd::check_write_seal(ino, offset, data.len())?;
             memfd::write_raw_with_old_size(ino, offset, data)?
         }
+        vfs::BackendKind::TmpFs => tmpfs::write_raw_with_old_size(ino, offset, data)?,
         vfs::BackendKind::Ext2 => {
             let old = ext2_mount::metadata(ino)?.size as usize;
             let n = ext2_mount::write_raw(ino, offset, data)?;

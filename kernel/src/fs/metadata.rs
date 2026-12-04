@@ -1,6 +1,6 @@
 //! 与后端无关的文件属性与路径解析。
 #![deny(unsafe_code)]
-use super::{ext2_mount, ext4, fat, lookup, vfs};
+use super::{ext2_mount, ext4, fat, lookup, tmpfs, vfs};
 use crate::syscall::Errno;
 use alloc::string::String;
 
@@ -169,6 +169,7 @@ pub(super) fn metadata(ino: u32) -> Result<Metadata, Errno> {
     }
     match vfs::classify(ino) {
         vfs::BackendKind::Memfd => super::memfd::metadata(ino),
+        vfs::BackendKind::TmpFs => tmpfs::metadata(ino),
         vfs::BackendKind::Ext2 => ext2_mount::metadata(ino),
         vfs::BackendKind::Fat => fat::metadata(ino),
         vfs::BackendKind::Ext4 => {
@@ -222,8 +223,13 @@ fn is_clean_ext4_path(path: &str) -> bool {
 /// 查询绝对路径；follow 只控制末项链接，最多跟随 40 个链接。
 pub(crate) fn query(path: &str, follow: bool) -> Result<Metadata, Errno> {
     if is_clean_ext4_path(path) && !fat::has_mounts() && !ext2_mount::has_mounts() {
-        if let Ok(Some(info)) = ext4::fast_metadata(path) {
+        if let Some(ResolvedEntry::Existing(info)) = tmpfs::fast_resolve(path, follow, false)? {
             return Ok(info);
+        }
+        if !tmpfs::covers_path(path) {
+            if let Ok(Some(info)) = ext4::fast_metadata(path) {
+                return Ok(info);
+            }
         }
     }
     resolve(path, follow).map(|(_, info)| info)
@@ -310,6 +316,17 @@ fn resolve_entry_from(
     allow_create: bool,
     identity: Option<AccessIdentity<'_>>,
 ) -> Result<(String, ResolvedEntry), Errno> {
+    if identity.is_none()
+        && path.starts_with('/')
+        && path.len() < 4096
+        && is_clean_ext4_path(path)
+        && !fat::has_mounts()
+        && !ext2_mount::has_mounts()
+    {
+        if let Some(entry) = tmpfs::fast_resolve(path, follow, allow_create)? {
+            return Ok((string(path)?, entry));
+        }
+    }
     let mut pending = string(path)?;
     let mut current = string(if path.starts_with('/') { "/" } else { base })?;
     let mut info = metadata(lookup(&current)?)?;
@@ -408,6 +425,7 @@ fn resolve_entry_from(
         && is_clean_ext4_path(&current)
         && !fat::has_mounts()
         && !ext2_mount::has_mounts()
+        && !tmpfs::covers_path(&current)
     {
         ext4::mark_direct_stat(&current, info.inode_handle());
     }

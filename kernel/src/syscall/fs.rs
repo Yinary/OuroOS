@@ -124,14 +124,23 @@ pub fn dispatch(
         sysnr::MOUNT => {
             let target = ctx.path((-100isize) as usize, &user_string(space, a[1])?)?;
             let kind = user_string(space, a[2])?;
-            if !matches!(kind.as_str(), "ext2" | "vfat" | "fat") {
+            if !matches!(kind.as_str(), "ext2" | "vfat" | "fat" | "tmpfs") {
                 return Err(Errno::NoDevice);
             }
-            if kind == "ext2" && credentials.euid != 0 {
+            if matches!(kind.as_str(), "ext2" | "tmpfs") && credentials.euid != 0 {
                 return Err(Errno::Perm);
             }
-            let source = user_string(space, a[0])?;
-            fs::mount(&source, &target, &kind, a[3])?;
+            let source = if a[0] == 0 && kind == "tmpfs" {
+                alloc::string::String::from("tmpfs")
+            } else {
+                user_string(space, a[0])?
+            };
+            let data = if a[4] != 0 && kind == "tmpfs" {
+                Some(user_string(space, a[4])?)
+            } else {
+                None
+            };
+            fs::mount(&source, &target, &kind, a[3], data.as_deref())?;
             Ok(0)
         }
         sysnr::FACCESSAT => access_check_common(ctx, space, a, 0, credentials),

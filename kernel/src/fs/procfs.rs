@@ -266,6 +266,7 @@ pub(super) fn kernel_config() -> &'static str {
      CONFIG_SYSVIPC=y\n\
      CONFIG_FUTEX=y\n\
      CONFIG_SHMEM=y\n\
+     CONFIG_TMPFS=y\n\
      CONFIG_MEMFD_CREATE=y\n\
      CONFIG_INOTIFY_USER=y\n\
      CONFIG_FILE_LOCKING=y\n\
@@ -405,7 +406,7 @@ pub fn pid_dir_ino(pid: u32) -> u32 {
 /// pid 派生 inode 的反解：Some((pid, file))，file 0=目录 1=stat 2=cmdline
 /// 3=status 4=comm 5=timerslack_ns 6=fdinfo 7=task
 pub fn pid_ino_parts(ino: u32) -> Option<(u32, u8)> {
-    if !(0x4000_0000..0x7FFF_0000).contains(&ino) {
+    if !(super::vfs::PROCFS_PID_START..super::vfs::PROCFS_PID_END).contains(&ino) {
         return None;
     }
     let rel = ino - 0x4000_0000;

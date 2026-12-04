@@ -20,7 +20,10 @@ pub(crate) const MEMFD_HANDLE_START: u32 = 0x3000_0000;
 pub(crate) const MEMFD_HANDLE_END: u32 = 0x4000_0000;
 
 pub(crate) const PROCFS_PID_START: u32 = 0x4000_0000;
-pub(crate) const PROCFS_PID_END: u32 = 0x7FFF_0000;
+pub(crate) const PROCFS_PID_END: u32 = 0x7000_0000;
+
+pub(crate) const TMPFS_HANDLE_START: u32 = 0x7000_0000;
+pub(crate) const TMPFS_HANDLE_END: u32 = 0x8000_0000;
 
 pub(crate) const FAT_HANDLE_START: u32 = 0x8000_0000;
 pub(crate) const FAT_HANDLE_END: u32 = 0xFFFF_F000;
@@ -31,7 +34,8 @@ const _: () = {
     assert!(EXT4_HANDLE_END == EXT2_HANDLE_START);
     assert!(EXT2_HANDLE_END == MEMFD_HANDLE_START);
     assert!(MEMFD_HANDLE_END == PROCFS_PID_START);
-    assert!(PROCFS_PID_END < FAT_HANDLE_START);
+    assert!(PROCFS_PID_END == TMPFS_HANDLE_START);
+    assert!(TMPFS_HANDLE_END == FAT_HANDLE_START);
     assert!(FAT_HANDLE_END == PROCFS_STATIC_START);
 };
 
@@ -41,6 +45,7 @@ pub(crate) enum BackendKind {
     Ext4,
     Ext2,
     Memfd,
+    TmpFs,
     Fat,
     ProcFs,
 }
@@ -52,6 +57,8 @@ pub(crate) const fn classify(ino: u32) -> BackendKind {
         BackendKind::ProcFs
     } else if ino >= FAT_HANDLE_START {
         BackendKind::Fat
+    } else if ino >= TMPFS_HANDLE_START && ino < TMPFS_HANDLE_END {
+        BackendKind::TmpFs
     } else if ino >= MEMFD_HANDLE_START && ino < MEMFD_HANDLE_END {
         BackendKind::Memfd
     } else if ino >= EXT2_HANDLE_START && ino < EXT2_HANDLE_END {
@@ -74,6 +81,11 @@ pub(crate) const fn is_ext2(ino: u32) -> bool {
 #[inline]
 pub(crate) const fn is_memfd(ino: u32) -> bool {
     matches!(classify(ino), BackendKind::Memfd)
+}
+
+#[inline]
+pub(crate) const fn is_tmpfs(ino: u32) -> bool {
+    matches!(classify(ino), BackendKind::TmpFs)
 }
 
 #[inline]
@@ -112,6 +124,7 @@ pub(crate) enum MountKind {
     Ext4,
     Ext2,
     Fat,
+    TmpFs,
 }
 
 impl MountKind {
@@ -120,7 +133,12 @@ impl MountKind {
             Self::Ext4 => "ext4",
             Self::Ext2 => "ext2",
             Self::Fat => "vfat",
+            Self::TmpFs => "tmpfs",
         }
+    }
+
+    pub(crate) const fn uses_disk(self) -> bool {
+        !matches!(self, Self::TmpFs)
     }
 }
 
@@ -193,7 +211,9 @@ pub(crate) fn register_mount(
     }
     if mounts.iter().any(|m| {
         m.target != "/"
-            && (m.disk == disk || path_within(target, &m.target) || path_within(&m.target, target))
+            && ((kind.uses_disk() && m.kind.uses_disk() && m.disk == disk)
+                || m.target == target
+                || path_within(&m.target, target))
     }) {
         return Err(Errno::Busy);
     }
@@ -251,9 +271,36 @@ pub(crate) fn mountpoint_kind(path: &str) -> Option<MountKind> {
         .map(|m| m.kind)
 }
 
+/// 检查路径严格子树中是否存在其他辅助挂载点（卸载父挂载点前 EBUSY 检查用）。
+pub(crate) fn has_child_mount(path: &str) -> bool {
+    if !has_aux_mounts() {
+        return false;
+    }
+    MOUNTS
+        .lock()
+        .iter()
+        .any(|m| m.target != "/" && m.target != path && path_within(&m.target, path))
+}
+
+/// 返回覆盖 `path` 的最长前缀非根辅助挂载点类型（支持嵌套挂载）。
+pub(crate) fn mount_kind_for_path(path: &str) -> Option<MountKind> {
+    if !has_aux_mounts() {
+        return None;
+    }
+    MOUNTS
+        .lock()
+        .iter()
+        .filter(|m| m.target != "/" && path_within(path, &m.target))
+        .max_by_key(|m| m.target.len())
+        .map(|m| m.kind)
+}
+
 /// 检查块设备是否正被挂载表中任意卷占用。
 pub(crate) fn uses_disk(disk: usize) -> bool {
-    MOUNTS.lock().iter().any(|m| m.disk == disk)
+    MOUNTS
+        .lock()
+        .iter()
+        .any(|m| m.kind.uses_disk() && m.disk == disk)
 }
 
 /// 生成 `/proc/mounts` 使用的统一挂载快照：`(source, target, fs_name, readonly)`。

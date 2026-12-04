@@ -27,6 +27,7 @@ const SYS_GETPID: usize = 172;
 const SYS_SETSID: usize = 157;
 const SYS_UNLINKAT: usize = 35;
 const SYS_LINKAT: usize = 37;
+const SYS_MOUNT: usize = 40;
 const SYS_STATFS: usize = 43;
 
 const AT_FDCWD: usize = usize::MAX - 99; // -100
@@ -447,10 +448,34 @@ fn write_file(path: &[u8], content: &[u8]) -> bool {
     true
 }
 
+fn mount_tmpfs(target: &[u8]) {
+    let fstype = b"tmpfs\0";
+    let r = syscall6(
+        SYS_MOUNT,
+        [
+            fstype.as_ptr() as usize,
+            target.as_ptr() as usize,
+            fstype.as_ptr() as usize,
+            0,
+            0,
+            0,
+        ],
+    );
+    if r == 0 {
+        note(b"[official-init] mounted tmpfs: ");
+        let len = target.iter().position(|&b| b == 0).unwrap_or(target.len());
+        sys_write(1, &target[..len]);
+        note(b"\n");
+    }
+}
+
 fn prepare_layout() {
     mkdir_p(b"/tmp/\0");
     mkdir_p(b"/var/tmp/\0");
     mkdir_p(b"/dev/shm/\0");
+    mount_tmpfs(b"/tmp\0");
+    mount_tmpfs(b"/var/tmp\0");
+    mount_tmpfs(b"/dev/shm\0");
     mkdir_p(b"/etc/\0");
     for (path, content) in [
         (&b"/etc/passwd\0"[..], ETC_PASSWD),
@@ -834,27 +859,38 @@ fn run_ltp(libc_dir: &[u8], libc_tag: &[u8], group_deadline: u64) {
                 if now_ms().saturating_sub(started_ms) >= case_timeout_ms {
                     timeout_killed = kill_session(pid as usize);
                     let _ = sys_kill(-pid, SIGKILL);
+                    let _ = sys_kill(-1, SIGKILL);
                     timed_out = true;
                     let reap_start = now_secs();
                     loop {
-                        let w = syscall6(
-                            SYS_WAIT4,
-                            [
-                                pid as usize,
-                                &mut status as *mut usize as usize,
-                                WNOHANG,
-                                0,
-                                0,
-                                0,
-                            ],
-                        );
-                        if w == pid || w < 0 {
+                        let mut reaped_any = false;
+                        loop {
+                            let w = syscall6(
+                                SYS_WAIT4,
+                                [
+                                    usize::MAX,
+                                    &mut status as *mut usize as usize,
+                                    WNOHANG,
+                                    0,
+                                    0,
+                                    0,
+                                ],
+                            );
+                            if w <= 0 {
+                                break;
+                            }
+                            reaped_any = true;
+                        }
+                        if sys_kill(-1, 0) < 0 {
                             break;
                         }
                         if now_secs().saturating_sub(reap_start) >= LTP_REAP_TIMEOUT_SECS {
                             break;
                         }
-                        let _ = sys_nanosleep_ms(20);
+                        let _ = sys_kill(-1, SIGKILL);
+                        if !reaped_any {
+                            let _ = sys_nanosleep_ms(10);
+                        }
                     }
                     break;
                 }
@@ -863,11 +899,29 @@ fn run_ltp(libc_dir: &[u8], libc_tag: &[u8], group_deadline: u64) {
                     poll_ms = (poll_ms * 2).min(20);
                 }
             }
-            // 无其他存活进程时免扫 /proc，避免每例开销；仍有存活进程时再精准清理本会话残余。
+            // 无其他存活进程时免扫 /proc；仍有残余进程时统一清杀并收割孤儿，避免污染后续用例。
             let left = if !timed_out && sys_kill(-1, 0) < 0 {
                 0
             } else {
-                kill_session(pid as usize)
+                let n = kill_session(pid as usize);
+                if sys_kill(-1, 0) == 0 {
+                    let _ = sys_kill(-1, SIGKILL);
+                    let reap_start = now_secs();
+                    while now_secs().saturating_sub(reap_start) < 2 {
+                        let mut s = 0usize;
+                        while syscall6(
+                            SYS_WAIT4,
+                            [usize::MAX, &mut s as *mut usize as usize, WNOHANG, 0, 0, 0],
+                        ) > 0
+                        {}
+                        if sys_kill(-1, 0) < 0 {
+                            break;
+                        }
+                        let _ = sys_kill(-1, SIGKILL);
+                        let _ = sys_nanosleep_ms(10);
+                    }
+                }
+                n
             };
             code = if timed_out {
                 137usize

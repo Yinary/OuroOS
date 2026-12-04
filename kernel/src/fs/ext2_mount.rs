@@ -7,9 +7,11 @@ use super::{
 };
 use crate::{drivers, sync::DebugMutex, syscall::Errno};
 use alloc::{string::String, vec::Vec};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 pub(super) const FIRST_HANDLE: u32 = super::vfs::EXT2_HANDLE_START;
 const END_HANDLE: u32 = super::vfs::EXT2_HANDLE_END;
+static MOUNT_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 static MOUNTS: DebugMutex<Mounts> = DebugMutex::new(
     "EXT2_MOUNTS",
@@ -204,12 +206,14 @@ pub(super) fn mount(
         nodes: Vec::new(),
     });
     mounts.next_dev = next_dev;
+    MOUNT_COUNT.fetch_add(1, Ordering::Release);
     Ok(())
 }
 
-/// 当前是否存在辅助 Ext2 挂载，供根卷快速查询判断路径归属。
+/// 当前是否存在辅助 Ext2 挂载，供根卷快速查询判断路径归属（无锁快路径）。
+#[inline]
 pub(super) fn has_mounts() -> bool {
-    !MOUNTS.lock().volumes.is_empty()
+    MOUNT_COUNT.load(Ordering::Acquire) != 0
 }
 
 /// 判断路径是否正好是 Ext2 挂载点。
@@ -284,6 +288,7 @@ pub(super) fn unmount(target: &str) -> Result<(), Errno> {
     require_idle(mount)?;
     mount.volume.sync().map_err(error)?;
     mounts.volumes.remove(index);
+    MOUNT_COUNT.fetch_sub(1, Ordering::Release);
     super::vfs::unregister_mount(target);
     Ok(())
 }
@@ -311,6 +316,7 @@ pub(super) fn shutdown() -> Result<(), Errno> {
         mount.volume.sync().map_err(error)?;
     }
     mounts.volumes.clear();
+    MOUNT_COUNT.store(0, Ordering::Release);
     Ok(())
 }
 
