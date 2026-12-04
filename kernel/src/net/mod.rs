@@ -2178,7 +2178,10 @@ pub fn setsockopt(id: SocketId, level: i32, optname: i32, optval: &[u8]) -> Resu
     let mut net = NET.lock();
     let entry = net.sockets.get_mut(&id).ok_or(Errno::BadF)?;
     if (level == IPPROTO_IP || level == IPPROTO_TCP) && !entry.is_inet() {
-        return Err(Errno::NoProtoOpt);
+        return Err(Errno::NotSupported);
+    }
+    if level == IPPROTO_TCP && entry.sock_type() != SockType::Stream {
+        return Err(Errno::NotSupported);
     }
     if level == inet::LEVEL {
         let bound = entry.local_addr().is_some();
@@ -2289,7 +2292,10 @@ pub fn getsockopt(id: SocketId, level: i32, optname: i32, buf: &mut [u8]) -> Res
         Ok(n)
     };
     if (level == IPPROTO_IP || level == IPPROTO_TCP) && !entry.is_inet() {
-        return Err(Errno::NoProtoOpt);
+        return Err(Errno::NotSupported);
+    }
+    if level == IPPROTO_TCP && entry.sock_type() != SockType::Stream {
+        return Err(Errno::NotSupported);
     }
     if level == inet::LEVEL {
         return write_i32(buf, entry.opts.inet.get(optname)?);
@@ -2403,7 +2409,8 @@ pub fn getsockopt(id: SocketId, level: i32, optname: i32, buf: &mut [u8]) -> Res
             buf[..n].copy_from_slice(&info[..n]);
             Ok(n)
         }
-        _ => Err(Errno::NoProtoOpt),
+        (SOL_SOCKET, _) | (IPPROTO_IP, _) | (IPPROTO_TCP, _) => Err(Errno::NoProtoOpt),
+        _ => Err(Errno::NotSupported),
     }
 }
 

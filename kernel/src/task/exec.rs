@@ -220,6 +220,11 @@ pub fn exec_at(
         let (space, fs, _) = lease.parts_mut();
         let path = crate::syscall::fs::user_string(&space, path_ptr)?;
         let mut argv = strings(&space, argv_ptr)?;
+        // Linux 5.18+（commit dcd46d897adb）：空 argv 时补入空串 argv[0]，保证 argc >= 1。
+        if argv.is_empty() {
+            argv.try_reserve(1).map_err(|_| Errno::NoMem)?;
+            argv.push(alloc::string::String::new());
+        }
         let envp = strings(&space, envp_ptr)?;
         let (mut image, resolved_exe) =
             context::open_executable_at(fs, dirfd, &path, flags, Some(&creds))?;

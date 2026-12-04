@@ -125,6 +125,7 @@ pub(crate) fn set_owner(
         vfs::BackendKind::Memfd => memfd::metadata(ino)?,
         _ => return Err(Errno::NotSupported),
     };
+    check_write_access(ino)?;
     if xattr::get_inode_flags(ino) & (xattr::FS_IMMUTABLE_FL | xattr::FS_APPEND_FL) != 0 {
         return Err(Errno::Perm);
     }
@@ -1760,6 +1761,7 @@ pub fn chmod_apply(
     ) {
         return Err(Errno::Invalid);
     }
+    check_write_access(ino)?;
     if xattr::get_inode_flags(ino) & (xattr::FS_IMMUTABLE_FL | xattr::FS_APPEND_FL) != 0 {
         return Err(Errno::Perm);
     }

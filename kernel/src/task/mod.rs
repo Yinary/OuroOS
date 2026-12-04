@@ -826,6 +826,26 @@ pub(super) fn check_orphaned_pgrp(reg: &mut Registry, pgid: Pid, sid: Pid) {
     }
 }
 
+/// 统计全系统存活进程中打开指定普通文件 inode 的去重 OFD 总数与可写 OFD 数（仅 `F_SETLEASE` 慢路径调用）。
+pub fn count_inode_opens(
+    target_ino: u32,
+    current_ctx: &crate::fs::context::Context,
+) -> (usize, usize) {
+    let mut seen = Vec::new();
+    let mut total = 0usize;
+    let mut writers = 0usize;
+    current_ctx.count_inode_opens_into(target_ino, &mut seen, &mut total, &mut writers);
+    let reg = REGISTRY.lock();
+    for rec in &reg.records {
+        if rec.exit.is_none() {
+            if let Some(fs) = rec.fs.as_ref() {
+                fs.count_inode_opens_into(target_ino, &mut seen, &mut total, &mut writers);
+            }
+        }
+    }
+    (total, writers)
+}
+
 /// 注册表本体。pid 0 保留（"无任务"标识）。
 pub(super) struct Registry {
     next_pid: Pid,

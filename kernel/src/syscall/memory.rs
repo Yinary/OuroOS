@@ -161,6 +161,9 @@ fn mmap_region(
             .reserve_region(start, n, f, AreaKind::Anonymous)
             .map_err(error)?,
     }
+    if prot & 3 == 2 {
+        space.set_write_only(start, n, true);
+    }
     Ok(start)
 }
 
@@ -195,7 +198,9 @@ pub(super) fn mprotect(
     if len == 0 {
         return Ok(0);
     }
-    space.protect(addr, pages(len)?, f).map_err(error)?;
+    let n = pages(len)?;
+    space.protect(addr, n, f).map_err(error)?;
+    space.set_write_only(addr, n, prot & 3 == 2);
     Ok(0)
 }
 

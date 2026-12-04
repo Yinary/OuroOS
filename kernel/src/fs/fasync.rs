@@ -23,10 +23,12 @@ pub const F_OWNER_PGRP: i32 = 2;
 
 pub const POLL_IN: i32 = 1;
 pub const POLL_OUT: i32 = 2;
+pub const POLL_MSG: i32 = 3;
 pub const POLL_HUP: i32 = 6;
 
 pub const BAND_IN: i64 = 0x41; // POLLIN | POLLRDNORM
 pub const BAND_OUT: i64 = 0x104; // POLLOUT | POLLWRNORM
+pub const BAND_MSG: i64 = 0x400; // POLLMSG
 pub const BAND_HUP: i64 = 0x10; // POLLHUP
 
 #[derive(Clone, Copy, Debug)]

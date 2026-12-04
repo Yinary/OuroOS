@@ -72,7 +72,7 @@ pub fn dispatch(
         sysnr::FALLOCATE => fallocate_call(ctx, a),
         sysnr::RENAMEAT | sysnr::RENAMEAT2 => renameat(nr, ctx, space, a, credentials),
         sysnr::GETCWD => {
-            let cwd = ctx.cwd()?;
+            let cwd = ctx.cwd_for_user()?;
             if a[1] < cwd.len() + 1 {
                 return Err(Errno::Range);
             }
@@ -94,6 +94,7 @@ pub fn dispatch(
             a[2],
             tid,
             tgid,
+            credentials,
         ),
         sysnr::FLOCK => flock_call(ctx, a[0] as u32 as usize, a[1] as u32, tgid),
         sysnr::STATFS | sysnr::FSTATFS => statfs(nr, ctx, space, a, credentials),
@@ -110,12 +111,10 @@ pub fn dispatch(
             match fs::query(&canonical, false) {
                 Ok(_) => Err(Errno::Exists),
                 Err(Errno::NoEntry) => {
-                    fs::create(
-                        p,
-                        &name,
-                        0x4000 | ctx.creation_mode(a[2]),
-                        (credentials.fsuid, credentials.fsgid),
-                    )?;
+                    let parent_meta = fs::metadata(p)?;
+                    let (perm, owner) =
+                        init_inode_owner(&parent_meta, ctx.creation_mode(a[2]), true, credentials);
+                    fs::create(p, &name, 0x4000 | perm, owner)?;
                     Ok(0)
                 }
                 Err(e) => Err(e),
@@ -198,7 +197,8 @@ pub fn dispatch(
             if a[1] & !(0x80000 | 0x800) != 0 {
                 return Err(Errno::Invalid);
             }
-            let (rfd, wfd) = ctx.pipe(a[1])?;
+            const CAP_SYS_RESOURCE: u32 = 24;
+            let (rfd, wfd) = ctx.pipe(a[1], credentials.has_cap(CAP_SYS_RESOURCE))?;
             let mut pair = [0; 8];
             pair[..4].copy_from_slice(&(rfd as u32).to_ne_bytes());
             pair[4..].copy_from_slice(&(wfd as u32).to_ne_bytes());
@@ -211,8 +211,19 @@ pub fn dispatch(
         }
         sysnr::GETDENTS64 => getdents64(ctx, space, a[0], a[1], a[2]),
         sysnr::CHDIR => {
-            let joined = ctx.join_raw((-100isize) as usize, &user_string(space, a[0])?)?;
-            let (resolved, info) = fs::resolve(&joined, true)?;
+            let input = user_string(space, a[0])?;
+            let (resolved, info) = if ctx.chroot_prefix()?.is_some() {
+                ctx.query_path_with_credentials(
+                    (-100isize) as usize,
+                    &input,
+                    false,
+                    true,
+                    credentials,
+                )?
+            } else {
+                let joined = ctx.join_raw((-100isize) as usize, &input)?;
+                fs::resolve(&joined, true)?
+            };
             if info.mode & 0xf000 != 0x4000 {
                 return Err(Errno::NotDir);
             }
@@ -221,6 +232,11 @@ pub fn dispatch(
         }
         sysnr::FCHDIR => {
             ctx.fchdir(a[0], credentials)?;
+            Ok(0)
+        }
+        sysnr::CHROOT => {
+            let path = user_string(space, a[0])?;
+            ctx.chroot(&path, credentials)?;
             Ok(0)
         }
         sysnr::OPENAT => {
@@ -640,7 +656,7 @@ fn openat_common(
         }
         return Err(Errno::NoDevice);
     }
-    let (ino, mode) = match entry.ok_or(Errno::NoDevice)? {
+    let (ino, mode, created) = match entry.ok_or(Errno::NoDevice)? {
         fs::ResolvedEntry::Existing(info) => {
             if !path_only {
                 const O_NOATIME: usize = 0x40000;
@@ -655,16 +671,22 @@ fn openat_common(
                     info.check_open_access(credentials, flags)?;
                 }
             }
-            (info.inode_handle(), info.mode)
+            (info.inode_handle(), info.mode, false)
         }
         fs::ResolvedEntry::Missing { parent } => {
+            let parent_meta = fs::metadata(parent)?;
             if !credentials.has_cap(crate::task::CAP_DAC_OVERRIDE) {
-                fs::metadata(parent)?.check_open_access(credentials, 1)?;
+                parent_meta.check_open_access(credentials, 1)?;
             }
             let name = path.rsplit('/').next().ok_or(Errno::NoEntry)?;
-            let mode = 0x8000 | ctx.creation_mode(open_mode);
-            let owner = (credentials.fsuid, credentials.fsgid);
-            (fs::create_regular(parent, name, mode, owner)?, mode)
+            let (perm, owner) = init_inode_owner(
+                &parent_meta,
+                ctx.creation_mode(open_mode),
+                false,
+                credentials,
+            );
+            let mode = 0x8000 | perm;
+            (fs::create_regular(parent, name, mode, owner)?, mode, true)
         }
     };
     if mode & 0xf000 == 0x4000 && (flags & 3 != 0 || create) {
@@ -690,7 +712,11 @@ fn openat_common(
     if matches!(mode & 0xf000, 0x6000 | 0xc000) && !path_only {
         return Err(Errno::NxIo);
     }
-    if flags & 0x200 != 0 && flags & 3 != 0 {
+    if !created && mode & 0xf000 == 0x8000 && !path_only && fs::locks::has_leases() {
+        let write_conflict = (flags & 3 != 0) || (flags & 0x200 != 0);
+        fs::locks::break_lease(ino, write_conflict, flags & 0x800 != 0)?;
+    }
+    if !created && flags & 0x200 != 0 && flags & 3 != 0 {
         fs::truncate(ino, 0)?;
     }
     ctx.open_inode(
@@ -1369,6 +1395,9 @@ fn truncate(
             return Err(Errno::FileTooBig);
         }
         let ino = info.inode_handle();
+        if fs::locks::has_leases() {
+            fs::locks::break_lease(ino, true, false)?;
+        }
         fs::truncate(ino, length as u64)?;
         if fs::inotify::has_dir_watches() {
             if let Ok(resolved) = ctx.path((-100isize) as usize, &path) {
@@ -1380,6 +1409,14 @@ fn truncate(
             return Err(Errno::FileTooBig);
         }
         let handle = ctx.get(a[0] as u32 as usize)?;
+        let lease_ino = if fs::locks::has_leases() {
+            handle.lock().inode().ok()
+        } else {
+            None
+        };
+        if let Some(ino) = lease_ino {
+            fs::locks::break_lease(ino, true, false)?;
+        }
         let f = handle.lock();
         f.truncate(length as u64)?;
         if fs::inotify::has_dir_watches() {
@@ -1859,7 +1896,34 @@ fn flock_call(ctx: &Context, fd: usize, operation: u32, tgid: u32) -> Result<usi
     Ok(0)
 }
 
-/// Linux fcntl：基础 FD 控制、管道容量与 POSIX/OFD 字节区间记录锁。
+/// Linux `inode_init_owner`：父目录带 `S_ISGID (0o2000)` 时继承属组；
+/// 目录继承 `S_ISGID`，非目录在调用者既无 `CAP_FSETID` 又不属于该组时剥离 `S_ISGID`。
+fn init_inode_owner(
+    parent_meta: &fs::Metadata,
+    requested_mode: u16,
+    is_dir: bool,
+    credentials: &Credentials,
+) -> (u16, (u32, u32)) {
+    const CAP_FSETID: u32 = 4;
+    let mut perm = requested_mode & 0o7777;
+    let gid = if parent_meta.mode & 0o2000 != 0 {
+        if is_dir {
+            perm |= 0o2000;
+        } else if !credentials.has_cap(CAP_FSETID)
+            && parent_meta.gid != credentials.fsgid
+            && !credentials.groups.contains(&parent_meta.gid)
+        {
+            perm &= !0o2000;
+        }
+        parent_meta.gid
+    } else {
+        credentials.fsgid
+    };
+    (perm, (credentials.fsuid, gid))
+}
+
+/// Linux fcntl：基础 FD 控制、管道容量、文件租约与 POSIX/OFD 字节区间记录锁。
+#[allow(clippy::too_many_arguments)]
 fn fcntl(
     ctx: &mut Context,
     space: &UserAddressSpace,
@@ -1868,6 +1932,7 @@ fn fcntl(
     argument: usize,
     tid: u32,
     tgid: u32,
+    credentials: &Credentials,
 ) -> Result<usize, Errno> {
     const F_GETLK: u32 = 5;
     const F_SETLK: u32 = 6;
@@ -1983,7 +2048,74 @@ fn fcntl(
             }
             Ok(usize::from(fs::fasync::get_sig(f.ofd_id())))
         }
-        1031 => handle.lock().set_pipe_size(argument as u32 as usize),
+        fs::locks::F_SETLEASE => {
+            const CAP_LEASE: u32 = 28;
+            let lease_type = argument as i32;
+            if !matches!(
+                lease_type,
+                fs::locks::F_RDLCK | fs::locks::F_WRLCK | fs::locks::F_UNLCK
+            ) {
+                return Err(Errno::Invalid);
+            }
+            let (ino, ofd_id, flags, is_reg) = {
+                let f = handle.lock();
+                let flags = f.status_flags();
+                if flags & 0x200000 != 0 {
+                    return Err(Errno::BadF);
+                }
+                let is_reg = f.is_regular_file()?;
+                let ino = if is_reg { f.inode()? } else { 0 };
+                (ino, f.ofd_id(), flags, is_reg)
+            };
+            if !is_reg {
+                return Err(Errno::Invalid);
+            }
+            let meta = fs::metadata(ino)?;
+            if credentials.fsuid != meta.uid && !credentials.has_cap(CAP_LEASE) {
+                return Err(Errno::Access);
+            }
+            let (total_opens, writer_opens) = if lease_type == fs::locks::F_UNLCK {
+                (0, 0)
+            } else {
+                let (t, mut w) = crate::task::count_inode_opens(ino, ctx);
+                if flags & 3 != 0 && w == 0 {
+                    w = 1;
+                }
+                (t.max(1), w)
+            };
+            fs::locks::set_lease(
+                ino,
+                ofd_id,
+                tgid,
+                fd as i32,
+                lease_type,
+                total_opens,
+                writer_opens,
+            )?;
+            Ok(0)
+        }
+        fs::locks::F_GETLEASE => {
+            let (ino, ofd_id, is_reg) = {
+                let f = handle.lock();
+                if f.status_flags() & 0x200000 != 0 {
+                    return Err(Errno::BadF);
+                }
+                let is_reg = f.is_regular_file()?;
+                let ino = if is_reg { f.inode()? } else { 0 };
+                (ino, f.ofd_id(), is_reg)
+            };
+            if !is_reg {
+                return Ok(fs::locks::F_UNLCK as usize);
+            }
+            Ok(fs::locks::get_lease(ino, ofd_id) as usize)
+        }
+        1031 => {
+            const CAP_SYS_RESOURCE: u32 = 24;
+            handle.lock().set_pipe_size(
+                argument as u32 as usize,
+                credentials.has_cap(CAP_SYS_RESOURCE),
+            )
+        }
         1032 => handle.lock().pipe_size(),
         1033 => {
             // F_ADD_SEALS：仅 memfd 支持，要求可写 FD 且未施加 F_SEAL_SEAL。

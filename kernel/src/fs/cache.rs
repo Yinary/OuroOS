@@ -28,6 +28,8 @@ struct CacheState {
     inode_sizes: BTreeMap<u32, usize>,
     /// 存在未刷盘 Ext4 延迟写回脏页的 inode 最新长度，供 `stat`/`metadata`/`writeback` 读取真实 EOF。
     dirty_ext4_sizes: BTreeMap<u32, usize>,
+    /// 存在未刷盘 Ext4 延迟写回脏页的 inode 最新修改时间戳（确保 `stat` 立即可见写后 `mtime`/`ctime`）。
+    dirty_ext4_mtimes: BTreeMap<u32, super::metadata::Timestamp>,
     /// 可复用整页 I/O 缓冲（懒分配一次），将整页装载与写回合并为单次后端调用。
     io_buf: Vec<u8>,
     /// 可复用整页比对缓冲（懒分配一次），供 `MAP_SHARED` 写回前整页差分使用。
@@ -41,6 +43,7 @@ impl CacheState {
             clean_queue: VecDeque::new(),
             inode_sizes: BTreeMap::new(),
             dirty_ext4_sizes: BTreeMap::new(),
+            dirty_ext4_mtimes: BTreeMap::new(),
             io_buf: Vec::new(),
             cmp_buf: Vec::new(),
         }
@@ -189,6 +192,17 @@ pub(super) fn dirty_ext4_size(ino: u32) -> Option<usize> {
         return None;
     }
     PAGES.lock().dirty_ext4_sizes.get(&ino).copied()
+}
+
+/// 查询存在未刷盘 Ext4 延迟写回数据时该 inode 的最新长度与修改时间戳。
+pub(super) fn dirty_ext4_meta(ino: u32) -> Option<(usize, Option<super::metadata::Timestamp>)> {
+    if !has_dirty_ext4() {
+        return None;
+    }
+    let state = PAGES.lock();
+    let sz = *state.dirty_ext4_sizes.get(&ino)?;
+    let ts = state.dirty_ext4_mtimes.get(&ino).copied();
+    Some((sz, ts))
 }
 
 /// 是否有存活共享映射页或待写回脏页；调用方保证单核非抢占的检查与截断顺序。
@@ -535,6 +549,7 @@ pub(crate) fn invalidate_inode(ino: u32) {
         }
         state.inode_sizes.remove(&ino);
         state.dirty_ext4_sizes.remove(&ino);
+        state.dirty_ext4_mtimes.remove(&ino);
         if cleared_dirty > 0 {
             let _ = DIRTY_WRITE_PAGES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 Some(cur.saturating_sub(cleared_dirty))
@@ -661,6 +676,7 @@ pub(crate) fn sync_span(ino: u32, offset: usize, length: usize) -> Result<(), Er
         .any(|(_, p)| p.is_valid() && p.is_dirty())
     {
         state.dirty_ext4_sizes.remove(&ino);
+        state.dirty_ext4_mtimes.remove(&ino);
     }
     state.sync_entries_count();
     res
@@ -707,6 +723,7 @@ pub(super) fn sync_inode(ino: u32) -> Result<(), Errno> {
     }
     if res.is_ok() {
         state.dirty_ext4_sizes.remove(&ino);
+        state.dirty_ext4_mtimes.remove(&ino);
     }
     state.sync_entries_count();
     res
@@ -773,11 +790,15 @@ pub(crate) fn flush(ino: Option<u32>) -> Result<(), Errno> {
         Some(id) => {
             if !failed_inos.contains(&id) {
                 state.dirty_ext4_sizes.remove(&id);
+                state.dirty_ext4_mtimes.remove(&id);
             }
         }
         None => {
             state
                 .dirty_ext4_sizes
+                .retain(|id, _| failed_inos.contains(id));
+            state
+                .dirty_ext4_mtimes
                 .retain(|id, _| failed_inos.contains(id));
             if failed_inos.is_empty() {
                 DIRTY_WRITE_PAGES.store(0, Ordering::Release);
@@ -833,6 +854,7 @@ fn flush_dirty_ext4_for_pressure() -> Result<(), Errno> {
         }
         if !failed_inos.contains(&ino) {
             state.dirty_ext4_sizes.remove(&ino);
+            state.dirty_ext4_mtimes.remove(&ino);
         }
     }
     CacheState::restore_page_buf(&mut state.io_buf, io_buf);
@@ -1144,6 +1166,14 @@ pub(super) fn write_ext4_cached(
     let new_size = old_size.max(end);
     state.inode_sizes.insert(ino, new_size);
     state.dirty_ext4_sizes.insert(ino, new_size);
+    let now = crate::time::realtime();
+    state.dirty_ext4_mtimes.insert(
+        ino,
+        super::metadata::Timestamp {
+            sec: now.as_secs() as i64,
+            nsec: now.subsec_nanos(),
+        },
+    );
     state.sync_entries_count();
     Ok((done, old_size))
 }

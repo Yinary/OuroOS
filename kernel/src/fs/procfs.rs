@@ -377,13 +377,18 @@ pub(crate) fn format_maps(
     out.try_reserve(areas.len().saturating_mul(64))
         .map_err(|_| Errno::NoMem)?;
     for area in areas {
-        let r = if area.flags.contains(F::R) { 'r' } else { '-' };
+        let r = if area.flags.contains(F::R) && !area.write_only {
+            'r'
+        } else {
+            '-'
+        };
         let w = if area.flags.contains(F::W) { 'w' } else { '-' };
         let x = if area.flags.contains(F::X) { 'x' } else { '-' };
         let s = if matches!(
             area.kind,
             crate::mm::address_space::AreaKind::SharedAnonymous
-        ) {
+        ) || area.is_shared_file()
+        {
             's'
         } else {
             'p'

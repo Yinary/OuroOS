@@ -3,8 +3,36 @@
 #![deny(unsafe_code)]
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+use core::time::Duration;
 
 use crate::{sync::DebugMutex, syscall::Errno};
+
+pub(crate) const F_SETLEASE: u32 = 1024;
+pub(crate) const F_GETLEASE: u32 = 1025;
+pub(crate) const F_RDLCK: i32 = 0;
+pub(crate) const F_WRLCK: i32 = 1;
+pub(crate) const F_UNLCK: i32 = 2;
+/// 文件租约破约等待的定向唤醒键（高位标签 `1 << 62`，不与管道/网络/pidfd 冲突）。
+pub(crate) const LEASE_WAKE_ID: u64 = (1u64 << 62) | 1;
+
+static HAS_LEASES: AtomicBool = AtomicBool::new(false);
+
+/// 当前系统是否存在任何活跃文件租约（无锁快路径，常态单次原子加载即返回 false）。
+#[inline]
+pub(crate) fn has_leases() -> bool {
+    HAS_LEASES.load(Ordering::Relaxed)
+}
+
+struct FileLease {
+    ino: u32,
+    ofd_id: u64,
+    owner_tgid: u32,
+    fd_hint: i32,
+    exclusive: bool,
+    breaking_deadline_ns: Option<u64>,
+    break_to_read: bool,
+}
 
 /// 字节区间锁的归属者：POSIX 锁归属线程组（tgid），OFD 锁归属打开文件描述（ofd_id）。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,6 +80,7 @@ struct LockTable {
     flocks: Vec<FlockEntry>,
     records: Vec<RecordLock>,
     waiters: Vec<RecordWaiter>,
+    leases: Vec<FileLease>,
 }
 
 impl LockTable {
@@ -60,6 +89,7 @@ impl LockTable {
             flocks: Vec::new(),
             records: Vec::new(),
             waiters: Vec::new(),
+            leases: Vec::new(),
         }
     }
 
@@ -426,18 +456,294 @@ pub(crate) fn clear_waiter(tid: u32) {
     tbl.waiters.retain(|w| w.tid != tid);
 }
 
-/// 关闭打开文件描述的最后引用时，释放该 OFD 持有的全部 flock 与 OFD 记录锁。
+/// 关闭打开文件描述的最后引用时，释放该 OFD 持有的全部 flock、OFD 记录锁与文件租约。
 pub(crate) fn release_ofd(ofd_id: u64) {
     let mut tbl = LOCKS.lock();
     let f_before = tbl.flocks.len();
     let r_before = tbl.records.len();
+    let l_before = tbl.leases.len();
     tbl.flocks.retain(|e| e.ofd_id != ofd_id);
     tbl.records.retain(|l| l.owner != LockOwner::Ofd(ofd_id));
+    tbl.leases.retain(|l| l.ofd_id != ofd_id);
     let removed = tbl.flocks.len() != f_before || tbl.records.len() != r_before;
+    let lease_removed = tbl.leases.len() != l_before;
+    if lease_removed {
+        HAS_LEASES.store(!tbl.leases.is_empty(), Ordering::Release);
+    }
     drop(tbl);
     if removed {
         wake_waiters();
     }
+    if lease_removed {
+        crate::task::sched::request_pipe_id_wake(LEASE_WAKE_ID);
+    }
+}
+
+/// 查询当前打开文件描述持有的文件租约类型（`F_GETLEASE`）；正在破约时返回目标降级类型。
+pub(crate) fn get_lease(ino: u32, ofd_id: u64) -> i32 {
+    if !has_leases() {
+        return F_UNLCK;
+    }
+    let tbl = LOCKS.lock();
+    match tbl
+        .leases
+        .iter()
+        .find(|l| l.ino == ino && l.ofd_id == ofd_id)
+    {
+        None => F_UNLCK,
+        Some(l) if l.breaking_deadline_ns.is_some() => {
+            if l.break_to_read {
+                F_RDLCK
+            } else {
+                F_UNLCK
+            }
+        }
+        Some(l) => {
+            if l.exclusive {
+                F_WRLCK
+            } else {
+                F_RDLCK
+            }
+        }
+    }
+}
+
+/// 设置、降级或释放文件租约（`F_SETLEASE`）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn set_lease(
+    ino: u32,
+    ofd_id: u64,
+    owner_tgid: u32,
+    fd_hint: i32,
+    arg: i32,
+    total_opens: usize,
+    writer_opens: usize,
+) -> Result<(), Errno> {
+    match arg {
+        F_UNLCK => {
+            if !has_leases() {
+                return Ok(());
+            }
+            let mut tbl = LOCKS.lock();
+            let before = tbl.leases.len();
+            tbl.leases.retain(|l| !(l.ino == ino && l.ofd_id == ofd_id));
+            let removed = tbl.leases.len() != before;
+            HAS_LEASES.store(!tbl.leases.is_empty(), Ordering::Release);
+            drop(tbl);
+            if removed {
+                crate::task::sched::request_pipe_id_wake(LEASE_WAKE_ID);
+            }
+            Ok(())
+        }
+        F_RDLCK => {
+            if writer_opens > 0 {
+                return Err(Errno::Again);
+            }
+            let mut tbl = LOCKS.lock();
+            if tbl
+                .leases
+                .iter()
+                .any(|l| l.ino == ino && l.ofd_id != ofd_id && l.exclusive)
+            {
+                return Err(Errno::Again);
+            }
+            let mut wake = false;
+            if let Some(existing) = tbl
+                .leases
+                .iter_mut()
+                .find(|l| l.ino == ino && l.ofd_id == ofd_id)
+            {
+                if existing.breaking_deadline_ns.is_some() && !existing.break_to_read {
+                    return Err(Errno::Again);
+                }
+                if existing.exclusive {
+                    existing.exclusive = false;
+                    if existing.breaking_deadline_ns.is_some() && existing.break_to_read {
+                        existing.breaking_deadline_ns = None;
+                        existing.break_to_read = false;
+                    }
+                    wake = true;
+                }
+            } else {
+                tbl.leases.try_reserve(1).map_err(|_| Errno::NoMem)?;
+                tbl.leases.push(FileLease {
+                    ino,
+                    ofd_id,
+                    owner_tgid,
+                    fd_hint,
+                    exclusive: false,
+                    breaking_deadline_ns: None,
+                    break_to_read: false,
+                });
+                HAS_LEASES.store(true, Ordering::Release);
+            }
+            drop(tbl);
+            if wake {
+                crate::task::sched::request_pipe_id_wake(LEASE_WAKE_ID);
+            }
+            Ok(())
+        }
+        F_WRLCK => {
+            if total_opens > 1 {
+                return Err(Errno::Again);
+            }
+            let mut tbl = LOCKS.lock();
+            if tbl
+                .leases
+                .iter()
+                .any(|l| l.ino == ino && l.ofd_id != ofd_id)
+            {
+                return Err(Errno::Again);
+            }
+            if let Some(existing) = tbl
+                .leases
+                .iter_mut()
+                .find(|l| l.ino == ino && l.ofd_id == ofd_id)
+            {
+                existing.exclusive = true;
+            } else {
+                tbl.leases.try_reserve(1).map_err(|_| Errno::NoMem)?;
+                tbl.leases.push(FileLease {
+                    ino,
+                    ofd_id,
+                    owner_tgid,
+                    fd_hint,
+                    exclusive: true,
+                    breaking_deadline_ns: None,
+                    break_to_read: false,
+                });
+                HAS_LEASES.store(true, Ordering::Release);
+            }
+            Ok(())
+        }
+        _ => Err(Errno::Invalid),
+    }
+}
+
+/// 打开或截断普通文件前的租约冲突破约检查：
+/// 无活跃租约时单次原子 load 立即返回 `Ok(())`；冲突时向租约持有者发送 `SIGIO`（或 `F_SETSIG`），
+/// `O_NONBLOCK` 返回 `EAGAIN`，阻塞调用返回 `WouldBlock` 并在持有者解锁或 `lease-break-time` 到期后放行。
+pub(crate) fn break_lease(ino: u32, write_conflict: bool, nonblock: bool) -> Result<(), Errno> {
+    if !has_leases() {
+        return Ok(());
+    }
+    let now_ns = crate::time::monotonic().as_nanos().min(u64::MAX as u128) as u64;
+    let grace_ns =
+        (super::procfs::GeneralSysctl::LeaseBreakTime.read() as u64).saturating_mul(1_000_000_000);
+    let mut notify_list = [(0u32, 0u64, -1i32); 16];
+    let mut notify_len = 0usize;
+    let mut expired_any = false;
+    let still_blocked = {
+        let mut tbl = LOCKS.lock();
+        // 先收敛已超过 lease-break-time 的破约租约。
+        let mut i = 0;
+        while i < tbl.leases.len() {
+            let expired = tbl.leases[i]
+                .breaking_deadline_ns
+                .is_some_and(|dl| now_ns >= dl);
+            if expired {
+                expired_any = true;
+                if tbl.leases[i].break_to_read && tbl.leases[i].exclusive {
+                    tbl.leases[i].exclusive = false;
+                    tbl.leases[i].breaking_deadline_ns = None;
+                    tbl.leases[i].break_to_read = false;
+                    i += 1;
+                } else {
+                    tbl.leases.swap_remove(i);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        // 对冲突租约启动破约计时并登记通知目标；若 grace_ns == 0 则立即强破。
+        let mut j = 0;
+        while j < tbl.leases.len() {
+            let conflict = tbl.leases[j].ino == ino && (write_conflict || tbl.leases[j].exclusive);
+            if !conflict {
+                j += 1;
+                continue;
+            }
+            if grace_ns == 0 {
+                expired_any = true;
+                if !write_conflict && tbl.leases[j].exclusive {
+                    tbl.leases[j].exclusive = false;
+                    tbl.leases[j].breaking_deadline_ns = None;
+                    tbl.leases[j].break_to_read = false;
+                    j += 1;
+                } else {
+                    tbl.leases.swap_remove(j);
+                }
+                continue;
+            }
+            let need_signal = if tbl.leases[j].breaking_deadline_ns.is_none() {
+                tbl.leases[j].breaking_deadline_ns = Some(now_ns.saturating_add(grace_ns));
+                tbl.leases[j].break_to_read = !write_conflict;
+                true
+            } else if write_conflict && tbl.leases[j].break_to_read {
+                tbl.leases[j].break_to_read = false;
+                true
+            } else {
+                false
+            };
+            if need_signal && notify_len < notify_list.len() {
+                notify_list[notify_len] = (
+                    tbl.leases[j].owner_tgid,
+                    tbl.leases[j].ofd_id,
+                    tbl.leases[j].fd_hint,
+                );
+                notify_len += 1;
+            }
+            j += 1;
+        }
+        let blocked = tbl
+            .leases
+            .iter()
+            .any(|l| l.ino == ino && (write_conflict || l.exclusive));
+        HAS_LEASES.store(!tbl.leases.is_empty(), Ordering::Release);
+        blocked
+    };
+    if expired_any {
+        crate::task::sched::request_pipe_id_wake(LEASE_WAKE_ID);
+    }
+    for &(owner_tgid, ofd_id, fd_hint) in &notify_list[..notify_len] {
+        let sig = super::fasync::get_sig(ofd_id);
+        let (owner_type, owner_pid) = super::fasync::get_owner(ofd_id);
+        let (ot, op) = if owner_pid > 0 {
+            (owner_type, owner_pid)
+        } else {
+            (super::fasync::F_OWNER_PID, owner_tgid as i32)
+        };
+        crate::task::send_async_io_signal(
+            ot,
+            op,
+            sig,
+            super::fasync::POLL_MSG,
+            super::fasync::BAND_MSG,
+            fd_hint,
+        );
+    }
+    if still_blocked {
+        if nonblock {
+            Err(Errno::Again)
+        } else {
+            Err(Errno::WouldBlock)
+        }
+    } else {
+        Ok(())
+    }
+}
+
+/// 返回当前所有处于破约中的租约最早到期单调时刻，供挂起等待者设置定时唤醒。
+pub(crate) fn next_lease_deadline() -> Option<Duration> {
+    if !has_leases() {
+        return None;
+    }
+    let tbl = LOCKS.lock();
+    tbl.leases
+        .iter()
+        .filter_map(|l| l.breaking_deadline_ns)
+        .min()
+        .map(Duration::from_nanos)
 }
 
 /// POSIX fcntl(2) 语义：进程关闭指向某文件的任意 FD 时，释放该进程在该文件上的全部 POSIX 记录锁。

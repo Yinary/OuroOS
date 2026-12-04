@@ -81,6 +81,14 @@ pub struct VmArea {
     shared_file: bool,
     no_fork: bool,
     wipe_on_fork: bool,
+    /// 是否请求仅写（PROT_WRITE 且不含 PROT_READ）；硬件页表因 Sv39 限制仍置 R，但 /proc/self/maps 按请求呈现。
+    pub write_only: bool,
+}
+impl VmArea {
+    /// 判断该 VMA 是否为共享文件映射（供 /proc/self/maps 区分 `s`/`p`）。
+    pub fn is_shared_file(&self) -> bool {
+        self.shared_file
+    }
 }
 /// 区域页的后备；未调入的文件页没有物理地址。
 pub(crate) enum Backing {
@@ -505,6 +513,7 @@ impl UserAddressSpace {
             shared_file: false,
             no_fork: false,
             wipe_on_fork: false,
+            write_only: false,
         });
         self.coalesce_areas_only();
         Ok(())
@@ -545,6 +554,7 @@ impl UserAddressSpace {
             shared_file: false,
             no_fork: false,
             wipe_on_fork: false,
+            write_only: false,
         });
         let drop_range = self.page_range(start, end);
         let mut dropped_rss = 0usize;
@@ -1087,6 +1097,7 @@ impl UserAddressSpace {
             shared_file: false,
             no_fork: false,
             wipe_on_fork: false,
+            write_only: false,
         });
         reserve(&mut self.pages, count)?;
         let mut fresh: Vec<Page> = Vec::new();
@@ -1872,6 +1883,7 @@ impl UserAddressSpace {
             shared_file,
             no_fork: false,
             wipe_on_fork: false,
+            write_only: false,
         });
         reserve(&mut self.pages, frames.len())?;
         let mut fresh = Vec::new();
@@ -2035,6 +2047,7 @@ impl UserAddressSpace {
             shared_file: false,
             no_fork: false,
             wipe_on_fork: false,
+            write_only: false,
         });
         self.coalesce_areas_only();
         Ok(())
@@ -2182,6 +2195,21 @@ impl UserAddressSpace {
         self.coalesce_areas_only();
         Ok(())
     }
+    /// 更新 `[start, start + count * PAGE_SIZE)` 区间内 VMA 的 `write_only` 标记（供 /proc/self/maps 精确反映 PROT_WRITE）。
+    pub fn set_write_only(&mut self, start: usize, count: usize, write_only: bool) {
+        let Some(len) = count.checked_mul(PAGE_SIZE) else {
+            return;
+        };
+        let Some(end) = start.checked_add(len) else {
+            return;
+        };
+        for a in &mut self.areas {
+            if a.start >= start && a.end <= end {
+                a.write_only = write_only;
+            }
+        }
+        self.coalesce_areas_only();
+    }
     fn same_backing_at(&self, boundary: usize) -> bool {
         let (Some(left), Some(right)) =
             (self.page_at(boundary - PAGE_SIZE), self.page_at(boundary))
@@ -2209,6 +2237,8 @@ impl UserAddressSpace {
                 && a.wipe_on_fork == b.wipe_on_fork
                 && a.locked == b.locked
                 && a.onfault == b.onfault
+                && a.write_only == b.write_only
+                && a.shared_file == b.shared_file
                 && (!matches!(a.kind, AreaKind::File | AreaKind::SharedAnonymous)
                     || self.same_backing_at(b.start))
             {

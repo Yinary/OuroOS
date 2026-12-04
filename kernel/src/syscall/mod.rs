@@ -200,6 +200,7 @@ pub mod sysnr {
     pub const NAME_TO_HANDLE_AT: usize = 264;
     pub const OPEN_BY_HANDLE_AT: usize = 265;
     pub const FACCESSAT: usize = 48;
+    pub const CHROOT: usize = 51;
     pub const FCHMODAT: usize = 53;
     pub const FCHOWNAT: usize = 54;
     pub const FCHOWN: usize = 55;
@@ -535,6 +536,7 @@ pub fn needs_unlocked_io(nr: usize) -> bool {
             | sysnr::FALLOCATE
             | sysnr::CHDIR
             | sysnr::FCHDIR
+            | sysnr::CHROOT
             | sysnr::OPENAT
             | sysnr::OPENAT2
             | sysnr::MEMFD_CREATE
@@ -760,9 +762,18 @@ pub fn dispatch_unlocked(
                 pipe_write_done,
                 &mut sigpipe,
             );
-            // pipe/FIFO/eventfd/timerfd/套接字/文件锁无数据或锁冲突且阻塞：等待唤醒。
+            // pipe/FIFO/eventfd/timerfd/套接字/文件锁/租约无数据或冲突且阻塞：等待唤醒。
             if ret == Err(Errno::WouldBlock) {
-                let reason = if matches!(nr, sysnr::FCNTL | sysnr::FLOCK | sysnr::OPENAT) {
+                let reason = if matches!(
+                    nr,
+                    sysnr::OPENAT | sysnr::OPENAT2 | sysnr::TRUNCATE | sysnr::FTRUNCATE
+                ) && crate::fs::locks::has_leases()
+                {
+                    WaitReason::Poll {
+                        watch: crate::task::PollWatch::single(crate::fs::locks::LEASE_WAKE_ID),
+                        deadline: crate::fs::locks::next_lease_deadline(),
+                    }
+                } else if matches!(nr, sysnr::FCNTL | sysnr::FLOCK | sysnr::OPENAT) {
                     WaitReason::Pipe
                 } else if nr == sysnr::SPLICE || nr == sysnr::TEE {
                     let out_fd = if nr == sysnr::SPLICE {

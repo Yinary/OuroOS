@@ -174,10 +174,14 @@ pub(super) fn metadata(ino: u32) -> Result<Metadata, Errno> {
         vfs::BackendKind::Fat => fat::metadata(ino),
         vfs::BackendKind::Ext4 => {
             let mut m = ext4::metadata(ino)?;
-            if let Some(dirty_len) = super::cache::dirty_ext4_size(ino) {
+            if let Some((dirty_len, dirty_ts)) = super::cache::dirty_ext4_meta(ino) {
                 if (dirty_len as u64) > m.size {
                     m.size = dirty_len as u64;
                     m.blocks = m.size.div_ceil(512);
+                }
+                if let Some(ts) = dirty_ts {
+                    m.mtime = Some(ts);
+                    m.ctime = Some(ts);
                 }
             }
             Ok(m)
@@ -309,6 +313,55 @@ pub(super) fn resolve_with_identity(
     }
 }
 
+/// 按调用者凭证与指定根目录解析路径（支持 chroot）；allow_create 允许末项不存在。
+pub(super) fn resolve_entry_with_root(
+    root: &str,
+    base: &str,
+    path: &str,
+    follow: bool,
+    allow_create: bool,
+    credentials: Option<&crate::task::Credentials>,
+) -> Result<(String, ResolvedEntry), Errno> {
+    let identity = credentials.and_then(|creds| {
+        if creds.has_cap(crate::task::CAP_DAC_OVERRIDE)
+            || creds.has_cap(crate::task::CAP_DAC_READ_SEARCH)
+        {
+            None
+        } else {
+            Some(AccessIdentity::filesystem(creds))
+        }
+    });
+    resolve_entry_from_root(root, base, path, follow, allow_create, identity)
+}
+
+/// 从给定根目录与基准目录解析路径（支持 chroot），按调用者凭证检查沿途目录搜索权限。
+pub(super) fn resolve_with_root(
+    root: &str,
+    base: &str,
+    path: &str,
+    follow: bool,
+    credentials: &crate::task::Credentials,
+) -> Result<(String, Metadata), Errno> {
+    match resolve_entry_with_root(root, base, path, follow, false, Some(credentials))? {
+        (path, ResolvedEntry::Existing(info)) => Ok((path, info)),
+        (_, ResolvedEntry::Missing { .. }) => Err(Errno::NoEntry),
+    }
+}
+
+/// 按指定根目录与访问身份解析路径（支持 chroot 下的 faccessat）。
+pub(super) fn resolve_with_root_identity(
+    root: &str,
+    base: &str,
+    path: &str,
+    follow: bool,
+    identity: AccessIdentity<'_>,
+) -> Result<(String, Metadata), Errno> {
+    match resolve_entry_from_root(root, base, path, follow, false, Some(identity))? {
+        (path, ResolvedEntry::Existing(info)) => Ok((path, info)),
+        (_, ResolvedEntry::Missing { .. }) => Err(Errno::NoEntry),
+    }
+}
+
 fn resolve_entry_from(
     base: &str,
     path: &str,
@@ -316,7 +369,19 @@ fn resolve_entry_from(
     allow_create: bool,
     identity: Option<AccessIdentity<'_>>,
 ) -> Result<(String, ResolvedEntry), Errno> {
-    if identity.is_none()
+    resolve_entry_from_root("/", base, path, follow, allow_create, identity)
+}
+
+fn resolve_entry_from_root(
+    root: &str,
+    base: &str,
+    path: &str,
+    follow: bool,
+    allow_create: bool,
+    identity: Option<AccessIdentity<'_>>,
+) -> Result<(String, ResolvedEntry), Errno> {
+    if root == "/"
+        && identity.is_none()
         && path.starts_with('/')
         && path.len() < 4096
         && is_clean_ext4_path(path)
@@ -328,7 +393,7 @@ fn resolve_entry_from(
         }
     }
     let mut pending = string(path)?;
-    let mut current = string(if path.starts_with('/') { "/" } else { base })?;
+    let mut current = string(if path.starts_with('/') { root } else { base })?;
     let mut info = metadata(lookup(&current)?)?;
     let mut cursor = 0;
     let mut links = 0;
@@ -351,8 +416,10 @@ fn resolve_entry_from(
         match name {
             "." => {}
             ".." => {
-                current.truncate(current.rfind('/').unwrap_or(0).max(1));
-                info = metadata(lookup(&current)?)?;
+                if current != root {
+                    current.truncate(current.rfind('/').unwrap_or(0).max(1));
+                    info = metadata(lookup(&current)?)?;
+                }
             }
             _ => {
                 if name.len() > 255 {
@@ -406,8 +473,8 @@ fn resolve_entry_from(
                     target.try_reserve(suffix.len()).map_err(|_| Errno::NoMem)?;
                     target.push_str(suffix);
                     if target.starts_with('/') {
-                        current.truncate(1);
-                        info = metadata(lookup("/")?)?;
+                        current = string(root)?;
+                        info = metadata(lookup(root)?)?;
                     }
                     pending = target;
                     cursor = 0;
@@ -419,7 +486,8 @@ fn resolve_entry_from(
         }
         cursor = next;
     }
-    if identity.is_none()
+    if root == "/"
+        && identity.is_none()
         && !saw_symlink
         && info.mode & 0xf000 != 0xa000
         && is_clean_ext4_path(&current)

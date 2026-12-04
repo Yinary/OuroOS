@@ -22,6 +22,8 @@ const FD_HARD_MAX: usize = 65536;
 const OPEN_CREATION_FLAGS: usize = 0x40 | 0x80 | 0x100 | 0x200 | 0x80000;
 
 static DIRECTORIES: Mutex<Vec<Weak<DirectoryPath>>> = Mutex::new(Vec::new());
+/// 是否有进程调用过 chroot(2)；常态为 false，所有路径热路径单次原子加载即跳过根目录前缀检查。
+static HAS_CHROOT: AtomicBool = AtomicBool::new(false);
 
 struct DirectoryPath {
     path: Mutex<String>,
@@ -390,9 +392,10 @@ struct Descriptor {
     cloexec: bool,
 }
 
-/// 进程文件系统属性（cwd 与 umask），经 `Arc<Mutex<_>>` 支持 `CLONE_FS` 跨进程共享。
+/// 进程文件系统属性（cwd、root 与 umask），经 `Arc<Mutex<_>>` 支持 `CLONE_FS` 跨进程共享。
 struct FsAttrs {
     cwd: Arc<DirectoryPath>,
+    root: Arc<DirectoryPath>,
     umask: u16,
 }
 
@@ -436,6 +439,7 @@ impl Context {
         Ok(Self {
             fs_attrs: crate::fs::try_arc(Mutex::new(FsAttrs {
                 cwd: directory_path(string("/")?, None)?,
+                root: directory_path(string("/")?, None)?,
                 umask: 0o022,
             }))?,
             fds: crate::fs::try_arc(Mutex::new(fds))?,
@@ -465,6 +469,7 @@ impl Context {
             let guard = self.fs_attrs.lock();
             let copy = FsAttrs {
                 cwd: guard.cwd.clone(),
+                root: guard.root.clone(),
                 umask: guard.umask,
             };
             drop(guard);
@@ -724,8 +729,10 @@ impl Context {
         if input.is_empty() {
             return Err(Errno::NoEntry);
         }
+        let chroot = self.chroot_prefix()?;
+        let root_str = chroot.as_deref().unwrap_or("/");
         let mut out = if input.starts_with('/') {
-            string("/")?
+            string(root_str)?
         } else if dir as isize == -100 {
             self.cwd()?
         } else {
@@ -739,7 +746,7 @@ impl Context {
                 "." | ".." => {
                     directory(&out)?;
                     parent_end = None;
-                    if component == ".." {
+                    if component == ".." && out != root_str {
                         if let Some(i) = out.rfind('/') {
                             out.truncate(i.max(1));
                         }
@@ -775,32 +782,35 @@ impl Context {
         empty: bool,
         follow: bool,
     ) -> Result<fs::Metadata, Errno> {
-        if input == "/proc" {
-            return Ok(fs::Metadata {
-                ino: super::procfs::DIR as u64,
-                mode: 0o040555,
-                links: 2,
-                block_size: 4096,
-                ..Default::default()
-            });
-        }
-        if input == "/proc/meminfo" {
-            return super::procfs::metadata();
-        }
-        if input == "/dev/null" {
-            return Ok(super::procfs::null_metadata());
-        }
-        if input == "/dev/zero" {
-            return Ok(super::procfs::zero_metadata());
-        }
-        if input == "/dev/urandom" {
-            return Ok(super::procfs::random_metadata(true));
-        }
-        if input == "/dev/random" {
-            return Ok(super::procfs::random_metadata(false));
-        }
-        if let Some(res) = super::pty::query_dev_pty_metadata(input) {
-            return res;
+        let chroot = self.chroot_prefix()?;
+        if chroot.is_none() {
+            if input == "/proc" {
+                return Ok(fs::Metadata {
+                    ino: super::procfs::DIR as u64,
+                    mode: 0o040555,
+                    links: 2,
+                    block_size: 4096,
+                    ..Default::default()
+                });
+            }
+            if input == "/proc/meminfo" {
+                return super::procfs::metadata();
+            }
+            if input == "/dev/null" {
+                return Ok(super::procfs::null_metadata());
+            }
+            if input == "/dev/zero" {
+                return Ok(super::procfs::zero_metadata());
+            }
+            if input == "/dev/urandom" {
+                return Ok(super::procfs::random_metadata(true));
+            }
+            if input == "/dev/random" {
+                return Ok(super::procfs::random_metadata(false));
+            }
+            if let Some(res) = super::pty::query_dev_pty_metadata(input) {
+                return res;
+            }
         }
         if input.is_empty() && empty {
             if dir as isize == -100 {
@@ -814,6 +824,21 @@ impl Context {
         }
         if input.is_empty() {
             return Err(Errno::NoEntry);
+        }
+        if let Some(root) = chroot {
+            let base = if input.starts_with('/') {
+                root.clone()
+            } else if dir as isize == -100 {
+                self.cwd()?
+            } else {
+                self.get(dir)?.lock().directory_path()?
+            };
+            return match fs::metadata::resolve_entry_with_root(
+                &root, &base, input, follow, false, None,
+            )? {
+                (_, fs::ResolvedEntry::Existing(info)) => Ok(info),
+                (_, fs::ResolvedEntry::Missing { .. }) => Err(Errno::NoEntry),
+            };
         }
         if input.starts_with('/') {
             return fs::query(input, follow);
@@ -852,6 +877,23 @@ impl Context {
         if input.is_empty() {
             return Err(Errno::NoEntry);
         }
+        if let Some(root) = self.chroot_prefix()? {
+            let base = if input.starts_with('/') {
+                root.clone()
+            } else if dir as isize == -100 {
+                self.cwd()?
+            } else {
+                self.get(dir)?.lock().directory_path()?
+            };
+            return fs::metadata::resolve_entry_with_root(
+                &root,
+                &base,
+                input,
+                follow,
+                allow_create,
+                credentials,
+            );
+        }
         let target = if input.starts_with('/') {
             None
         } else {
@@ -863,6 +905,104 @@ impl Context {
                 fs::metadata::resolve_entry_with_credentials("/", path, follow, allow_create, creds)
             }
             None => fs::metadata::resolve_entry(path, follow, allow_create),
+        }
+    }
+
+    /// 若当前进程处于 chroot 环境，返回其非 `/` 的根目录路径；常态单次原子加载返回 `Ok(None)`。
+    pub(crate) fn chroot_prefix(&self) -> Result<Option<String>, Errno> {
+        if !HAS_CHROOT.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let root = self.fs_attrs.lock().root.clone().path()?;
+        if root == "/" {
+            Ok(None)
+        } else {
+            Ok(Some(root))
+        }
+    }
+
+    /// chroot(2)：遵循 Linux `ksys_chroot` 检查顺序：先解析路径并校验目录与搜索权限（EACCES），最后校验 `CAP_SYS_CHROOT`（EPERM）。
+    pub(crate) fn chroot(
+        &mut self,
+        input: &str,
+        credentials: &crate::task::Credentials,
+    ) -> Result<(), Errno> {
+        const CAP_SYS_CHROOT: u32 = 18;
+        let (resolved, info) = self.link_path((-100isize) as usize, input, true, credentials)?;
+        if info.mode & 0xf000 != 0x4000 {
+            return Err(Errno::NotDir);
+        }
+        if !credentials.has_cap(crate::task::CAP_DAC_OVERRIDE)
+            && !credentials.has_cap(crate::task::CAP_DAC_READ_SEARCH)
+        {
+            let bit = if credentials.fsuid == info.uid {
+                0o100
+            } else if credentials.fsgid == info.gid || credentials.groups.contains(&info.gid) {
+                0o010
+            } else {
+                0o001
+            };
+            if info.mode & bit == 0 {
+                return Err(Errno::Access);
+            }
+        }
+        if !credentials.has_cap(CAP_SYS_CHROOT) {
+            return Err(Errno::Perm);
+        }
+        let ino = info.inode_handle();
+        let retained = (resolved != "/" && !fs::vfs::is_fat(ino)).then_some(ino);
+        let is_non_root = resolved != "/";
+        let new_root = directory_path(resolved, retained)?;
+        if is_non_root {
+            HAS_CHROOT.store(true, Ordering::Release);
+        }
+        let old = core::mem::replace(&mut self.fs_attrs.lock().root, new_root);
+        drop(old);
+        Ok(())
+    }
+
+    /// 返回用户态 `getcwd(2)` 可见的工作目录路径（在 chroot 内自动剥离根目录前缀，位于根外返回 ENOENT）。
+    pub(crate) fn cwd_for_user(&self) -> Result<String, Errno> {
+        let cwd = self.cwd()?;
+        let Some(root) = self.chroot_prefix()? else {
+            return Ok(cwd);
+        };
+        if cwd == root {
+            return string("/");
+        }
+        if let Some(suffix) = cwd.strip_prefix(&root) {
+            if suffix.starts_with('/') {
+                return string(suffix);
+            }
+        }
+        Err(Errno::NoEntry)
+    }
+
+    /// 统计本上下文中指向 `target_ino` 的去重非 `O_PATH` 打开文件数及可写打开数（仅 `F_SETLEASE` 慢路径使用）。
+    pub(crate) fn count_inode_opens_into(
+        &self,
+        target_ino: u32,
+        seen_ofds: &mut Vec<u64>,
+        total: &mut usize,
+        writers: &mut usize,
+    ) {
+        let fds = self.fds.lock();
+        for slot in fds.iter().flatten() {
+            let f = slot.handle.lock();
+            if f.flags & 0x200000 != 0 {
+                continue;
+            }
+            if let Kind::Inode { ino, .. } = &f.kind {
+                if *ino == target_ino && !seen_ofds.contains(&f.ofd_id) {
+                    if seen_ofds.try_reserve(1).is_ok() {
+                        seen_ofds.push(f.ofd_id);
+                    }
+                    *total = total.saturating_add(1);
+                    if f.flags & 3 != 0 {
+                        *writers = writers.saturating_add(1);
+                    }
+                }
+            }
         }
     }
 
@@ -940,6 +1080,18 @@ impl Context {
         }
         let (mut canonical, info) = if let Some(credentials) = credentials {
             self.link_path(dir, parent, true, credentials)?
+        } else if let Some(root) = self.chroot_prefix()? {
+            let base = if input.starts_with('/') {
+                root.clone()
+            } else if dir as isize == -100 {
+                self.cwd()?
+            } else {
+                self.get(dir)?.lock().directory_path()?
+            };
+            match fs::metadata::resolve_entry_with_root(&root, &base, parent, true, false, None)? {
+                (p, fs::ResolvedEntry::Existing(m)) => (p, m),
+                (_, fs::ResolvedEntry::Missing { .. }) => return Err(Errno::NoEntry),
+            }
         } else {
             let mut base = if input.starts_with('/') {
                 string("")?
@@ -1098,6 +1250,16 @@ impl Context {
         if path.is_empty() {
             return Err(Errno::NoEntry);
         }
+        if let Some(root) = self.chroot_prefix()? {
+            let base = if path.starts_with('/') {
+                root.clone()
+            } else if dir as isize == -100 {
+                self.cwd()?
+            } else {
+                self.get(dir)?.lock().directory_path()?
+            };
+            return fs::metadata::resolve_with_root(&root, &base, path, follow, credentials);
+        }
         let base = if path.starts_with('/') {
             string("/")?
         } else if dir as isize == -100 {
@@ -1120,6 +1282,22 @@ impl Context {
         let identity = fs::metadata::AccessIdentity::for_access(credentials, flags & 0x200 != 0);
         let info = if path.is_empty() {
             self.query(dir, path, flags & 0x1000 != 0, false)?
+        } else if let Some(root) = self.chroot_prefix()? {
+            let base = if path.starts_with('/') {
+                root.clone()
+            } else if dir as isize == -100 {
+                self.cwd()?
+            } else {
+                self.get(dir)?.lock().directory_path()?
+            };
+            fs::metadata::resolve_with_root_identity(
+                &root,
+                &base,
+                path,
+                flags & 0x100 == 0,
+                identity,
+            )?
+            .1
         } else {
             let base = if path.starts_with('/') {
                 string("/")?
@@ -1139,7 +1317,8 @@ impl Context {
 
     /// 删除末项名称，符号链接按其自身的 inode 处理。
     pub(crate) fn unlink(&self, dir: usize, input: &str) -> Result<(), Errno> {
-        if !input.is_empty()
+        if !HAS_CHROOT.load(Ordering::Relaxed)
+            && !input.is_empty()
             && !input.ends_with('/')
             && !super::fat::has_mounts()
             && !super::ext2_mount::has_mounts()
@@ -1240,6 +1419,35 @@ impl Context {
         }
         if name.len() > 255 {
             return Err(Errno::NameTooLong);
+        }
+        if let Some(root) = self.chroot_prefix()? {
+            let base = if input.starts_with('/') {
+                root.clone()
+            } else if dir as isize == -100 {
+                self.cwd()?
+            } else {
+                self.get(dir)?.lock().directory_path()?
+            };
+            let (mut canonical, info) = match fs::metadata::resolve_entry_with_root(
+                &root, &base, parent, true, false, None,
+            )? {
+                (p, fs::ResolvedEntry::Existing(m)) => (p, m),
+                (_, fs::ResolvedEntry::Missing { .. }) => return Err(Errno::NoEntry),
+            };
+            if info.mode & 0xf000 != 0x4000 {
+                return Err(Errno::NotDir);
+            }
+            canonical
+                .try_reserve(name.len() + 1)
+                .map_err(|_| Errno::NoMem)?;
+            if canonical != "/" {
+                canonical.push('/');
+            }
+            canonical.push_str(name);
+            if canonical.len() >= 4096 {
+                return Err(Errno::NameTooLong);
+            }
+            return Ok((canonical, info.inode_handle(), string(name)?));
         }
         let mut base = if input.starts_with('/') {
             string("")?
@@ -2615,13 +2823,21 @@ impl Context {
     }
 
     /// 创建管道两端，安装失败时回收已安装的 FD。
-    pub(crate) fn pipe(&mut self, flags: usize) -> Result<(usize, usize), Errno> {
+    /// Linux commit 086e774a57fb：非特权用户（无 CAP_SYS_RESOURCE）新建管道的初始容量不得超过 `/proc/sys/fs/pipe-max-size`。
+    pub(crate) fn pipe(&mut self, flags: usize, privileged: bool) -> Result<(usize, usize), Errno> {
         let mut data = VecDeque::new();
         data.try_reserve(4096).map_err(|_| Errno::NoMem)?;
         let id = NEXT_PIPE_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let capacity = if privileged {
+            PIPE_CAPACITY
+        } else {
+            PIPE_CAPACITY
+                .min(super::procfs::pipe_max_size_limit())
+                .max(4096)
+        };
         let pipe = fs::try_arc(Mutex::new(Pipe {
             data,
-            capacity: PIPE_CAPACITY,
+            capacity,
             readers: 1,
             writers: 1,
             event_gen: 1,
@@ -3290,7 +3506,8 @@ impl OpenFile {
     }
 
     /// 调整管道容量（fcntl F_SETPIPE_SZ）；按页向上取整，小于当前积压字节数返回 EBUSY。
-    pub(crate) fn set_pipe_size(&self, requested: usize) -> Result<usize, Errno> {
+    /// 非特权进程不得超过 `/proc/sys/fs/pipe-max-size`（返回 EPERM）。
+    pub(crate) fn set_pipe_size(&self, requested: usize, privileged: bool) -> Result<usize, Errno> {
         let Kind::Pipe { id, pipe, .. } = &self.kind else {
             return Err(Errno::Invalid);
         };
@@ -3300,7 +3517,9 @@ impl OpenFile {
         }
         let req = (req_i32 as usize).max(4096);
         let rounded = req.next_power_of_two().max(4096);
-        if rounded > super::procfs::pipe_max_size_limit() {
+        if rounded > 16 * 1024 * 1024
+            || (!privileged && rounded > super::procfs::pipe_max_size_limit())
+        {
             return Err(Errno::Perm);
         }
         let mut p = pipe.lock();

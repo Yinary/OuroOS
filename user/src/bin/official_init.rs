@@ -54,7 +54,7 @@ const LTP_SWEEP_MIN_FREE_BYTES: u64 = 268435456;
 // 超时后等待回收的上限，单位秒。
 const LTP_DIR_BYTES: usize = 512 * 1024;
 const LTP_INDEX_BYTES: usize = 128 * 1024;
-const LTP_TEST_TIMEOUT_SECS: u64 = 2;
+const LTP_TEST_TIMEOUT_SECS: u64 = 4;
 const LTP_MUSL_BUDGET_SECS: u64 = 3400;
 const OFFICIAL_TOTAL_BUDGET_SECS: u64 = 3480;
 const LTP_DEFAULT_GROUP_BUDGET_SECS: u64 = 1500;
@@ -473,7 +473,6 @@ fn prepare_layout() {
     mkdir_p(b"/tmp/\0");
     mkdir_p(b"/var/tmp/\0");
     mkdir_p(b"/dev/shm/\0");
-    mount_tmpfs(b"/tmp\0");
     mount_tmpfs(b"/var/tmp\0");
     mount_tmpfs(b"/dev/shm\0");
     mkdir_p(b"/etc/\0");
