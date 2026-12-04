@@ -47,14 +47,25 @@ KERNEL_FEATURES = $(if $(strip $(FEATURES)),--features "$(strip $(FEATURES))")
 QEMU_RV ?= qemu-system-riscv64
 QEMU_LA ?= qemu-system-loongarch64
 
-# 离线构建：依赖以 vendor.tar.xz 随仓库提交（crate 内点开头文件会被
-# 评测机 Clone 过滤，必须归档交付），构建时解压、CARGO_HOME 指向仓库内目录
-VENDOR_ARCHIVE := vendor.tar.xz
-CARGO_HOME := $(CURDIR)/.cargo-home
+# 离线依赖归档：vendor.tar.xz 随仓库提交（crate 内点开头文件会被评测机 Clone 过滤，
+# 必须归档交付）；构建内核时显式经 --config 将 GitHub git 依赖（rust-fatfs）定向到
+# 解压后的绝对路径 $(CURDIR)/vendor，避免评测机访问 github.com 超时，同时保留宿主机的
+# crates.io 镜像供 -Z build-std 构建 libcore/liballoc。
+VENDOR_ARCHIVE   := vendor.tar.xz
+VENDOR_CFG_DIR   := $(CURDIR)/.cargo-home
+FATFS_VENDOR_CFG := $(VENDOR_CFG_DIR)/fatfs-vendor.toml
+CARGO_FATFS_CFG  := --config $(FATFS_VENDOR_CFG)
 
-$(CARGO_HOME)/config.toml: cargo-vendor-config.toml | vendor/.extracted
+$(FATFS_VENDOR_CFG): vendor/.extracted
 	@mkdir -p $(dir $@)
-	@cp $< $@
+	@printf '%s\n' \
+		'[source."git+https://github.com/rafalh/rust-fatfs?rev=38b3a7950bf0e765e34286d1dfe76c519ee347e2"]' \
+		'git = "https://github.com/rafalh/rust-fatfs"' \
+		'rev = "38b3a7950bf0e765e34286d1dfe76c519ee347e2"' \
+		'replace-with = "vendored-sources"' \
+		'' \
+		'[source.vendored-sources]' \
+		'directory = "$(CURDIR)/vendor"' > $@
 
 vendor/.extracted: $(VENDOR_ARCHIVE)
 	tar xJf $<
@@ -77,68 +88,68 @@ kernel-rv: build-user-rv build-rv
 kernel-la: build-user-la build-la
 	cp $(BIN_LA) kernel-la
 
-build-user-rv: $(CARGO_HOME)/config.toml vendor/.extracted
+build-user-rv: $(FATFS_VENDOR_CFG) vendor/.extracted
 	CARGO_TARGET_DIR=target cargo build --manifest-path $(USER_CRATE)/Cargo.toml \
 		$(USER_BUILD_STD) --release --target $(TARGET_RV)
 
-build-user-la: $(CARGO_HOME)/config.toml vendor/.extracted
+build-user-la: $(FATFS_VENDOR_CFG) vendor/.extracted
 	$(RUSTFLAGS_LA) CARGO_TARGET_DIR=target cargo build --manifest-path $(USER_CRATE)/Cargo.toml \
 		$(USER_BUILD_STD) --release --target $(TARGET_LA)
 
-build-rv: $(CARGO_HOME)/config.toml vendor/.extracted
+build-rv: $(FATFS_VENDOR_CFG) vendor/.extracted
 	OUROOS_HELLO_ELF=target/$(TARGET_RV)/$(USER_REL)/smoke \
 	OUROOS_CHECK_ELF=target/$(TARGET_RV)/$(USER_REL)/check \
 	OUROOS_SCHED_ELF=target/$(TARGET_RV)/$(USER_REL)/sched \
 	OUROOS_ILL_ELF=target/$(TARGET_RV)/$(USER_REL)/ill \
 	OUROOS_INIT_ELF=target/$(TARGET_RV)/$(USER_REL)/official_init \
-	LOG=$(LOG) cargo build $(BUILD_STD) --release -p kernel --target $(TARGET_RV) $(KERNEL_FEATURES)
+	LOG=$(LOG) cargo build $(CARGO_FATFS_CFG) $(BUILD_STD) --release -p kernel --target $(TARGET_RV) $(KERNEL_FEATURES)
 
-build-la: $(CARGO_HOME)/config.toml vendor/.extracted
+build-la: $(FATFS_VENDOR_CFG) vendor/.extracted
 	$(RUSTFLAGS_LA) \
 	OUROOS_HELLO_ELF=target/$(TARGET_LA)/$(USER_REL)/smoke \
 	OUROOS_CHECK_ELF=target/$(TARGET_LA)/$(USER_REL)/check \
 	OUROOS_SCHED_ELF=target/$(TARGET_LA)/$(USER_REL)/sched \
 	OUROOS_ILL_ELF=target/$(TARGET_LA)/$(USER_REL)/ill \
 	OUROOS_INIT_ELF=target/$(TARGET_LA)/$(USER_REL)/official_init \
-	LOG=$(LOG) cargo build $(BUILD_STD) --release -p kernel --target $(TARGET_LA) $(KERNEL_FEATURES)
+	LOG=$(LOG) cargo build $(CARGO_FATFS_CFG) $(BUILD_STD) --release -p kernel --target $(TARGET_LA) $(KERNEL_FEATURES)
 
 # selftest：selftest 档（release 优化 + debug 断言 + 完整 Rust UB 检查）+ 调试锁，
 # 让 OOM 注入/帧守恒/持锁跨切换/锁序环/UB 检查全部进入验证流程；产物在
 # target/<target>/selftest/kernel，不覆盖 release 产物。
-selftest-rv: build-user-rv
+selftest-rv: build-user-rv $(FATFS_VENDOR_CFG)
 	OUROOS_HELLO_ELF=target/$(TARGET_RV)/$(USER_REL)/smoke \
 	OUROOS_CHECK_ELF=target/$(TARGET_RV)/$(USER_REL)/check \
 	OUROOS_SCHED_ELF=target/$(TARGET_RV)/$(USER_REL)/sched \
 	OUROOS_ILL_ELF=target/$(TARGET_RV)/$(USER_REL)/ill \
-	LOG=info cargo build $(BUILD_STD) --profile selftest -p kernel --features lock_debug --target $(TARGET_RV) $(KERNEL_FEATURES)
+	LOG=info cargo build $(CARGO_FATFS_CFG) $(BUILD_STD) --profile selftest -p kernel --features lock_debug --target $(TARGET_RV) $(KERNEL_FEATURES)
 
-selftest-la: build-user-la
+selftest-la: build-user-la $(FATFS_VENDOR_CFG)
 	$(RUSTFLAGS_LA) \
 	OUROOS_HELLO_ELF=target/$(TARGET_LA)/$(USER_REL)/smoke \
 	OUROOS_CHECK_ELF=target/$(TARGET_LA)/$(USER_REL)/check \
 	OUROOS_SCHED_ELF=target/$(TARGET_LA)/$(USER_REL)/sched \
 	OUROOS_ILL_ELF=target/$(TARGET_LA)/$(USER_REL)/ill \
-	LOG=info cargo build $(BUILD_STD) --profile selftest -p kernel --features lock_debug --target $(TARGET_LA) $(KERNEL_FEATURES)
+	LOG=info cargo build $(CARGO_FATFS_CFG) $(BUILD_STD) --profile selftest -p kernel --features lock_debug --target $(TARGET_LA) $(KERNEL_FEATURES)
 
 # ---------- 静态检查 ----------
-clippy-rv: build-user-rv
-	LOG=$(LOG) cargo clippy $(BUILD_STD) --release -p ostd --target $(TARGET_RV)
+clippy-rv: build-user-rv $(FATFS_VENDOR_CFG)
+	LOG=$(LOG) cargo clippy $(CARGO_FATFS_CFG) $(BUILD_STD) --release -p ostd --target $(TARGET_RV)
 	OUROOS_HELLO_ELF=target/$(TARGET_RV)/$(USER_REL)/smoke \
 	OUROOS_CHECK_ELF=target/$(TARGET_RV)/$(USER_REL)/check \
 	OUROOS_SCHED_ELF=target/$(TARGET_RV)/$(USER_REL)/sched \
 	OUROOS_ILL_ELF=target/$(TARGET_RV)/$(USER_REL)/ill \
 	OUROOS_INIT_ELF=target/$(TARGET_RV)/$(USER_REL)/official_init \
-	LOG=$(LOG) cargo clippy $(BUILD_STD) --release -p kernel --target $(TARGET_RV) $(KERNEL_FEATURES)
+	LOG=$(LOG) cargo clippy $(CARGO_FATFS_CFG) $(BUILD_STD) --release -p kernel --target $(TARGET_RV) $(KERNEL_FEATURES)
 
-clippy-la: build-user-la
-	$(RUSTFLAGS_LA) LOG=$(LOG) cargo clippy $(BUILD_STD) --release -p ostd --target $(TARGET_LA)
+clippy-la: build-user-la $(FATFS_VENDOR_CFG)
+	$(RUSTFLAGS_LA) LOG=$(LOG) cargo clippy $(CARGO_FATFS_CFG) $(BUILD_STD) --release -p ostd --target $(TARGET_LA)
 	$(RUSTFLAGS_LA) \
 	OUROOS_HELLO_ELF=target/$(TARGET_LA)/$(USER_REL)/smoke \
 	OUROOS_CHECK_ELF=target/$(TARGET_LA)/$(USER_REL)/check \
 	OUROOS_SCHED_ELF=target/$(TARGET_LA)/$(USER_REL)/sched \
 	OUROOS_ILL_ELF=target/$(TARGET_LA)/$(USER_REL)/ill \
 	OUROOS_INIT_ELF=target/$(TARGET_LA)/$(USER_REL)/official_init \
-	LOG=$(LOG) cargo clippy $(BUILD_STD) --release -p kernel --target $(TARGET_LA) $(KERNEL_FEATURES)
+	LOG=$(LOG) cargo clippy $(CARGO_FATFS_CFG) $(BUILD_STD) --release -p kernel --target $(TARGET_LA) $(KERNEL_FEATURES)
 
 clippy: clippy-rv clippy-la
 
@@ -261,19 +272,19 @@ test: check-qemu all fmt-check clippy test-rv test-la test-regress
 
 # 单用例调试：测例 ELF 经 OUROOS_TEST_ELF 内嵌内核直接运行，不走盘上 /init；
 # 盘挂 snapshot，运行写入不落盘。内核取 target/ 下的构建产物。
-run-case-rv:
+run-case-rv: $(FATFS_VENDOR_CFG)
 	@test -f "$(BASIC_BIN)/riscv64/$(CASE)" || $(MAKE) --no-print-directory basic-bin
 	OUROOS_TEST_ELF=$(BASIC_BIN)/riscv64/$(CASE) LOG=$(LOG) \
-		cargo build $(BUILD_STD) --release --target $(TARGET_RV) $(KERNEL_FEATURES)
+		cargo build $(CARGO_FATFS_CFG) $(BUILD_STD) --release --target $(TARGET_RV) $(KERNEL_FEATURES)
 	$(QEMU_RV) -machine virt -bios default -kernel $(BIN_RV) -m $(MEM) -nographic -smp $(SMP) \
 		-no-reboot -rtc base=utc \
 		-drive file=$(BASIC_DISK_RV),format=raw,if=none,id=disk,snapshot=on \
 		-device virtio-blk-device,drive=disk
 
-run-case-la:
+run-case-la: $(FATFS_VENDOR_CFG)
 	@test -f "$(BASIC_BIN)/loongarch64/$(CASE)" || $(MAKE) --no-print-directory basic-bin
 	$(RUSTFLAGS_LA) OUROOS_TEST_ELF=$(BASIC_BIN)/loongarch64/$(CASE) LOG=$(LOG) \
-		cargo build $(BUILD_STD) --release --target $(TARGET_LA) $(KERNEL_FEATURES)
+		cargo build $(CARGO_FATFS_CFG) $(BUILD_STD) --release --target $(TARGET_LA) $(KERNEL_FEATURES)
 	$(QEMU_LA) -kernel $(BIN_LA) -m $(MEM) -nographic -smp $(SMP) \
 		-no-reboot -rtc base=utc \
 		-drive file=$(BASIC_DISK_LA),format=raw,if=none,id=disk,snapshot=on \
