@@ -24,7 +24,7 @@ static RESIDENT: Mutex<Vec<InodeResidents>> = Mutex::new(Vec::new());
 static TRUNCATIONS: AtomicUsize = AtomicUsize::new(0);
 
 /// 截断序号用于跳过没有失效通知的地址空间扫描。
-pub(super) fn truncations() -> usize {
+pub(crate) fn truncations() -> usize {
     TRUNCATIONS.load(Ordering::Relaxed)
 }
 

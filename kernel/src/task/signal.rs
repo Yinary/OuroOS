@@ -761,6 +761,9 @@ impl ThreadSig {
 
     /// 整体替换屏蔽集合。
     pub fn setmask(&mut self, mask: SignalSet) {
+        if self.blocked & !mask != 0 {
+            super::sched::bump_signal_gen();
+        }
         self.blocked = mask;
     }
 

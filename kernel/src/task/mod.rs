@@ -564,6 +564,7 @@ pub(super) fn mark_group_stopped(reg: &mut Registry, pid: Pid, sig: u8) -> bool 
     let parent_pid = reg.records[idx].parent;
     if !reg.records[idx].jobctl.stopped {
         reg.records[idx].jobctl.stopped = true;
+        sched::bump_signal_gen();
         reg.records[idx].jobctl.stop_sig = sig;
         reg.records[idx].jobctl.stop_pending = true;
         reg.records[idx].jobctl.cont_pending = false;
@@ -992,20 +993,47 @@ impl ProcessLease {
         pid: Pid,
         user_delta: u64,
     ) -> (Result<(Self, Credentials), crate::syscall::Errno>, bool) {
+        use crate::syscall::Errno;
         let mut reg = REGISTRY.lock();
-        let sync_ticks = if let Some(rec) = reg.group_mut(pid) {
+        let (tgid, pipe_write_done) = match reg.thread(pid) {
+            Some(t) => (t.tgid, t.pipe_write_done),
+            None => (pid, 0),
+        };
+        let Some(idx) = reg.records.iter().position(|r| r.pid == tgid) else {
+            return (Err(Errno::NoProcess), false);
+        };
+        let sync_ticks = {
+            let rec = &mut reg.records[idx];
             let old_ticks = rec.user_ns / 10_000_000;
             rec.user_ns = rec.user_ns.saturating_add(user_delta);
             rec.user_ns / 10_000_000 != old_ticks
-        } else {
-            false
         };
         if sync_ticks {
             proc_sync_stats_holding(&reg, pid);
         }
-        let itimer_refresh = account_cpu_itimers(&mut reg, pid, user_delta, 0);
-        let res = Self::take_holding(&mut reg, pid);
-        (res, itimer_refresh)
+        let itimer_refresh = account_cpu_itimers_at(&mut reg, idx, user_delta, 0);
+        let rec = &mut reg.records[idx];
+        if rec.space.is_none() || rec.fs.is_none() {
+            return (Err(Errno::Invalid), itimer_refresh);
+        }
+        let creds = match rec.creds.try_clone() {
+            Ok(c) => c,
+            Err(_) => return (Err(Errno::NoMem), itimer_refresh),
+        };
+        let space = rec.space.clone();
+        let fs = rec.fs.take();
+        (
+            Ok((
+                Self {
+                    tgid,
+                    space,
+                    fs,
+                    pipe_write_done,
+                },
+                creds,
+            )),
+            itimer_refresh,
+        )
     }
 
     /// 仅短锁租借地址空间共享句柄（供用户缺页锁外调页使用，零凭证克隆与 `fs` 移动）。
@@ -1070,7 +1098,9 @@ impl ProcessLease {
             0
         };
         let mut sys_ticked = false;
-        if let Some(rec) = reg.records.iter_mut().find(|r| r.pid == self.tgid) {
+        let rec_idx = reg.records.iter().position(|r| r.pid == self.tgid);
+        if let Some(idx) = rec_idx {
+            let rec = &mut reg.records[idx];
             if let Some(f) = fs {
                 rec.fs = Some(f);
             }
@@ -1093,8 +1123,8 @@ impl ProcessLease {
         if sync_stats || sys_ticked {
             proc_sync_stats_holding(&reg, pid);
         }
-        if let Some(spent) = sys_delta {
-            account_cpu_itimers(&mut reg, pid, 0, spent)
+        if let (Some(spent), Some(idx)) = (sys_delta, rec_idx) {
+            account_cpu_itimers_at(&mut reg, idx, 0, spent)
         } else {
             false
         }
@@ -1624,6 +1654,15 @@ pub(super) fn account_cpu_itimers(
     let Some(idx) = reg.group_index(pid) else {
         return false;
     };
+    account_cpu_itimers_at(reg, idx, user_delta_ns, sys_delta_ns)
+}
+
+pub(super) fn account_cpu_itimers_at(
+    reg: &mut Registry,
+    idx: usize,
+    user_delta_ns: u64,
+    sys_delta_ns: u64,
+) -> bool {
     if reg.records[idx].exit.is_some() {
         return false;
     }

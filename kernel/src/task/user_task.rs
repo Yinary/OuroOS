@@ -154,6 +154,9 @@ pub fn user_task_entry() -> ! {
         TaskBody::User { frame, pid } => (pid, frame),
         TaskBody::Kernel(_) => panic!("kernel task entered user entry"),
     };
+    // 硬件浮点常驻模式：首次进入用户任务时把初始（或 fork 继承）FP 状态载入硬件，
+    // 此后常规 syscall 免保存/恢复 FP，跨任务切换由 context_switch_fp 接管。
+    polyhal_trap::trap::load_user_fp(&frame);
     let mut sleep_deadline = None;
     let mut vfork_child: Option<Pid> = None;
     let mut ipc_wait: Option<crate::ipc::IpcWaitState> = None;
@@ -166,6 +169,10 @@ pub fn user_task_entry() -> ! {
     let mut wait_uncompleted = false;
     // 阻塞管道唤醒且无待处理信号时，直接在内核态重入原系统调用，省去一次完整用户态重陷往返。
     let mut retry_syscall = false;
+    // 连续系统调用快路径缓存：无任务切换、无文件截断且无新信号产生时，跳过每轮 REGISTRY 锁与页表激活。
+    let mut last_switch: u64 = 0;
+    let mut last_trunc: usize = usize::MAX;
+    let mut checked_sig_gen: u64 = 0;
 
     loop {
         // 排空系统调用期间入队的异步 I/O 通知（无锁投递 SIGIO/F_SETSIG，赶在本轮信号检查点前生效）。
@@ -181,7 +188,16 @@ pub fn user_task_entry() -> ! {
                 Exit(ExitInfo),
                 Stop(u8),
             }
-            let signal_outcome = {
+            let cur_switch = sched::switch_count();
+            let cur_trunc = crate::mm::file::truncations();
+            let cur_sig_gen = sched::signal_gen();
+            let signal_outcome = if cur_switch == last_switch
+                && cur_trunc == last_trunc
+                && cur_sig_gen == checked_sig_gen
+                && sigsuspend_saved.is_none()
+            {
+                SignalCheckpoint::Continue
+            } else {
                 let mut locked = REGISTRY.lock();
                 let reg = &mut *locked;
                 let index = reg.group_index(pid).expect("user task unregistered");
@@ -196,6 +212,8 @@ pub fn user_task_entry() -> ! {
                     .expect("running user task lost its space")
                     .as_space()
                     .activate();
+                last_switch = cur_switch;
+                last_trunc = cur_trunc;
                 let blocked_now = thread.signal.blocked();
                 let has_kill =
                     rec.signal.pending().has(SIGKILL) || thread.signal.pending().has(SIGKILL);
@@ -204,7 +222,12 @@ pub fn user_task_entry() -> ! {
                 } else {
                     match super::signal::take_any(&mut rec.signal, &mut thread.signal, blocked_now)
                     {
-                        None => SignalCheckpoint::Continue,
+                        None => {
+                            if rec.signal.pending() == 0 && thread.signal.pending() == 0 {
+                                checked_sig_gen = cur_sig_gen;
+                            }
+                            SignalCheckpoint::Continue
+                        }
                         Some((sig, mut slot)) => {
                             super::posix_timer::on_signal_dequeued(rec, &mut slot);
                             let d = rec.signal.disposition(sig);
@@ -240,6 +263,7 @@ pub fn user_task_entry() -> ! {
                                     .as_ref()
                                     .expect("running user task lost its space")
                                     .as_space();
+                                polyhal_trap::trap::save_user_fp(&mut frame);
                                 match crate::sigframe::build_deliver(
                                     &mut frame,
                                     &space,
@@ -252,6 +276,7 @@ pub fn user_task_entry() -> ! {
                                     thread.signal.alt_stack(),
                                 ) {
                                     Ok((new_blocked, disarm_alt)) => {
+                                        polyhal_trap::trap::load_user_fp(&frame);
                                         thread.signal.setmask(new_blocked);
                                         if disarm_alt {
                                             thread.signal.reset_alt_stack();
@@ -390,7 +415,7 @@ pub fn user_task_entry() -> ! {
                                 rec.user_ns = rec.user_ns.saturating_add(user_delta);
                                 stats_dirty |= rec.user_ns / 10_000_000 != old_ticks;
                                 need_itimer_refresh |=
-                                    super::account_cpu_itimers(reg, pid, user_delta, 0);
+                                    super::account_cpu_itimers_at(reg, index, user_delta, 0);
                             }
                             let flow = if syscall_nr == sysnr::GETPPID {
                                 frame[TrapFrameArgs::RET] = reg.records[index].parent;
@@ -423,13 +448,13 @@ pub fn user_task_entry() -> ! {
                                     .as_nanos()
                                     .min(u64::MAX as u128)
                                     as u64;
-                                if let Some(rec) = reg.group_mut(pid) {
+                                if let Some(rec) = reg.records.get_mut(index) {
                                     let old_ticks = rec.system_ns / 10_000_000;
                                     rec.system_ns = rec.system_ns.saturating_add(spent);
                                     stats_dirty |= rec.system_ns / 10_000_000 != old_ticks;
                                 }
                                 need_itimer_refresh |=
-                                    super::account_cpu_itimers(reg, pid, 0, spent);
+                                    super::account_cpu_itimers_at(reg, index, 0, spent);
                                 sys_accounted = true;
                             }
                             if stats_dirty {
@@ -458,6 +483,8 @@ pub fn user_task_entry() -> ! {
                     };
                     if matches!(outcome, ProcessResult::Replaced) {
                         restart_block = None;
+                        last_switch = 0;
+                        polyhal_trap::trap::load_user_fp(&frame);
                     }
                     if matches!(outcome, ProcessResult::Done) {
                         frame.syscall_ok();
@@ -5447,6 +5474,7 @@ fn fork_clone(
     // 两架构 TrapFrame 的 Copy 派生不同，Clone 是共同接口。
     #[allow(clippy::clone_on_copy)]
     let mut child_frame = frame.clone();
+    polyhal_trap::trap::save_user_fp(&mut child_frame);
     child_frame.syscall_ok();
     child_frame[TrapFrameArgs::RET] = 0;
     if stack != 0 {
@@ -5687,6 +5715,7 @@ fn fork_thread(
     };
     let mut child_frame = TrapFrame::new();
     child_frame.clone_from(frame);
+    polyhal_trap::trap::save_user_fp(&mut child_frame);
     child_frame.syscall_ok();
     child_frame[TrapFrameArgs::RET] = 0;
     if stack != 0 {

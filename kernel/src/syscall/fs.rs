@@ -1544,7 +1544,7 @@ fn getdents64(
     }
     let ino = f.directory()?;
     if f.detached_directory() {
-        return Ok(0);
+        return Err(Errno::NoEntry);
     }
     let mut out = [0u8; 4096];
     let cap = count.min(out.len());

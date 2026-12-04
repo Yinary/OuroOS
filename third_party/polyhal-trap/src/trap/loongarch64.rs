@@ -19,10 +19,8 @@ pub unsafe extern "C" fn user_vec() {
         "
             csrrd   $sp,  KSAVE_CTX
             SAVE_REGS
-            SAVE_USER_FP
 
             csrrd   $sp,  KSAVE_KSP
-            LOAD_KERNEL_FP
             ld.d    $ra,  $sp, 0*8
             ld.d    $tp,  $sp, 1*8
             ld.d    $r21, $sp, 2*8
@@ -36,7 +34,7 @@ pub unsafe extern "C" fn user_vec() {
             ld.d    $s6,  $sp, 10*8
             ld.d    $s7,  $sp, 11*8
             ld.d    $s8,  $sp, 12*8
-            addi.d  $sp,  $sp, 48*8
+            addi.d  $sp,  $sp, 14*8
             ret
 
         ",
@@ -52,7 +50,7 @@ extern "C" fn user_restore(context: *mut TrapFrame) {
         naked_asm!(
             includes_trap_macros!(),
             r"
-                addi.d  $sp,  $sp, -48*8
+                addi.d  $sp,  $sp, -14*8
                 st.d    $ra,  $sp, 0*8
                 st.d    $tp,  $sp, 1*8
                 st.d    $r21, $sp, 2*8
@@ -66,13 +64,11 @@ extern "C" fn user_restore(context: *mut TrapFrame) {
                 st.d    $s6,  $sp, 10*8
                 st.d    $s7,  $sp, 11*8
                 st.d    $s8,  $sp, 12*8
-                SAVE_KERNEL_FP
 
                 csrwr    $sp, KSAVE_KSP   // SAVE kernel_sp to SAVEn(0)
                 move     $sp, $a0         // TIPS: csrwr will write the old value to rd
                 csrwr    $a0, KSAVE_CTX   // SAVE user context addr to SAVEn(1)
 
-                LOAD_USER_FP
                 LOAD_REGS
 
                 ertn
@@ -92,6 +88,136 @@ pub fn enable_irq() {
 pub fn disable_irq() {
     // crmd::set_ie(false);
     prmd::set_pie(false);
+}
+
+/// 将当前硬件浮点寄存器、`fcc0..7` 与 `fcsr0` 同步保存到 `TrapFrame`（fork/clone/信号建帧前调用）。
+pub fn save_user_fp(cx: &mut TrapFrame) {
+    // SAFETY: 内核初始化已开启 EUEN.FPE；cx 指向有效 TrapFrame（fp@272, fcc@528, fcsr@536）。
+    unsafe { save_user_fp_raw(cx as *mut TrapFrame) }
+}
+
+/// 将 `TrapFrame` 中的浮点寄存器、`fcc0..7` 与 `fcsr0` 载入硬件（新任务入口/execve/sigreturn 时调用）。
+pub fn load_user_fp(cx: &TrapFrame) {
+    // SAFETY: 内核初始化已开启 EUEN.FPE；cx 指向有效 TrapFrame（fp@272, fcc@528, fcsr@536）。
+    unsafe { load_user_fp_raw(cx as *const TrapFrame) }
+}
+
+#[naked]
+unsafe extern "C" fn save_user_fp_raw(_cx: *mut TrapFrame) {
+    naked_asm!(
+        r#"
+            fst.d $f0,  $a0, 272
+            fst.d $f1,  $a0, 280
+            fst.d $f2,  $a0, 288
+            fst.d $f3,  $a0, 296
+            fst.d $f4,  $a0, 304
+            fst.d $f5,  $a0, 312
+            fst.d $f6,  $a0, 320
+            fst.d $f7,  $a0, 328
+            fst.d $f8,  $a0, 336
+            fst.d $f9,  $a0, 344
+            fst.d $f10, $a0, 352
+            fst.d $f11, $a0, 360
+            fst.d $f12, $a0, 368
+            fst.d $f13, $a0, 376
+            fst.d $f14, $a0, 384
+            fst.d $f15, $a0, 392
+            fst.d $f16, $a0, 400
+            fst.d $f17, $a0, 408
+            fst.d $f18, $a0, 416
+            fst.d $f19, $a0, 424
+            fst.d $f20, $a0, 432
+            fst.d $f21, $a0, 440
+            fst.d $f22, $a0, 448
+            fst.d $f23, $a0, 456
+            fst.d $f24, $a0, 464
+            fst.d $f25, $a0, 472
+            fst.d $f26, $a0, 480
+            fst.d $f27, $a0, 488
+            fst.d $f28, $a0, 496
+            fst.d $f29, $a0, 504
+            fst.d $f30, $a0, 512
+            fst.d $f31, $a0, 520
+            movcf2gr $t0, $fcc0
+            st.b $t0, $a0, 528
+            movcf2gr $t0, $fcc1
+            st.b $t0, $a0, 529
+            movcf2gr $t0, $fcc2
+            st.b $t0, $a0, 530
+            movcf2gr $t0, $fcc3
+            st.b $t0, $a0, 531
+            movcf2gr $t0, $fcc4
+            st.b $t0, $a0, 532
+            movcf2gr $t0, $fcc5
+            st.b $t0, $a0, 533
+            movcf2gr $t0, $fcc6
+            st.b $t0, $a0, 534
+            movcf2gr $t0, $fcc7
+            st.b $t0, $a0, 535
+            movfcsr2gr $t0, $fcsr0
+            st.w $t0, $a0, 536
+            jr $ra
+        "#
+    );
+}
+
+#[naked]
+unsafe extern "C" fn load_user_fp_raw(_cx: *const TrapFrame) {
+    naked_asm!(
+        r#"
+            ld.w $t0, $a0, 536
+            movgr2fcsr $fcsr0, $t0
+            ld.bu $t0, $a0, 528
+            movgr2cf $fcc0, $t0
+            ld.bu $t0, $a0, 529
+            movgr2cf $fcc1, $t0
+            ld.bu $t0, $a0, 530
+            movgr2cf $fcc2, $t0
+            ld.bu $t0, $a0, 531
+            movgr2cf $fcc3, $t0
+            ld.bu $t0, $a0, 532
+            movgr2cf $fcc4, $t0
+            ld.bu $t0, $a0, 533
+            movgr2cf $fcc5, $t0
+            ld.bu $t0, $a0, 534
+            movgr2cf $fcc6, $t0
+            ld.bu $t0, $a0, 535
+            movgr2cf $fcc7, $t0
+            fld.d $f0,  $a0, 272
+            fld.d $f1,  $a0, 280
+            fld.d $f2,  $a0, 288
+            fld.d $f3,  $a0, 296
+            fld.d $f4,  $a0, 304
+            fld.d $f5,  $a0, 312
+            fld.d $f6,  $a0, 320
+            fld.d $f7,  $a0, 328
+            fld.d $f8,  $a0, 336
+            fld.d $f9,  $a0, 344
+            fld.d $f10, $a0, 352
+            fld.d $f11, $a0, 360
+            fld.d $f12, $a0, 368
+            fld.d $f13, $a0, 376
+            fld.d $f14, $a0, 384
+            fld.d $f15, $a0, 392
+            fld.d $f16, $a0, 400
+            fld.d $f17, $a0, 408
+            fld.d $f18, $a0, 416
+            fld.d $f19, $a0, 424
+            fld.d $f20, $a0, 432
+            fld.d $f21, $a0, 440
+            fld.d $f22, $a0, 448
+            fld.d $f23, $a0, 456
+            fld.d $f24, $a0, 464
+            fld.d $f25, $a0, 472
+            fld.d $f26, $a0, 480
+            fld.d $f27, $a0, 488
+            fld.d $f28, $a0, 496
+            fld.d $f29, $a0, 504
+            fld.d $f30, $a0, 512
+            fld.d $f31, $a0, 520
+            jr $ra
+        "#
+    );
 }
 
 /// 进用户态至下一陷阱，返回完整 TrapType（OuroOS 补丁 #5）。
@@ -123,13 +249,11 @@ pub unsafe extern "C" fn trap_vector_base() {
             // save the registers.
 
             SAVE_REGS
-            SAVE_USER_FP
         
             move    $a0, $sp
             bl      {trap_handler}
         
             // Load registers from sp, include new sp
-            LOAD_USER_FP
             LOAD_REGS
             ertn
         ",

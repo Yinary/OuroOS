@@ -96,14 +96,12 @@ pub unsafe extern "C" fn kernelvec() {
             addi    sp, sp, -{cx_size}
             
             SAVE_GENERAL_REGS
-            SAVE_USER_FP
             csrw    sscratch, x0
 
             mv      a0, sp
 
             call kernel_callback
 
-            LOAD_USER_FP
             LOAD_GENERAL_REGS
             sret
             .option pop
@@ -127,7 +125,7 @@ extern "C" fn user_restore(context: *mut TrapFrame) {
                 .altmacro
                 .option push
                 .option arch, +d
-                addi    sp, sp, -52*8
+                addi    sp, sp, -20*8
 
                 STR      sp,  1
                 STR      gp,  2
@@ -148,18 +146,12 @@ extern "C" fn user_restore(context: *mut TrapFrame) {
                 STR      ra,  17
                 csrr     t0, sstatus
                 STR      t0, 18
-                li       t0, 3
-                slli     t0, t0, 13
-                csrs     sstatus, t0
-                SAVE_KERNEL_FP
             ",
             // 将栈信息保存到用户栈.
             // a0 是传入的Context, 然后下面会再次恢复 sp 地址.
             "   sd       sp, 8*0(a0)
                 csrw     sscratch, a0
                 mv       sp, a0
-
-                LOAD_USER_FP
 
                 LOAD_GENERAL_REGS
                 sret
@@ -180,7 +172,6 @@ pub unsafe extern "C" fn uservec() {
         .option push
         .option arch, +d
         SAVE_GENERAL_REGS
-        SAVE_USER_FP
         csrw    sscratch, x0
 
         mv      a0, sp
@@ -189,12 +180,6 @@ pub unsafe extern "C" fn uservec() {
     ",
         // 恢复内核上下文信息, 仅恢复 callee-saved 寄存器和 ra、gp、tp
         "  
-        LDR      t0, 18
-        csrw     sstatus, t0
-        li       t0, 3
-        slli     t0, t0, 13
-        csrs     sstatus, t0
-        LOAD_KERNEL_FP
         LDR      t0, 18
         csrw     sstatus, t0
         LDR      gp,  2
@@ -216,10 +201,114 @@ pub unsafe extern "C" fn uservec() {
         LDR      sp,  1
     ",
         // 回收栈
-        "addi sp, sp, 52*8
+        "addi sp, sp, 20*8
         ret
         .option pop
     ",
+    );
+}
+
+/// 将当前硬件浮点寄存器与 `fcsr` 同步保存到 `TrapFrame`（fork/clone/信号建帧前调用）。
+pub fn save_user_fp(context: &mut TrapFrame) {
+    // SAFETY: 内核初始化已开启 sstatus.FS=Dirty；context 指向有效 TrapFrame（fp@272, fcsr@528）。
+    unsafe { save_user_fp_raw(context as *mut TrapFrame) }
+}
+
+/// 将 `TrapFrame` 中的浮点寄存器与 `fcsr` 载入硬件（新任务入口/execve/sigreturn 时调用）。
+pub fn load_user_fp(context: &TrapFrame) {
+    // SAFETY: 内核初始化已开启 sstatus.FS=Dirty；context 指向有效 TrapFrame（fp@272, fcsr@528）。
+    unsafe { load_user_fp_raw(context as *const TrapFrame) }
+}
+
+#[naked]
+unsafe extern "C" fn save_user_fp_raw(_context: *mut TrapFrame) {
+    naked_asm!(
+        r#"
+            .option push
+            .option arch, +d
+            fsd f0,  272(a0)
+            fsd f1,  280(a0)
+            fsd f2,  288(a0)
+            fsd f3,  296(a0)
+            fsd f4,  304(a0)
+            fsd f5,  312(a0)
+            fsd f6,  320(a0)
+            fsd f7,  328(a0)
+            fsd f8,  336(a0)
+            fsd f9,  344(a0)
+            fsd f10, 352(a0)
+            fsd f11, 360(a0)
+            fsd f12, 368(a0)
+            fsd f13, 376(a0)
+            fsd f14, 384(a0)
+            fsd f15, 392(a0)
+            fsd f16, 400(a0)
+            fsd f17, 408(a0)
+            fsd f18, 416(a0)
+            fsd f19, 424(a0)
+            fsd f20, 432(a0)
+            fsd f21, 440(a0)
+            fsd f22, 448(a0)
+            fsd f23, 456(a0)
+            fsd f24, 464(a0)
+            fsd f25, 472(a0)
+            fsd f26, 480(a0)
+            fsd f27, 488(a0)
+            fsd f28, 496(a0)
+            fsd f29, 504(a0)
+            fsd f30, 512(a0)
+            fsd f31, 520(a0)
+            csrr t0, fcsr
+            sd t0, 528(a0)
+            ret
+            .option pop
+        "#
+    );
+}
+
+#[naked]
+unsafe extern "C" fn load_user_fp_raw(_context: *const TrapFrame) {
+    naked_asm!(
+        r#"
+            .option push
+            .option arch, +d
+            ld t0, 528(a0)
+            csrw fcsr, t0
+            fld f0,  272(a0)
+            fld f1,  280(a0)
+            fld f2,  288(a0)
+            fld f3,  296(a0)
+            fld f4,  304(a0)
+            fld f5,  312(a0)
+            fld f6,  320(a0)
+            fld f7,  328(a0)
+            fld f8,  336(a0)
+            fld f9,  344(a0)
+            fld f10, 352(a0)
+            fld f11, 360(a0)
+            fld f12, 368(a0)
+            fld f13, 376(a0)
+            fld f14, 384(a0)
+            fld f15, 392(a0)
+            fld f16, 400(a0)
+            fld f17, 408(a0)
+            fld f18, 416(a0)
+            fld f19, 424(a0)
+            fld f20, 432(a0)
+            fld f21, 440(a0)
+            fld f22, 448(a0)
+            fld f23, 456(a0)
+            fld f24, 464(a0)
+            fld f25, 472(a0)
+            fld f26, 480(a0)
+            fld f27, 488(a0)
+            fld f28, 496(a0)
+            fld f29, 504(a0)
+            fld f30, 512(a0)
+            fld f31, 520(a0)
+            ret
+            .option pop
+        "#
     );
 }
 

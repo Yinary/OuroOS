@@ -156,14 +156,36 @@ fn has_pending_wake() -> bool {
     HAS_ANY_WAKE.load(Ordering::Acquire)
 }
 
+/// 全局上下文切换递增序号（每次 promote 递增，供用户任务快路径判定地址空间是否保持激活）。
+static SWITCH_COUNT: AtomicU64 = AtomicU64::new(1);
+/// 全局信号/停止状态变更递增序号（任一信号产生、屏蔽修改或作业控制停止时递增）。
+static SIGNAL_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub(super) fn switch_count() -> u64 {
+    SWITCH_COUNT.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(super) fn signal_gen() -> u64 {
+    SIGNAL_GEN.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(super) fn bump_signal_gen() {
+    SIGNAL_GEN.fetch_add(1, Ordering::Release);
+}
+
 /// 请求唤醒有可投递信号的等待任务（信号实际入队后调用）。
 pub fn request_signal_wake() {
+    SIGNAL_GEN.fetch_add(1, Ordering::Release);
     WAKE_SIGNALS.store(true, Ordering::Release);
     HAS_ANY_WAKE.store(true, Ordering::Release);
 }
 
 /// 请求唤醒处于作业控制停止态（`WaitReason::Stopped`）的任务（SIGCONT / SIGKILL 时调用）。
 pub fn request_stopped_wake() {
+    SIGNAL_GEN.fetch_add(1, Ordering::Release);
     WAKE_STOPPED.store(true, Ordering::Release);
     HAS_ANY_WAKE.store(true, Ordering::Release);
 }
@@ -203,7 +225,7 @@ const SCHED_IDLE: u8 = 5;
 const SLICE: core::time::Duration = core::time::Duration::from_millis(crate::config::TICK_MS);
 /// 普通策略（SCHED_OTHER 等）低并发时间片长度：对标 Linux CFS 调度周期，
 /// 避免单核 2–8 路 I/O 并发任务在短时间片下频繁轮转放大单进程耗时，同时控制屏障自旋延迟。
-const NORMAL_SLICE: core::time::Duration = core::time::Duration::from_millis(25);
+const NORMAL_SLICE: core::time::Duration = core::time::Duration::from_millis(60);
 
 /// 策略是否受时间片轮转约束：SCHED_FIFO 无时间片，运行至阻塞、主动让出或被更高等级任务抢占。
 #[inline]
@@ -393,6 +415,7 @@ impl Scheduler {
         let ptr: *mut Task = &mut *task;
         let context = task.context_ptr() as *const KContext;
         self.current = Some(task);
+        SWITCH_COUNT.fetch_add(1, Ordering::Release);
         set_current(ptr);
         CURRENT_TGID.store(tgid, Ordering::Relaxed);
         sync::set_holder(pid);
@@ -987,8 +1010,12 @@ fn reschedule(to_front: bool) {
         } else {
             s.ready.push_back(cur);
         }
-        s.drain_wake_requests();
-        s.wake_expired();
+        if has_pending_wake() {
+            s.drain_wake_requests();
+        }
+        if !timer::has_no_deadline() {
+            s.wake_expired();
+        }
         let next = s
             .pick_next()
             .expect("ready queue must contain the yielding task");
@@ -1011,8 +1038,12 @@ pub(super) fn park(reason: WaitReason) -> Option<FutexEnd> {
         let mut cur = s.current.take().expect("park without current task");
         let from = cur.context_ptr();
         debug_assert_eq!(cur_ptr, &mut *cur as *mut Task);
-        s.drain_wake_requests();
-        s.wake_expired();
+        if has_pending_wake() {
+            s.drain_wake_requests();
+        }
+        if !timer::has_no_deadline() {
+            s.wake_expired();
+        }
         if s.waiting.len() < s.waiting.capacity() {
             cur.state = TaskState::Waiting;
             if reason.deadline().is_some() {
