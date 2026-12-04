@@ -445,7 +445,12 @@ pub fn exec_at(
             old_thread_kr = core::mem::replace(&mut thread.thread_keyring, 0);
         }
         rec.did_exec = true;
-        crate::task::proc_table_sync(tgid, pgid, sid, proc_ids);
+        let proc_caps = [
+            rec.creds.cap_inheritable,
+            rec.creds.cap_permitted,
+            rec.creds.cap_effective,
+        ];
+        crate::task::proc_table_sync(tgid, pgid, sid, proc_ids, proc_caps);
         crate::task::proc_table_set_cmdline(tgid, cmdline);
         crate::task::proc_table_set_comm(tgid, new_comm);
         if let Some(ctx) = rec.fs.as_mut() {

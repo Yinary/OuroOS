@@ -25,8 +25,8 @@ use crate::{
 };
 
 use signal::{
-    SigInfoSlot, SignalGroup, SignalSetExt, ThreadSig, CLD_CONTINUED, CLD_EXITED, CLD_KILLED,
-    CLD_STOPPED, SIGCHLD, SIGCONT, SIGKILL, SIG_IGN, STOP_SIGNALS_MASK,
+    SigInfoSlot, SignalGroup, SignalSetExt, ThreadSig, CLD_CONTINUED, CLD_DUMPED, CLD_EXITED,
+    CLD_KILLED, CLD_STOPPED, SIGCHLD, SIGCONT, SIGKILL, SIG_IGN, STOP_SIGNALS_MASK,
 };
 
 pub use futex::{futex_call, FutexStep};
@@ -39,8 +39,12 @@ pub use user_task::{spawn_user, spawn_user_source, SpawnError};
 pub enum ExitInfo {
     /// exit(n) 或等效正常退出。
     Exited(i32),
-    /// 死于信号 sig；fault 为硬件异常细节。
-    Signaled { sig: u8, fault: Option<UserFault> },
+    /// 死于信号 sig；fault 为硬件异常细节；dumped 表示是否置位 WCOREDUMP/CLD_DUMPED。
+    Signaled {
+        sig: u8,
+        fault: Option<UserFault>,
+        dumped: bool,
+    },
 }
 
 impl ExitInfo {
@@ -1166,7 +1170,7 @@ fn format_exit_line(pid: Pid, name: &'static str, exit: ExitInfo) -> alloc::stri
         ExitInfo::Exited(code) => {
             alloc::format!("[task] pid {} ({}): exited with status {}", pid, name, code)
         }
-        ExitInfo::Signaled { sig, fault } => match fault {
+        ExitInfo::Signaled { sig, fault, .. } => match fault {
             Some(f) => alloc::format!(
                 "[task] pid {} ({}): killed by {:?} @ {:#x}, pc {:#x}",
                 pid,
@@ -1215,6 +1219,8 @@ pub(crate) struct ProcEntry {
     pub sid: u32,
     /// 真实、有效、保存、文件系统用的用户号在前，组号在后。
     pub ids: [u32; 8],
+    /// 进程能力位快照：`[inheritable, permitted, effective]`（供 `/proc/<pid>/status`）。
+    pub caps: [u64; 3],
     /// PR_SET_NO_NEW_PRIVS 状态（/proc/<pid>/status 的 NoNewPrivs 字段）。
     pub no_new_privs: bool,
     /// PR_SET_TIMERSLACK 当前值（/proc/<pid>/timerslack_ns）。
@@ -1248,6 +1254,7 @@ pub(crate) fn proc_table_push(pid: Pid, name: &'static str, ppid: Pid, user: boo
         pgid: pid as u32,
         sid: pid as u32,
         ids: [0; 8],
+        caps: [0, CAP_FULL_SET, CAP_FULL_SET],
         no_new_privs: false,
         timer_slack_ns: DEFAULT_TIMER_SLACK_NS,
         stats: ProcStatSnapshot {
@@ -1394,12 +1401,22 @@ pub fn proc_table_timer_slack(pid: u32) -> Option<u64> {
 }
 
 /// 把进程组、会话与凭证写入 procfs 快照；调用方须已持 REGISTRY 锁。
-pub(crate) fn proc_table_sync(pid: Pid, pgid: Pid, sid: Pid, ids: [u32; 8]) {
+pub(crate) fn proc_table_sync(pid: Pid, pgid: Pid, sid: Pid, ids: [u32; 8], caps: [u64; 3]) {
     if let Some(e) = PROC_TABLE.lock().iter_mut().find(|e| e.pid as Pid == pid) {
         e.pgid = pgid as u32;
         e.sid = sid as u32;
         e.ids = ids;
+        e.caps = caps;
     }
+}
+
+/// FS 读接口：按 pid 取能力位快照 `[inheritable, permitted, effective]`。
+pub fn proc_table_caps(pid: u32) -> [u64; 3] {
+    PROC_TABLE
+        .lock()
+        .iter()
+        .find(|e| e.pid == pid)
+        .map_or([0, CAP_FULL_SET, CAP_FULL_SET], |e| e.caps)
 }
 
 /// FS 读接口：按 pid 取进程组、会话与八个身份号，不存在返回 None。
@@ -1851,7 +1868,8 @@ mod registry {
             let chld_slot = SigInfoSlot {
                 code: match exit {
                     ExitInfo::Exited(_) => CLD_EXITED,
-                    ExitInfo::Signaled { .. } => CLD_KILLED,
+                    ExitInfo::Signaled { dumped: true, .. } => CLD_DUMPED,
+                    ExitInfo::Signaled { dumped: false, .. } => CLD_KILLED,
                 },
                 pid: pid as u32,
                 status: match exit {
@@ -2022,7 +2040,8 @@ mod registry {
                                 SigInfoSlot {
                                     code: match zexit {
                                         ExitInfo::Exited(_) => CLD_EXITED,
-                                        ExitInfo::Signaled { .. } => CLD_KILLED,
+                                        ExitInfo::Signaled { dumped: true, .. } => CLD_DUMPED,
+                                        ExitInfo::Signaled { dumped: false, .. } => CLD_KILLED,
                                     },
                                     pid: zpid as u32,
                                     status: match zexit {
@@ -2173,6 +2192,7 @@ fn self_test_exit_reports() {
         ExitInfo::Signaled {
             sig: 11,
             fault: None,
+            dumped: false,
         },
         false,
     );
@@ -2204,6 +2224,7 @@ fn self_test_exit_reports() {
         ExitInfo::Signaled {
             sig: 9,
             fault: None,
+            dumped: false,
         },
     );
     ring.record(4, "ok-2", ExitInfo::Exited(0));

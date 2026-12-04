@@ -5,6 +5,7 @@
 use crate::syscall::Errno;
 use alloc::string::String;
 use core::fmt::Write;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 pub(super) const MEMINFO: u32 = u32::MAX - 1;
 pub(super) const DIR: u32 = u32::MAX;
@@ -118,10 +119,83 @@ pub(super) const SYSVIPC_SHM: u32 = u32::MAX - 49;
 pub(super) const SYS_SHMMAX: u32 = u32::MAX - 50;
 pub(super) const SYS_SHMALL: u32 = u32::MAX - 51;
 pub(super) const SYS_SHMMNI: u32 = u32::MAX - 52;
+/// /proc/cmdline 与 /proc/sys/{vm/overcommit_memory,fs/lease-break-time} 节点。
+pub(super) const PROC_CMDLINE: u32 = u32::MAX - 53;
+pub(super) const SYS_VM_DIR: u32 = u32::MAX - 54;
+pub(super) const SYS_VM_OVERCOMMIT_MEMORY: u32 = u32::MAX - 55;
+pub(super) const SYS_FS_LEASE_BREAK_TIME: u32 = u32::MAX - 56;
 
 /// 判断 inode 是否属于虚拟节点区间（固定虚拟节点或 /proc/<pid> 派生节点）。
 pub(crate) fn is_virtual_ino(ino: u32) -> bool {
-    ino >= SYS_SHMMNI || pid_ino_parts(ino).is_some()
+    ino >= SYS_FS_LEASE_BREAK_TIME || pid_ino_parts(ino).is_some()
+}
+
+/// 通用可读写 `/proc/sys/*` 整型参数项。
+#[derive(Clone, Copy)]
+pub(crate) enum GeneralSysctl {
+    PipeMaxSize,
+    OvercommitMemory,
+    LeaseBreakTime,
+}
+
+static PIPE_MAX_SIZE_VAL: AtomicUsize = AtomicUsize::new(1024 * 1024);
+static OVERCOMMIT_MEMORY_VAL: AtomicUsize = AtomicUsize::new(0);
+static LEASE_BREAK_TIME_VAL: AtomicUsize = AtomicUsize::new(45);
+
+impl GeneralSysctl {
+    pub(crate) fn from_path(path: &str) -> Option<Self> {
+        match path {
+            "/proc/sys/fs/pipe-max-size" => Some(Self::PipeMaxSize),
+            "/proc/sys/vm/overcommit_memory" => Some(Self::OvercommitMemory),
+            "/proc/sys/fs/lease-break-time" => Some(Self::LeaseBreakTime),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn read(self) -> usize {
+        match self {
+            Self::PipeMaxSize => PIPE_MAX_SIZE_VAL.load(Ordering::Relaxed),
+            Self::OvercommitMemory => OVERCOMMIT_MEMORY_VAL.load(Ordering::Relaxed),
+            Self::LeaseBreakTime => LEASE_BREAK_TIME_VAL.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn write(self, val: usize) -> Result<(), Errno> {
+        match self {
+            Self::PipeMaxSize => {
+                if val < 4096 || val > 16 * 1024 * 1024 {
+                    return Err(Errno::Invalid);
+                }
+                let rounded = val.next_power_of_two().min(16 * 1024 * 1024);
+                PIPE_MAX_SIZE_VAL.store(rounded, Ordering::Relaxed);
+                Ok(())
+            }
+            Self::OvercommitMemory => {
+                if val > 2 {
+                    return Err(Errno::Invalid);
+                }
+                OVERCOMMIT_MEMORY_VAL.store(val, Ordering::Relaxed);
+                Ok(())
+            }
+            Self::LeaseBreakTime => {
+                if val > 65535 {
+                    return Err(Errno::Invalid);
+                }
+                LEASE_BREAK_TIME_VAL.store(val, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// 当前生效的 `/proc/sys/fs/pipe-max-size` 上限。
+pub(super) fn pipe_max_size_limit() -> usize {
+    PIPE_MAX_SIZE_VAL.load(Ordering::Relaxed)
+}
+
+/// `/proc/cmdline` 内核启动命令行内容。
+pub(super) fn cmdline() -> &'static str {
+    "console=ttyS0 root=/dev/vda rw\n"
 }
 
 /// 返回虚拟节点对应的文件系统魔数（`/dev/*` 与 `/boot/*` 为 TMPFS_MAGIC，`/proc/*` 为 PROC_SUPER_MAGIC）。
@@ -247,11 +321,6 @@ pub(super) fn pid_max() -> &'static str {
 /// /proc/sys/kernel/tainted 内容（0 表示无内核污染）。
 pub(super) fn tainted() -> &'static str {
     "0\n"
-}
-
-/// /proc/sys/fs/pipe-max-size 内容（与 context::PIPE_MAX_SIZE = 1 MiB 一致）。
-pub(super) fn pipe_max_size() -> &'static str {
-    "1048576\n"
 }
 
 /// /proc/version 内容。
@@ -417,7 +486,7 @@ pub(super) fn pid_stat(pid: u32) -> Result<String, Errno> {
     Ok(out)
 }
 
-/// /proc/<pid>/status 快照（proc(5) 关键行；Uid、Gid、Name 与 NoNewPrivs 取自进程快照）。
+/// /proc/<pid>/status 快照（proc(5) 标准字段：身份、内存、线程数、信号位图、能力位与 CPU/内存掩码）。
 pub(super) fn pid_status(pid: u32) -> Result<String, Errno> {
     let Some((name, state, ppid, _)) = crate::task::proc_table_lookup(pid) else {
         return Err(Errno::NoEntry);
@@ -435,17 +504,54 @@ pub(super) fn pid_status(pid: u32) -> Result<String, Errno> {
         .filter(|s| !s.is_empty())
         .unwrap_or(name);
     let nnp = u8::from(crate::task::proc_table_no_new_privs(pid));
+    let stats = crate::task::proc_table_stats(pid).unwrap_or_default();
+    let [cap_inh, cap_prm, cap_eff] = crate::task::proc_table_caps(pid);
+    let vm_size_kib = stats.vsize / 1024;
+    let vm_rss_kib = (stats.rss as u64).saturating_mul(4);
+    let threads = stats.num_threads.max(1);
     let mut out = String::new();
-    out.try_reserve(224).map_err(|_| Errno::NoMem)?;
+    out.try_reserve(640).map_err(|_| Errno::NoMem)?;
     let state_text = match state {
         b'R' => "R (running)",
         b'Z' => "Z (zombie)",
+        b'T' => "T (stopped)",
         _ => "S (sleeping)",
     };
     let _ = write!(
         out,
-        "Name:\t{}\nState:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nNoNewPrivs:\t{}\n",
-        comm, state_text, pid, ppid, ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7], nnp
+        "Name:\t{}\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\n\
+         Uid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t\n\
+         VmPeak:\t{:>8} kB\nVmSize:\t{:>8} kB\nVmLck:\t       0 kB\nVmPin:\t       0 kB\n\
+         VmHWM:\t{:>8} kB\nVmRSS:\t{:>8} kB\nVmData:\t       0 kB\nVmStk:\t       0 kB\n\
+         VmExe:\t       0 kB\nVmLib:\t       0 kB\nVmPTE:\t       0 kB\nVmSwap:\t       0 kB\n\
+         Threads:\t{}\nSigQ:\t0/4096\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n\
+         SigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\n\
+         CapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t0000000000000000\n\
+         NoNewPrivs:\t{}\nSeccomp:\t0\nCpus_allowed:\t1\nCpus_allowed_list:\t0\n\
+         Mems_allowed:\t1\nMems_allowed_list:\t0\n",
+        comm,
+        state_text,
+        pid,
+        pid,
+        ppid,
+        ids[0],
+        ids[1],
+        ids[2],
+        ids[3],
+        ids[4],
+        ids[5],
+        ids[6],
+        ids[7],
+        vm_size_kib,
+        vm_size_kib,
+        vm_rss_kib,
+        vm_rss_kib,
+        threads,
+        cap_inh,
+        cap_prm,
+        cap_eff,
+        crate::task::CAP_FULL_SET,
+        nnp
     );
     Ok(out)
 }

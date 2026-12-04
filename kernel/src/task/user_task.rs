@@ -211,7 +211,12 @@ pub fn user_task_entry() -> ! {
                                     && default_action(sig) == DefaultAction::Stop
                                 {
                                     SignalCheckpoint::Stop(sig)
-                                } else if let Some(info) = delivery_verdict(sig, slot, d) {
+                                } else if let Some(info) = delivery_verdict(
+                                    sig,
+                                    slot,
+                                    d,
+                                    rec.rlimits[4][0] > 0 && rec.dumpable != 0,
+                                ) {
                                     SignalCheckpoint::Exit(info)
                                 } else {
                                     SignalCheckpoint::Continue
@@ -259,6 +264,7 @@ pub fn user_task_entry() -> ! {
                                     Err(_) => SignalCheckpoint::Exit(ExitInfo::Signaled {
                                         sig: SIGSEGV,
                                         fault: None,
+                                        dumped: rec.rlimits[4][0] > 0 && rec.dumpable != 0,
                                     }),
                                 }
                             }
@@ -748,16 +754,27 @@ fn enter_job_control_stop(pid: Pid, sig: u8) {
     }
 }
 
-/// DFL/IGN 处置信号的投递判定：Term/Core 返回 Signaled 死因，
+/// DFL/IGN 处置信号的投递判定：Term/Core 返回 Signaled 死因（满足 RLIMIT_CORE > 0 且 dumpable 时置位 dumped），
 /// Ign/Cont/Stop 丢弃；用户 handler 不经过本函数。
-fn delivery_verdict(sig: u8, slot: SigInfoSlot, d: SignalDisposition) -> Option<ExitInfo> {
+fn delivery_verdict(
+    sig: u8,
+    slot: SigInfoSlot,
+    d: SignalDisposition,
+    can_core: bool,
+) -> Option<ExitInfo> {
     if d.handler == SIG_IGN {
         return None;
     }
     match default_action(sig) {
-        DefaultAction::Term | DefaultAction::Core => Some(ExitInfo::Signaled {
+        DefaultAction::Term => Some(ExitInfo::Signaled {
             sig,
             fault: slot.fault,
+            dumped: false,
+        }),
+        DefaultAction::Core => Some(ExitInfo::Signaled {
+            sig,
+            fault: slot.fault,
+            dumped: can_core,
         }),
         DefaultAction::Ign | DefaultAction::Cont | DefaultAction::Stop => None,
     }
@@ -802,6 +819,7 @@ enum ParkPeek {
         sig: u8,
         slot: SigInfoSlot,
         d: SignalDisposition,
+        can_core: bool,
     },
 }
 
@@ -853,7 +871,13 @@ fn park_check_signals(
                             super::signal::take_any(&mut rec.signal, &mut thread.signal, blocked)
                                 .expect("peeked signal still deliverable");
                         super::posix_timer::on_signal_dequeued(rec, &mut slot);
-                        ParkPeek::Default { sig, slot, d }
+                        let can_core = rec.rlimits[4][0] > 0 && rec.dumpable != 0;
+                        ParkPeek::Default {
+                            sig,
+                            slot,
+                            d,
+                            can_core,
+                        }
                     }
                 }
             },
@@ -1009,12 +1033,17 @@ fn park_check_signals(
                 ParkOutcome::Completed
             }
         },
-        ParkPeek::Default { sig, slot, d } => {
+        ParkPeek::Default {
+            sig,
+            slot,
+            d,
+            can_core,
+        } => {
             if d.handler == SIG_DFL && default_action(sig) == DefaultAction::Stop {
                 enter_job_control_stop(pid, sig);
                 return ParkOutcome::Incomplete;
             }
-            if let Some(info) = delivery_verdict(sig, slot, d) {
+            if let Some(info) = delivery_verdict(sig, slot, d, can_core) {
                 // Term/Core：已消费，按默认动作结束整个线程组。
                 sched::exit_group_current(info);
             }
@@ -2151,8 +2180,10 @@ fn process_call(
                             let status = r.exit.map_or(0, |e| match e {
                                 // WEXITSTATUS：exit 码占高 8 位
                                 ExitInfo::Exited(n) => (n as u32 & 255) << 8,
-                                // WTERMSIG：死于信号时低位为信号号
-                                ExitInfo::Signaled { sig, .. } => sig as u32,
+                                // WTERMSIG / WCOREDUMP：死于信号时低 7 位为信号号，bit 7 表示核心转储
+                                ExitInfo::Signaled { sig, dumped, .. } => {
+                                    (sig as u32) | if dumped { 0x80 } else { 0 }
+                                }
                             });
                             Some((Wait4Event::Exited { pid: r.pid, status }, r.total_rusage()))
                         } else if opts & W_UNTRACED != 0 {
@@ -2656,6 +2687,7 @@ fn proc_sync_holding(records: &[super::ProcessRecord], pid: Pid) {
             [
                 c.ruid, c.euid, c.suid, c.fsuid, c.rgid, c.egid, c.sgid, c.fsgid,
             ],
+            [c.cap_inheritable, c.cap_permitted, c.cap_effective],
         );
     }
 }
@@ -3260,9 +3292,15 @@ fn waitid(parent: Pid, frame: &mut TrapFrame, args: [usize; 6]) -> ProcessResult
             WaitIdEvent::Exited(ExitInfo::Exited(n)) => {
                 (super::signal::CLD_EXITED as u32, n as u32 & 255, 0u8)
             }
-            WaitIdEvent::Exited(ExitInfo::Signaled { sig, .. }) => {
-                (super::signal::CLD_KILLED as u32, sig as u32, 0u8)
-            }
+            WaitIdEvent::Exited(ExitInfo::Signaled { sig, dumped, .. }) => (
+                if dumped {
+                    super::signal::CLD_DUMPED
+                } else {
+                    super::signal::CLD_KILLED
+                } as u32,
+                sig as u32,
+                0u8,
+            ),
             WaitIdEvent::Stopped(sig) => (super::signal::CLD_STOPPED as u32, sig as u32, 1u8),
             WaitIdEvent::Continued => (
                 super::signal::CLD_CONTINUED as u32,
@@ -4480,6 +4518,8 @@ fn capset(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     rec.creds.cap_effective = eff;
     rec.creds.cap_permitted = perm;
     rec.creds.cap_inheritable = inh;
+    let tgid = rec.pid;
+    proc_sync_holding(&reg.records, tgid);
     Ok(0)
 }
 
@@ -4875,41 +4915,121 @@ fn sched_setparam(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
     }
 }
 
-/// setpriority(2)：只支持 PRIO_PROCESS，谦让值范围 -20 到 19。
-fn setpriority(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
-    if (args[0] as u32 as i32) != 0 {
+/// 按 `which` (`PRIO_PROCESS`/`PRIO_PGRP`/`PRIO_USER`) 与 `who` 收集目标线程列表。
+/// 锁内采集后释放 `REGISTRY`，避免与后续 `SCHED` 锁产生逆序死锁。
+fn collect_priority_targets(
+    parent: Pid,
+    which: i32,
+    who: i32,
+) -> Result<alloc::vec::Vec<Pid>, Errno> {
+    if !(0..=2).contains(&which) {
         return Err(Errno::Invalid);
     }
-    let target = sched_target(parent, args[1])?;
-    let nice = args[2] as u32 as i32;
-    if !(-20..=19).contains(&nice) {
-        return Err(Errno::Invalid);
+    if who < 0 {
+        return Err(Errno::NoProcess);
     }
-    let (cur_policy, cur_prio, cur_nice) =
-        super::sched::attrs_of(target).ok_or(Errno::NoProcess)?;
-    check_sched_rlimits(
-        parent,
-        target,
-        cur_policy as i32,
-        cur_prio,
-        cur_nice,
-        nice,
-        true,
-    )?;
-    if super::sched::set_nice(target, nice) {
-        Ok(0)
-    } else {
-        Err(Errno::NoProcess)
+    let reg = REGISTRY.lock();
+    let caller = reg.group(parent).ok_or(Errno::NoProcess)?;
+    let mut targets = alloc::vec::Vec::new();
+    match which {
+        0 => {
+            // PRIO_PROCESS：who==0 取调用线程，否则按 tid/pid 匹配单个活任务。
+            let tid = if who == 0 { parent } else { who as usize };
+            if reg
+                .thread(tid)
+                .is_some_and(|t| reg.group(t.tgid).is_some_and(|r| r.exit.is_none()))
+            {
+                targets.try_reserve(1).map_err(|_| Errno::NoMem)?;
+                targets.push(tid);
+            }
+        }
+        1 => {
+            // PRIO_PGRP：who==0 取调用进程组，否则按 pgid 匹配同组全部活线程。
+            let pgid = if who == 0 { caller.pgid } else { who as usize };
+            for r in reg
+                .records
+                .iter()
+                .filter(|r| r.exit.is_none() && r.pgid == pgid)
+            {
+                for t in reg.threads.iter().filter(|t| t.tgid == r.pid) {
+                    targets.try_reserve(1).map_err(|_| Errno::NoMem)?;
+                    targets.push(t.tid);
+                }
+            }
+        }
+        _ => {
+            // PRIO_USER：who==0 取调用者真实 UID（Linux sys_setpriority/getpriority 口径），匹配 ruid 相同的全部活线程。
+            let uid = if who == 0 {
+                caller.creds.ruid
+            } else {
+                who as u32
+            };
+            for r in reg
+                .records
+                .iter()
+                .filter(|r| r.exit.is_none() && r.creds.ruid == uid)
+            {
+                for t in reg.threads.iter().filter(|t| t.tgid == r.pid) {
+                    targets.try_reserve(1).map_err(|_| Errno::NoMem)?;
+                    targets.push(t.tid);
+                }
+            }
+        }
     }
+    if targets.is_empty() {
+        return Err(Errno::NoProcess);
+    }
+    Ok(targets)
 }
 
-/// getpriority(2)：只支持 PRIO_PROCESS，返回 20 减谦让值。
-fn getpriority(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
-    if (args[0] as u32 as i32) != 0 {
-        return Err(Errno::Invalid);
+/// setpriority(2)：支持 PRIO_PROCESS / PRIO_PGRP / PRIO_USER，谦让值按 Linux 语义钳制在 -20..=19。
+fn setpriority(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
+    let which = args[0] as u32 as i32;
+    let who = args[1] as u32 as i32;
+    let nice = (args[2] as u32 as i32).clamp(-20, 19);
+    let targets = collect_priority_targets(parent, which, who)?;
+    let mut matched = false;
+    let mut last_err: Option<Errno> = None;
+    for target in targets {
+        let Some((cur_policy, cur_prio, cur_nice)) = super::sched::attrs_of(target) else {
+            continue;
+        };
+        matched = true;
+        if let Err(e) = check_sched_rlimits(
+            parent,
+            target,
+            cur_policy as i32,
+            cur_prio,
+            cur_nice,
+            nice,
+            true,
+        ) {
+            last_err = Some(e);
+            continue;
+        }
+        let _ = super::sched::set_nice(target, nice);
     }
-    let target = sched_target(parent, args[1])?;
-    let nice = super::sched::nice_of(target).ok_or(Errno::NoProcess)?;
+    if !matched {
+        return Err(Errno::NoProcess);
+    }
+    if let Some(e) = last_err {
+        return Err(e);
+    }
+    Ok(0)
+}
+
+/// getpriority(2)：支持 PRIO_PROCESS / PRIO_PGRP / PRIO_USER，返回匹配集合最高优先级（20 减最小谦让值）。
+fn getpriority(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
+    let which = args[0] as u32 as i32;
+    let who = args[1] as u32 as i32;
+    let targets = collect_priority_targets(parent, which, who)?;
+    let mut best_nice: Option<i32> = None;
+    for target in targets {
+        if let Some(nice) = super::sched::nice_of(target) {
+            best_nice = Some(best_nice.map_or(nice, |b| b.min(nice)));
+        }
+    }
+    let nice = best_nice.ok_or(Errno::NoProcess)?;
     Ok((20 - nice) as usize)
 }
 

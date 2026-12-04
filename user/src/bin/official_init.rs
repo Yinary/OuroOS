@@ -344,7 +344,7 @@ static INSTALL_LIST: &[(&[u8], &[u8])] = &[
     (b"/lib/ld-musl-riscv64.so.1\0", b"/musl/lib/libc.so\0"),
     // musl 加载器默认搜索路径下的 libc.so
     (b"/lib/libc.so\0", b"/musl/lib/libc.so\0"),
-    // shell 与 applet 入口（busybox 按 argv[0] 分派）
+    // shell 与标准 POSIX/BusyBox applet 入口（经 linkat 零拷贝硬链接，busybox 按 argv[0] 分派）
     (b"/bin/sh\0", b"/musl/busybox\0"),
     (b"/busybox\0", b"/musl/busybox\0"),
     (b"/bin/busybox\0", b"/musl/busybox\0"),
@@ -353,12 +353,64 @@ static INSTALL_LIST: &[(&[u8], &[u8])] = &[
     (b"/bin/sleep\0", b"/musl/busybox\0"),
     (b"/bin/basename\0", b"/musl/busybox\0"),
     (b"/bin/true\0", b"/musl/busybox\0"),
+    (b"/bin/false\0", b"/musl/busybox\0"),
+    (b"/bin/id\0", b"/musl/busybox\0"),
+    (b"/bin/cat\0", b"/musl/busybox\0"),
+    (b"/bin/ip\0", b"/musl/busybox\0"),
+    (b"/sbin/ip\0", b"/musl/busybox\0"),
+    (b"/bin/echo\0", b"/musl/busybox\0"),
+    (b"/bin/rm\0", b"/musl/busybox\0"),
+    (b"/bin/mkdir\0", b"/musl/busybox\0"),
+    (b"/bin/rmdir\0", b"/musl/busybox\0"),
+    (b"/bin/mv\0", b"/musl/busybox\0"),
+    (b"/bin/ln\0", b"/musl/busybox\0"),
+    (b"/bin/chmod\0", b"/musl/busybox\0"),
+    (b"/bin/chown\0", b"/musl/busybox\0"),
+    (b"/bin/touch\0", b"/musl/busybox\0"),
+    (b"/bin/dd\0", b"/musl/busybox\0"),
+    (b"/bin/grep\0", b"/musl/busybox\0"),
+    (b"/bin/sed\0", b"/musl/busybox\0"),
+    (b"/bin/awk\0", b"/musl/busybox\0"),
+    (b"/bin/head\0", b"/musl/busybox\0"),
+    (b"/bin/tail\0", b"/musl/busybox\0"),
+    (b"/bin/wc\0", b"/musl/busybox\0"),
+    (b"/bin/cut\0", b"/musl/busybox\0"),
+    (b"/bin/sort\0", b"/musl/busybox\0"),
+    (b"/bin/uniq\0", b"/musl/busybox\0"),
+    (b"/bin/tr\0", b"/musl/busybox\0"),
+    (b"/bin/kill\0", b"/musl/busybox\0"),
+    (b"/bin/ps\0", b"/musl/busybox\0"),
+    (b"/bin/uname\0", b"/musl/busybox\0"),
+    (b"/bin/pwd\0", b"/musl/busybox\0"),
+    (b"/bin/env\0", b"/musl/busybox\0"),
+    (b"/bin/expr\0", b"/musl/busybox\0"),
+    (b"/bin/test\0", b"/musl/busybox\0"),
+    (b"/bin/mktemp\0", b"/musl/busybox\0"),
+    (b"/bin/mount\0", b"/musl/busybox\0"),
+    (b"/bin/umount\0", b"/musl/busybox\0"),
+    (b"/bin/df\0", b"/musl/busybox\0"),
+    (b"/bin/du\0", b"/musl/busybox\0"),
+    (b"/bin/stat\0", b"/musl/busybox\0"),
+    (b"/bin/readlink\0", b"/musl/busybox\0"),
+    (b"/bin/dirname\0", b"/musl/busybox\0"),
+    (b"/bin/seq\0", b"/musl/busybox\0"),
+    (b"/bin/yes\0", b"/musl/busybox\0"),
+    (b"/bin/which\0", b"/musl/busybox\0"),
+    (b"/bin/hostname\0", b"/musl/busybox\0"),
 ];
 
-/// 系统账户数据库：root 与 nobody 两个账户，供按用户名查 UID/GID 的程序使用。
-static ETC_PASSWD: &[u8] = b"root:x:0:0:root:/:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/false\n";
-/// 系统组数据库：root 与 nobody 两个组，与账户数据库中的 GID 对应。
-static ETC_GROUP: &[u8] = b"root:x:0:\nnobody:x:65534:\n";
+/// 系统账户数据库：标准基础系统账户，供按用户名查 UID/GID 的程序使用。
+static ETC_PASSWD: &[u8] = b"root:x:0:0:root:/:/bin/sh\n\
+daemon:x:1:1:daemon:/:/bin/false\n\
+bin:x:2:2:bin:/bin:/bin/false\n\
+sys:x:3:3:sys:/dev:/bin/false\n\
+nobody:x:65534:65534:nobody:/:/bin/false\n";
+/// 系统组数据库：标准基础系统组，与账户数据库中的 GID 对应。
+static ETC_GROUP: &[u8] = b"root:x:0:\n\
+daemon:x:1:\n\
+bin:x:2:\n\
+sys:x:3:\n\
+nobody:x:65534:\n";
 
 /// 逐级创建 `dst` 的父目录；已存在不算失败。
 fn mkdir_p(dst: &[u8]) {
@@ -716,7 +768,7 @@ fn run_ltp(libc_dir: &[u8], libc_tag: &[u8], group_deadline: u64) {
         push_bytes(&mut path, &mut plen, b"/ltp/testcases/bin/");
         push_bytes(&mut path, &mut plen, name);
         let mut elen = 0usize;
-        push_bytes(&mut env, &mut elen, b"PATH=/bin:/musl:/glibc:");
+        push_bytes(&mut env, &mut elen, b"PATH=/bin:/sbin:/musl:/glibc:");
         push_bytes(&mut env, &mut elen, libc_prefix);
         push_bytes(&mut env, &mut elen, b"/ltp/testcases/bin");
         let mut rlen = 0usize;

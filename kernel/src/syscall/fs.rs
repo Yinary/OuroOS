@@ -220,6 +220,8 @@ pub fn dispatch(
             openat_common(ctx, space, dirfd, &raw_input, a[2], a[3], tgid, credentials)
         }
         sysnr::OPENAT2 => openat2(ctx, space, a, tgid, credentials),
+        sysnr::NAME_TO_HANDLE_AT => name_to_handle_at(ctx, space, a, credentials),
+        sysnr::OPEN_BY_HANDLE_AT => open_by_handle_at(ctx, space, a, credentials),
         sysnr::SYNC => {
             let _ = fs::sync();
             Ok(0)
@@ -574,6 +576,12 @@ fn openat_common(
             return Err(Errno::Access);
         }
         return ctx.open_proc_shm_sysctl(field, flags, flags & 0x80000 != 0);
+    }
+    if let Some(field) = fs::procfs::GeneralSysctl::from_path(&path) {
+        if flags & 3 != 0 && credentials.euid != 0 {
+            return Err(Errno::Access);
+        }
+        return ctx.open_proc_general_sysctl(field, flags, flags & 0x80000 != 0);
     }
     if let Some(field) = match path.as_str() {
         "/proc/sys/fs/mqueue/queues_max" => Some(crate::ipc::mqueue::MqSysctl::QueuesMax),
@@ -964,6 +972,160 @@ fn openat2(
         tgid,
         credentials,
     )
+}
+
+const MAX_HANDLE_SZ: u32 = 128;
+const FILE_HANDLE_PAYLOAD_BYTES: u32 = 12;
+const FILE_HANDLE_TYPE: i32 = 1;
+
+/// Linux name_to_handle_at(2)：将路径或 FD 对应的持久文件系统对象编码为 `(dev, ino)` 文件句柄与 `mount_id`。
+fn name_to_handle_at(
+    ctx: &Context,
+    space: &UserAddressSpace,
+    a: [usize; 6],
+    credentials: &Credentials,
+) -> Result<usize, Errno> {
+    const AT_FDCWD: isize = -100;
+    const AT_SYMLINK_FOLLOW: u32 = 0x400;
+    const AT_EMPTY_PATH: u32 = 0x1000;
+
+    let flags = a[4] as u32;
+    if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
+        return Err(Errno::Invalid);
+    }
+    let mut raw_bytes = [0u8; 4];
+    user_access::copy_from_user(space, a[2], &mut raw_bytes).map_err(|_| Errno::Fault)?;
+    let handle_bytes = u32::from_ne_bytes(raw_bytes);
+    if handle_bytes > MAX_HANDLE_SZ {
+        return Err(Errno::Invalid);
+    }
+
+    let dirfd = a[0] as u32 as i32 as isize;
+    let pathname = user_string(space, a[1])?;
+    let empty = flags & AT_EMPTY_PATH != 0;
+    let follow = flags & AT_SYMLINK_FOLLOW != 0;
+    if pathname.is_empty() && !empty {
+        return Err(Errno::NoEntry);
+    }
+
+    let (dev, ino) = if empty && pathname.is_empty() && dirfd != AT_FDCWD {
+        let handle = ctx.get(dirfd as usize)?;
+        let f = handle.lock();
+        let meta = f.metadata()?;
+        let ino = f.inode().map_err(|_| Errno::NotSupported)?;
+        if fs::procfs::is_virtual_ino(ino) {
+            return Err(Errno::NotSupported);
+        }
+        (meta.dev, ino)
+    } else {
+        let (_, info) =
+            ctx.query_path_with_credentials(dirfd as usize, &pathname, empty, follow, credentials)?;
+        let ino = info.inode_handle();
+        if fs::procfs::is_virtual_ino(ino) {
+            return Err(Errno::NotSupported);
+        }
+        (info.dev, ino)
+    };
+
+    let mount_id = (dev as i32).max(1);
+    if handle_bytes < FILE_HANDLE_PAYLOAD_BYTES {
+        user_access::copy_to_user(space, a[2], &FILE_HANDLE_PAYLOAD_BYTES.to_ne_bytes())
+            .map_err(|_| Errno::Fault)?;
+        user_access::copy_to_user(space, a[3], &mount_id.to_ne_bytes())
+            .map_err(|_| Errno::Fault)?;
+        return Err(Errno::Overflow);
+    }
+
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&FILE_HANDLE_PAYLOAD_BYTES.to_ne_bytes());
+    out[4..8].copy_from_slice(&FILE_HANDLE_TYPE.to_ne_bytes());
+    out[8..16].copy_from_slice(&dev.to_ne_bytes());
+    out[16..20].copy_from_slice(&ino.to_ne_bytes());
+    user_access::copy_to_user(space, a[2], &out).map_err(|_| Errno::Fault)?;
+    user_access::copy_to_user(space, a[3], &mount_id.to_ne_bytes()).map_err(|_| Errno::Fault)?;
+    Ok(0)
+}
+
+/// Linux open_by_handle_at(2)：校验 CAP_DAC_READ_SEARCH 与挂载描述符后按文件句柄打开底层 inode。
+fn open_by_handle_at(
+    ctx: &mut Context,
+    space: &UserAddressSpace,
+    a: [usize; 6],
+    credentials: &Credentials,
+) -> Result<usize, Errno> {
+    const AT_FDCWD: isize = -100;
+    const O_CREAT: usize = 0x40;
+    const O_TRUNC: usize = 0x200;
+    const O_DIRECTORY: usize = 0x10000;
+    const O_CLOEXEC: usize = 0x80000;
+    const O_PATH: usize = 0x200000;
+
+    if !credentials.has_cap(crate::task::CAP_DAC_READ_SEARCH) {
+        return Err(Errno::Perm);
+    }
+
+    let mount_fd = a[0] as u32 as i32 as isize;
+    let mount_dev = if mount_fd == AT_FDCWD {
+        fs::query(&ctx.cwd()?, true)?.dev
+    } else if mount_fd < 0 {
+        return Err(Errno::BadF);
+    } else {
+        let h = ctx.get(mount_fd as usize)?;
+        let f = h.lock();
+        let ino = f.inode().map_err(|_| Errno::Stale)?;
+        if fs::procfs::is_virtual_ino(ino) {
+            return Err(Errno::Stale);
+        }
+        f.metadata().map_err(|_| Errno::Stale)?.dev
+    };
+
+    let mut hdr = [0u8; 8];
+    user_access::copy_from_user(space, a[1], &mut hdr).map_err(|_| Errno::Fault)?;
+    let handle_bytes = u32::from_ne_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let handle_type = i32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if handle_bytes == 0
+        || handle_bytes > MAX_HANDLE_SZ
+        || handle_bytes != FILE_HANDLE_PAYLOAD_BYTES
+        || handle_type != FILE_HANDLE_TYPE
+    {
+        return Err(Errno::Invalid);
+    }
+    let payload_ptr = a[1].checked_add(8).ok_or(Errno::Fault)?;
+    let mut payload = [0u8; 12];
+    user_access::copy_from_user(space, payload_ptr, &mut payload).map_err(|_| Errno::Fault)?;
+    let dev = u64::from_ne_bytes([
+        payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
+        payload[7],
+    ]);
+    let ino = u32::from_ne_bytes([payload[8], payload[9], payload[10], payload[11]]);
+    if fs::procfs::is_virtual_ino(ino) || dev != mount_dev {
+        return Err(Errno::Stale);
+    }
+    let meta = fs::metadata(ino).map_err(|_| Errno::Stale)?;
+    if meta.dev != dev || meta.links == 0 {
+        return Err(Errno::Stale);
+    }
+
+    let open_flags = a[2] & !O_CREAT;
+    let o_path = open_flags & O_PATH != 0;
+    let file_type = meta.mode & 0xf000;
+    let is_dir = file_type == 0x4000;
+    if file_type == 0xa000 && !o_path {
+        return Err(Errno::Loop);
+    }
+    if open_flags & O_DIRECTORY != 0 && !is_dir {
+        return Err(Errno::NotDir);
+    }
+    if is_dir && (open_flags & 3 != 0) && !o_path {
+        return Err(Errno::IsDir);
+    }
+    if !o_path && (open_flags & O_TRUNC != 0) && (open_flags & 3 != 0) {
+        fs::truncate(ino, 0)?;
+    }
+    let mut name = String::new();
+    name.try_reserve(16).map_err(|_| Errno::NoMem)?;
+    let _ = core::fmt::write(&mut name, format_args!("/#{}", ino));
+    ctx.open_inode(ino, name, open_flags, open_flags & O_CLOEXEC != 0, is_dir)
 }
 
 /// fallocate(2)：支持默认预分配扩展、FALLOC_FL_KEEP_SIZE、FALLOC_FL_PUNCH_HOLE|KEEP_SIZE 与 FALLOC_FL_ZERO_RANGE。

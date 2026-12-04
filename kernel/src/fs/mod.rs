@@ -424,6 +424,9 @@ pub fn lookup(path: &str) -> Result<u32, Errno> {
     if path == "/proc/version" {
         return Ok(procfs::VERSION);
     }
+    if path == "/proc/cmdline" {
+        return Ok(procfs::PROC_CMDLINE);
+    }
     if path == "/proc/keys" {
         return Ok(procfs::PROC_KEYS);
     }
@@ -510,6 +513,15 @@ pub fn lookup(path: &str) -> Result<u32, Errno> {
     }
     if path == "/proc/sys/fs/pipe-max-size" {
         return Ok(procfs::PIPE_MAX_SIZE_NODE);
+    }
+    if path == "/proc/sys/fs/lease-break-time" {
+        return Ok(procfs::SYS_FS_LEASE_BREAK_TIME);
+    }
+    if path == "/proc/sys/vm" {
+        return Ok(procfs::SYS_VM_DIR);
+    }
+    if path == "/proc/sys/vm/overcommit_memory" {
+        return Ok(procfs::SYS_VM_OVERCOMMIT_MEMORY);
     }
     if path == "/proc/sys/fs/aio-max-nr" {
         return Ok(procfs::AIO_MAX_NR);
@@ -679,7 +691,20 @@ pub(super) fn stat_raw(ino: u32) -> Result<(u16, u64, u16, u64), Errno> {
         return Ok((0o100444, procfs::tainted().len() as u64, 1, 0));
     }
     if ino == procfs::PIPE_MAX_SIZE_NODE {
-        return Ok((0o100444, procfs::pipe_max_size().len() as u64, 1, 0));
+        let len = alloc::format!("{}\n", procfs::GeneralSysctl::PipeMaxSize.read()).len() as u64;
+        return Ok((0o100644, len, 1, 0));
+    }
+    if ino == procfs::SYS_FS_LEASE_BREAK_TIME {
+        let len = alloc::format!("{}\n", procfs::GeneralSysctl::LeaseBreakTime.read()).len() as u64;
+        return Ok((0o100644, len, 1, 0));
+    }
+    if ino == procfs::SYS_VM_OVERCOMMIT_MEMORY {
+        let len =
+            alloc::format!("{}\n", procfs::GeneralSysctl::OvercommitMemory.read()).len() as u64;
+        return Ok((0o100644, len, 1, 0));
+    }
+    if ino == procfs::PROC_CMDLINE {
+        return Ok((0o100444, procfs::cmdline().len() as u64, 1, 0));
     }
     if ino == procfs::AIO_MAX_NR {
         return Ok((
@@ -778,6 +803,7 @@ pub(super) fn stat_raw(ino: u32) -> Result<(u16, u64, u16, u64), Errno> {
             | procfs::SYS_KERNEL_DIR
             | procfs::SYS_KERNEL_KEYS_DIR
             | procfs::SYS_FS_DIR
+            | procfs::SYS_VM_DIR
             | procfs::SYS_INOTIFY_DIR
             | procfs::SYS_FS_MQUEUE_DIR
             | procfs::SYSVIPC_DIR
@@ -1448,7 +1474,6 @@ pub fn is_procfs_text(path: &str) -> bool {
             | "/proc/sysvipc/msg"
             | "/proc/sysvipc/sem"
             | "/proc/sysvipc/shm"
-            | "/proc/sys/fs/pipe-max-size"
             | "/proc/sys/fs/aio-max-nr"
             | "/proc/sys/fs/aio-nr"
             | "/boot/config-6.1.0-OuroOS"
@@ -1457,6 +1482,7 @@ pub fn is_procfs_text(path: &str) -> bool {
             | "/proc/sys/fs/inotify/max_user_watches"
             | "/proc/key-users"
             | "/proc/version"
+            | "/proc/cmdline"
     ) {
         return true;
     }
@@ -1506,13 +1532,6 @@ pub fn procfs_text(path: &str) -> Result<alloc::string::String, Errno> {
     if path == "/proc/sysvipc/shm" {
         return crate::mm::shm::proc_sysvipc();
     }
-    if path == "/proc/sys/fs/pipe-max-size" {
-        let mut s = alloc::string::String::new();
-        let src = procfs::pipe_max_size();
-        s.try_reserve_exact(src.len()).map_err(|_| Errno::NoMem)?;
-        s.push_str(src);
-        return Ok(s);
-    }
     if path == "/proc/sys/fs/aio-max-nr" {
         return procfs::sys_fs_aio("aio-max-nr");
     }
@@ -1532,6 +1551,13 @@ pub fn procfs_text(path: &str) -> Result<alloc::string::String, Errno> {
     if path == "/proc/version" {
         let mut s = alloc::string::String::new();
         let src = procfs::version();
+        s.try_reserve_exact(src.len()).map_err(|_| Errno::NoMem)?;
+        s.push_str(src);
+        return Ok(s);
+    }
+    if path == "/proc/cmdline" {
+        let mut s = alloc::string::String::new();
+        let src = procfs::cmdline();
         s.try_reserve_exact(src.len()).map_err(|_| Errno::NoMem)?;
         s.push_str(src);
         return Ok(s);

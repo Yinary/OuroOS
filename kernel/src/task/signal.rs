@@ -212,6 +212,8 @@ pub struct SignalDisposition {
 pub const CLD_EXITED: i32 = 1;
 /// siginfo si_code：子进程死于信号。
 pub const CLD_KILLED: i32 = 2;
+/// siginfo si_code：CLD_DUMPED，子进程死于信号并产生核心转储状态。
+pub const CLD_DUMPED: i32 = 3;
 /// siginfo si_code：CLD_STOPPED，子进程因作业控制信号停止。
 pub const CLD_STOPPED: i32 = 5;
 /// siginfo si_code：CLD_CONTINUED，已停止的子进程因 SIGCONT 恢复运行。

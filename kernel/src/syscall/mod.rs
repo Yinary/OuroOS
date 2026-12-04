@@ -197,6 +197,8 @@ pub mod sysnr {
     pub const GETTIMEOFDAY: usize = 169;
     pub const SETTIMEOFDAY: usize = 170;
     pub const PRLIMIT64: usize = 261;
+    pub const NAME_TO_HANDLE_AT: usize = 264;
+    pub const OPEN_BY_HANDLE_AT: usize = 265;
     pub const FACCESSAT: usize = 48;
     pub const FCHMODAT: usize = 53;
     pub const FCHOWNAT: usize = 54;
@@ -395,6 +397,10 @@ pub enum Errno {
     KeyRevoked,
     /// EKEYREJECTED: 密钥被拒绝。
     KeyRejected,
+    /// EOVERFLOW: 数值或输出缓冲区容量不足（如 name_to_handle_at 句柄长度探测）。
+    Overflow,
+    /// ESTALE: 过期或已失效的文件句柄。
+    Stale,
 }
 
 impl Errno {
@@ -465,6 +471,8 @@ impl Errno {
             Self::KeyExpired => 127,
             Self::KeyRevoked => 128,
             Self::KeyRejected => 129,
+            Self::Overflow => 75,
+            Self::Stale => 116,
         }
     }
 }
@@ -582,6 +590,8 @@ pub fn needs_unlocked_io(nr: usize) -> bool {
             | sysnr::LREMOVEXATTR
             | sysnr::FREMOVEXATTR
             | sysnr::STATX
+            | sysnr::NAME_TO_HANDLE_AT
+            | sysnr::OPEN_BY_HANDLE_AT
             | sysnr::SIGNALFD4
             | sysnr::SOCKET
             | sysnr::SOCKETPAIR
