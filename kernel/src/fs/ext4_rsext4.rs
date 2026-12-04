@@ -1199,3 +1199,25 @@ pub(super) fn release(ino: u32) -> bool {
     }
     false
 }
+
+/// 判断 inode 是否已无目录硬链接且剩余全部打开引用都仅来自页缓存（`<= cache_refs`）。
+pub(super) fn is_unlinked_cache_only(ino: u32, cache_refs: usize) -> bool {
+    if !is_writable() {
+        return false;
+    }
+    let mut root = ROOT.lock();
+    let Some(v) = root.as_mut() else {
+        return false;
+    };
+    let open_refs = v
+        .opens
+        .iter()
+        .find(|&&(id, _)| id == ino)
+        .map_or(0, |&(_, c)| c);
+    if open_refs == 0 || open_refs > cache_refs {
+        return false;
+    }
+    InodeNumber::new(ino)
+        .and_then(|num| v.fs.get_inode_by_num(&mut v.device, num))
+        .is_ok_and(|inode| inode.i_links_count == 0)
+}

@@ -568,8 +568,22 @@ pub fn lookup(path: &str) -> Result<u32, Errno> {
     }
 }
 
-/// 返回 inode 类型、长度、链接数和磁盘占用。
+/// 返回 inode 类型、长度、链接数和磁盘占用（含 Ext4 延迟写回长度覆盖）。
 pub fn stat(ino: u32) -> Result<(u16, u64, u16, u64), Errno> {
+    let (mode, mut size, links, mut blocks) = stat_raw(ino)?;
+    if vfs::is_ext4(ino) {
+        if let Some(dirty_len) = cache::dirty_ext4_size(ino) {
+            if (dirty_len as u64) > size {
+                size = dirty_len as u64;
+                blocks = size.div_ceil(512);
+            }
+        }
+    }
+    Ok((mode, size, links, blocks))
+}
+
+/// 后端原始 stat（不读取页缓存锁，供页缓存写回路径安全调用）。
+pub(super) fn stat_raw(ino: u32) -> Result<(u16, u64, u16, u64), Errno> {
     if matches!(
         ino,
         procfs::DEVNULL | procfs::DEVZERO | procfs::DEVURANDOM | procfs::DEVRANDOM
@@ -1279,7 +1293,13 @@ pub fn truncate(ino: u32, length: u64) -> Result<(), Errno> {
         vfs::BackendKind::Memfd => memfd::truncate(ino, length),
         vfs::BackendKind::Fat => fat::truncate(ino, length),
         vfs::BackendKind::Ext2 => ext2_mount::truncate(ino, length),
-        vfs::BackendKind::Ext4 => ext4::truncate(ino, length),
+        vfs::BackendKind::Ext4 => {
+            if cache::dirty_ext4_size(ino).is_some() {
+                cache::truncate_dirty_ext4(ino, length as usize);
+                cache::flush(Some(ino))?;
+            }
+            ext4::truncate(ino, length)
+        }
         vfs::BackendKind::ProcFs => Err(Errno::NotSupported),
     };
     if result.is_ok() && current != length {
@@ -1333,8 +1353,8 @@ pub fn retain(ino: u32) -> Result<(), Errno> {
     }
 }
 
-/// 释放 inode 的打开引用。
-pub fn release(ino: u32) {
+/// 页缓存内部释放 inode 引用（不回查页缓存，避免持 `PAGES` 锁时重入）。
+pub(super) fn release_from_cache(ino: u32) {
     let reclaimed = match vfs::classify(ino) {
         vfs::BackendKind::Memfd => {
             memfd::release(ino);
@@ -1356,10 +1376,36 @@ pub fn release(ino: u32) {
     }
 }
 
+/// 释放 inode 的打开引用。
+pub fn release(ino: u32) {
+    let mut reclaimed = match vfs::classify(ino) {
+        vfs::BackendKind::Memfd => {
+            memfd::release(ino);
+            return;
+        }
+        vfs::BackendKind::ProcFs => return,
+        vfs::BackendKind::Ext2 => {
+            ext2_mount::release(ino);
+            false
+        }
+        vfs::BackendKind::Fat => {
+            fat::release(ino);
+            false
+        }
+        vfs::BackendKind::Ext4 => ext4::release(ino),
+    };
+    if !reclaimed && vfs::is_ext4(ino) && cache::has_dirty_ext4() {
+        reclaimed = cache::drop_unlinked_if_cache_only(ino);
+    }
+    if reclaimed && inotify::has_watches() {
+        inotify::notify_delete_self(ino);
+    }
+}
+
 /// 删除目录中的文件名，已打开的 inode 仍可访问。
 pub fn unlink(parent: u32, ino: u32, name: &str) -> Result<(), Errno> {
     cache::evict_inode(ino);
-    let reclaimed = match (vfs::classify(parent), vfs::classify(ino)) {
+    let mut reclaimed = match (vfs::classify(parent), vfs::classify(ino)) {
         (vfs::BackendKind::Ext2, _) | (_, vfs::BackendKind::Ext2) => {
             ext2_mount::unlink(parent, ino, name)?;
             false
@@ -1371,6 +1417,9 @@ pub fn unlink(parent: u32, ino: u32, name: &str) -> Result<(), Errno> {
         (vfs::BackendKind::Ext4, vfs::BackendKind::Ext4) => ext4::unlink(parent, ino, name)?,
         _ => return Err(Errno::Perm),
     };
+    if !reclaimed && vfs::is_ext4(ino) && cache::has_dirty_ext4() {
+        reclaimed = cache::drop_unlinked_if_cache_only(ino);
+    }
     if inotify::has_watches() {
         inotify::notify_dir_child(parent, name, false, inotify::IN_DELETE);
         inotify::notify_inode(ino, inotify::IN_ATTRIB, false);
@@ -1625,7 +1674,16 @@ pub fn read(ino: u32, offset: usize, data: &mut [u8]) -> Result<usize, Errno> {
     Ok(n)
 }
 /// 写磁盘后同步共享页，页缓存一致性失败向上传播。
+/// 写普通文件数据；Ext4 常规文件走统一页缓存延迟写回，其余后端直写并维护共享页一致。
 pub fn write(ino: u32, offset: usize, data: &[u8]) -> Result<usize, Errno> {
+    if matches!(vfs::classify(ino), vfs::BackendKind::Ext4) {
+        let (n, old) = cache::write_ext4_cached(ino, offset, data)?;
+        let end = offset.checked_add(n).ok_or(Errno::Invalid)?;
+        if end > old {
+            mapping::commit_resize(ino, old as u64, end as u64);
+        }
+        return Ok(n);
+    }
     let (n, old) = match vfs::classify(ino) {
         vfs::BackendKind::Memfd => {
             memfd::check_write_seal(ino, offset, data.len())?;
@@ -1641,10 +1699,7 @@ pub fn write(ino: u32, offset: usize, data: &[u8]) -> Result<usize, Errno> {
             let n = fat::write(ino, offset, data)?;
             (n, old)
         }
-        vfs::BackendKind::Ext4 => {
-            let (n, old) = ext4::write_raw_with_old_size(ino, offset, data)?;
-            (n, old as usize)
-        }
+        vfs::BackendKind::Ext4 => unreachable!(),
         vfs::BackendKind::ProcFs => return Err(Errno::ReadOnly),
     };
     let end = offset.checked_add(n).ok_or(Errno::Invalid)?;

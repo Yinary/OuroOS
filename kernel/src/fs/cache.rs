@@ -15,6 +15,8 @@ use polyhal::PhysAddr;
 const PAGE_BYTES: usize = 4096;
 /// 干净且无外部映射的读缓存页上限（4096 页 = 16 MiB），超出时按 Clock 算法 O(1) 淘汰。
 const MAX_CLEAN_IDLE_PAGES: usize = 4096;
+/// Ext4 延迟写回脏页上限（2048 页 = 8 MiB），达到上限时先批量刷盘，防止大文件写耗尽物理帧。
+const MAX_DIRTY_WRITE_PAGES: usize = 2048;
 /// 整页只读零缓冲，用于页内清零，避免分块循环与栈占用。
 static ZERO_PAGE: [u8; PAGE_BYTES] = [0u8; PAGE_BYTES];
 
@@ -24,6 +26,8 @@ struct CacheState {
     clean_queue: VecDeque<(u32, usize)>,
     /// 已缓存普通文件的长度快照，命中读路径时免去重复 `stat(ino)`。
     inode_sizes: BTreeMap<u32, usize>,
+    /// 存在未刷盘 Ext4 延迟写回脏页的 inode 最新长度，供 `stat`/`metadata`/`writeback` 读取真实 EOF。
+    dirty_ext4_sizes: BTreeMap<u32, usize>,
     /// 可复用整页 I/O 缓冲（懒分配一次），将整页装载与写回合并为单次后端调用。
     io_buf: Vec<u8>,
     /// 可复用整页比对缓冲（懒分配一次），供 `MAP_SHARED` 写回前整页差分使用。
@@ -36,6 +40,7 @@ impl CacheState {
             pages: BTreeMap::new(),
             clean_queue: VecDeque::new(),
             inode_sizes: BTreeMap::new(),
+            dirty_ext4_sizes: BTreeMap::new(),
             io_buf: Vec::new(),
             cmp_buf: Vec::new(),
         }
@@ -43,7 +48,11 @@ impl CacheState {
 
     #[inline]
     fn sync_entries_count(&self) {
-        PAGE_ENTRIES.store(self.pages.len() + self.inode_sizes.len(), Ordering::Release);
+        PAGE_ENTRIES.store(
+            self.pages.len() + self.inode_sizes.len() + self.dirty_ext4_sizes.len(),
+            Ordering::Release,
+        );
+        DIRTY_EXT4_INODES.store(self.dirty_ext4_sizes.len(), Ordering::Release);
     }
 
     #[inline]
@@ -154,8 +163,26 @@ impl CacheState {
 }
 
 static PAGES: DebugMutex<CacheState> = DebugMutex::new("PAGES", CacheState::new());
-/// `PAGES` 与 `inode_sizes` 当前条目总数，用于缓存为空时零锁跳过一致性与长度调整。
+/// `PAGES`、`inode_sizes` 与 `dirty_ext4_sizes` 当前条目总数，用于缓存为空时零锁跳过。
 static PAGE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+/// 当前存在未刷盘 Ext4 延迟写回数据的 inode 数量，用于 `stat`/`metadata` 零锁快路径。
+static DIRTY_EXT4_INODES: AtomicUsize = AtomicUsize::new(0);
+/// 当前未刷盘的 Ext4 延迟写回脏页数估算（用于触发批量刷盘限流）。
+static DIRTY_WRITE_PAGES: AtomicUsize = AtomicUsize::new(0);
+
+/// 快速判断是否存在未刷盘的 Ext4 延迟写回数据。
+#[inline]
+pub(super) fn has_dirty_ext4() -> bool {
+    DIRTY_EXT4_INODES.load(Ordering::Acquire) != 0
+}
+
+/// 查询存在未刷盘 Ext4 延迟写回数据时该 inode 的最新逻辑长度。
+pub(super) fn dirty_ext4_size(ino: u32) -> Option<usize> {
+    if !has_dirty_ext4() {
+        return None;
+    }
+    PAGES.lock().dirty_ext4_sizes.get(&ino).copied()
+}
 
 /// 是否有存活共享映射页或待写回脏页；调用方保证单核非抢占的检查与截断顺序。
 pub(super) fn has_live(ino: u32) -> bool {
@@ -257,8 +284,10 @@ impl SharedPage {
     }
 
     /// 仅在需要写回且内容与后端不同时写回，避免只读或干净页产生多余磁盘写。
+    /// `len_override` 由持有 `PAGES` 锁的调用方传入（如 Ext4 延迟写回长度），避免锁内重入 `stat`。
     fn write_back_with(
         &self,
+        len_override: Option<usize>,
         io_buf: Option<&mut [u8]>,
         cmp_buf: Option<&mut [u8]>,
     ) -> Result<(), Errno> {
@@ -269,7 +298,10 @@ impl SharedPage {
             self.mark_clean();
             return Ok(());
         }
-        let len = super::stat(self.ino)?.1 as usize;
+        let len = match len_override {
+            Some(l) => l,
+            None => super::stat_raw(self.ino)?.1 as usize,
+        };
         let count = len.saturating_sub(self.offset).min(PAGE_BYTES);
         if count == 0 {
             self.dirty.store(false, Ordering::Release);
@@ -341,7 +373,7 @@ impl SharedPage {
     }
 
     fn write_back(&self) -> Result<(), Errno> {
-        self.write_back_with(None, None)
+        self.write_back_with(None, None, None)
     }
 
     /// 返回缓存页是否仍有效（未被截断作废）。
@@ -381,7 +413,7 @@ impl Drop for SharedPage {
                 log::error!("shared page writeback failed: {:?}", e);
             }
         }
-        super::release(self.ino);
+        super::release_from_cache(self.ino);
     }
 }
 
@@ -467,17 +499,104 @@ pub(crate) fn invalidate_inode(ino: u32) {
     if PAGE_ENTRIES.load(Ordering::Acquire) == 0 {
         return;
     }
+    let mut dropped = Vec::new();
+    {
+        let mut state = PAGES.lock();
+        let mut keys = Vec::new();
+        let mut cleared_dirty = 0usize;
+        for (&key, page) in state.pages.range((ino, 0)..=(ino, usize::MAX)) {
+            if page.is_dirty() {
+                cleared_dirty += 1;
+            }
+            page.invalidate();
+            keys.push(key);
+        }
+        for key in keys {
+            if let Some(p) = state.pages.remove(&key) {
+                p.queued.store(false, Ordering::Relaxed);
+                dropped.push(p);
+            }
+        }
+        state.inode_sizes.remove(&ino);
+        state.dirty_ext4_sizes.remove(&ino);
+        if cleared_dirty > 0 {
+            let _ = DIRTY_WRITE_PAGES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(cleared_dirty))
+            });
+        }
+        state.sync_entries_count();
+    }
+    drop(dropped);
+}
+
+/// 截断存在延迟写回脏页的 Ext4 inode 前，裁剪超出新长度的脏页并清零尾页剩余区间。
+pub(super) fn truncate_dirty_ext4(ino: u32, new_len: usize) {
+    if !has_dirty_ext4() {
+        return;
+    }
     let mut state = PAGES.lock();
-    let mut keys = Vec::new();
-    for (&key, page) in state.pages.range((ino, 0)..=(ino, usize::MAX)) {
-        page.invalidate();
-        keys.push(key);
+    let Some(old_len) = state.dirty_ext4_sizes.get_mut(&ino) else {
+        return;
+    };
+    let prev = *old_len;
+    if new_len < prev {
+        *old_len = new_len;
+        if let Some(sz) = state.inode_sizes.get_mut(&ino) {
+            *sz = new_len;
+        }
+        let mut drop_keys = Vec::new();
+        let mut cleared_dirty = 0usize;
+        for (&(id, off), page) in state.pages.range((ino, 0)..=(ino, usize::MAX)) {
+            if new_len <= off {
+                if page.is_dirty() {
+                    cleared_dirty += 1;
+                }
+                page.invalidate();
+                drop_keys.push((id, off));
+            } else if new_len < off + PAGE_BYTES {
+                let begin = new_len - off;
+                page.zero(begin, PAGE_BYTES - begin);
+            }
+        }
+        for key in drop_keys {
+            state.remove_page(key);
+        }
+        if cleared_dirty > 0 {
+            let _ = DIRTY_WRITE_PAGES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(cleared_dirty))
+            });
+        }
+        state.sync_entries_count();
     }
-    for key in keys {
-        state.remove_page(key);
+}
+
+/// 若已删名的 Ext4 inode 仅剩页缓存自身持有引用（无用户打开描述符与 mmap 映射），
+/// 直接作废并丢弃其延迟写回脏页，免去无意义的落盘写回并触发即时 inode 回收。
+pub(super) fn drop_unlinked_if_cache_only(ino: u32) -> bool {
+    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 {
+        return false;
     }
-    state.inode_sizes.remove(&ino);
-    state.sync_entries_count();
+    let cache_refs = {
+        let state = PAGES.lock();
+        let mut count = 0usize;
+        for (_, page) in state.pages.range((ino, 0)..=(ino, usize::MAX)) {
+            if Arc::strong_count(page) > 1 {
+                return false;
+            }
+            if page.retained {
+                count += 1;
+            }
+        }
+        count
+    };
+    if cache_refs == 0 {
+        return false;
+    }
+    if super::ext4::is_unlinked_cache_only(ino, cache_refs) {
+        invalidate_inode(ino);
+        return true;
+    }
+    false
 }
 
 /// 写回指定文件偏移范围内的驻留共享页；无外部映射时成功后可回收。
@@ -488,15 +607,25 @@ pub(crate) fn sync_span(ino: u32, offset: usize, length: usize) -> Result<(), Er
         return Ok(());
     }
     let mut state = PAGES.lock();
+    let len_override = state.dirty_ext4_sizes.get(&ino).copied();
     let mut io_buf = CacheState::take_page_buf(&mut state.io_buf);
     let mut cmp_buf = CacheState::take_page_buf(&mut state.cmp_buf);
     let mut drop_keys = Vec::new();
     let mut res = Ok(());
     for (&key, page) in state.pages.range((ino, offset)..(ino, end)) {
         if page.is_valid() {
-            if let Err(e) = page.write_back_with(Some(&mut io_buf), Some(&mut cmp_buf)) {
+            let was_dirty = page.is_dirty();
+            if let Err(e) =
+                page.write_back_with(len_override, Some(&mut io_buf), Some(&mut cmp_buf))
+            {
                 res = Err(e);
                 break;
+            }
+            if was_dirty {
+                let _ =
+                    DIRTY_WRITE_PAGES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        Some(cur.saturating_sub(1))
+                    });
             }
             if Arc::strong_count(page) == 1 {
                 page.writable_mapped.store(false, Ordering::Release);
@@ -509,6 +638,13 @@ pub(crate) fn sync_span(ino: u32, offset: usize, length: usize) -> Result<(), Er
     CacheState::restore_page_buf(&mut state.cmp_buf, cmp_buf);
     for key in drop_keys {
         state.remove_page(key);
+    }
+    if !state
+        .pages
+        .range((ino, 0)..=(ino, usize::MAX))
+        .any(|(_, p)| p.is_valid() && p.is_dirty())
+    {
+        state.dirty_ext4_sizes.remove(&ino);
     }
     state.sync_entries_count();
     res
@@ -521,15 +657,25 @@ pub(super) fn sync_inode(ino: u32) -> Result<(), Errno> {
         return Ok(());
     }
     let mut state = PAGES.lock();
+    let len_override = state.dirty_ext4_sizes.get(&ino).copied();
     let mut io_buf = CacheState::take_page_buf(&mut state.io_buf);
     let mut cmp_buf = CacheState::take_page_buf(&mut state.cmp_buf);
     let mut drop_keys = Vec::new();
     let mut res = Ok(());
     for (&key, page) in state.pages.range((ino, 0)..=(ino, usize::MAX)) {
         if page.is_valid() {
-            if let Err(e) = page.write_back_with(Some(&mut io_buf), Some(&mut cmp_buf)) {
+            let was_dirty = page.is_dirty();
+            if let Err(e) =
+                page.write_back_with(len_override, Some(&mut io_buf), Some(&mut cmp_buf))
+            {
                 res = Err(e);
                 break;
+            }
+            if was_dirty {
+                let _ =
+                    DIRTY_WRITE_PAGES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        Some(cur.saturating_sub(1))
+                    });
             }
             if Arc::strong_count(page) == 1 {
                 page.writable_mapped.store(false, Ordering::Release);
@@ -542,6 +688,9 @@ pub(super) fn sync_inode(ino: u32) -> Result<(), Errno> {
     CacheState::restore_page_buf(&mut state.cmp_buf, cmp_buf);
     for key in drop_keys {
         state.remove_page(key);
+    }
+    if res.is_ok() {
+        state.dirty_ext4_sizes.remove(&ino);
     }
     state.sync_entries_count();
     res
@@ -557,6 +706,7 @@ pub(crate) fn flush(ino: Option<u32>) -> Result<(), Errno> {
     let mut cmp_buf = CacheState::take_page_buf(&mut state.cmp_buf);
     let mut first_error = None;
     let mut drop_keys = Vec::new();
+    let mut failed_inos = Vec::new();
     let range = match ino {
         Some(id) => (id, 0)..=(id, usize::MAX),
         None => (0, 0)..=(u32::MAX, usize::MAX),
@@ -569,16 +719,29 @@ pub(crate) fn flush(ino: Option<u32>) -> Result<(), Errno> {
             continue;
         }
         if page.needs_writeback() {
+            let was_dirty = page.is_dirty();
+            let len_override = state.dirty_ext4_sizes.get(&key.0).copied();
             page.clean.store(false, Ordering::Release);
-            match page.write_back_with(Some(&mut io_buf), Some(&mut cmp_buf)) {
-                Ok(()) if Arc::strong_count(page) == 1 => {
-                    page.writable_mapped.store(false, Ordering::Release);
-                    page.mark_clean();
-                    drop_keys.push(key);
+            match page.write_back_with(len_override, Some(&mut io_buf), Some(&mut cmp_buf)) {
+                Ok(()) => {
+                    if was_dirty {
+                        let _ = DIRTY_WRITE_PAGES.fetch_update(
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                            |cur| Some(cur.saturating_sub(1)),
+                        );
+                    }
+                    if Arc::strong_count(page) == 1 {
+                        page.writable_mapped.store(false, Ordering::Release);
+                        page.mark_clean();
+                        drop_keys.push(key);
+                    }
                 }
-                Ok(()) => {}
                 Err(e) => {
                     first_error.get_or_insert(e);
+                    if !failed_inos.contains(&key.0) {
+                        failed_inos.push(key.0);
+                    }
                 }
             }
         } else if Arc::strong_count(page) == 1 {
@@ -590,10 +753,80 @@ pub(crate) fn flush(ino: Option<u32>) -> Result<(), Errno> {
     for key in drop_keys {
         state.remove_page(key);
     }
+    match ino {
+        Some(id) => {
+            if !failed_inos.contains(&id) {
+                state.dirty_ext4_sizes.remove(&id);
+            }
+        }
+        None => {
+            state
+                .dirty_ext4_sizes
+                .retain(|id, _| failed_inos.contains(id));
+            if failed_inos.is_empty() {
+                DIRTY_WRITE_PAGES.store(0, Ordering::Release);
+            }
+        }
+    }
     if state.pages.is_empty() {
         state.clean_queue.clear();
         state.inode_sizes.clear();
     }
+    state.sync_entries_count();
+    first_error.map_or(Ok(()), Err)
+}
+
+/// 脏页达到上限时将延迟写回的 Ext4 脏页刷盘并转为干净读缓存，避免丢失热数据缓存。
+fn flush_dirty_ext4_for_pressure() -> Result<(), Errno> {
+    let mut state = PAGES.lock();
+    let mut io_buf = CacheState::take_page_buf(&mut state.io_buf);
+    let mut cmp_buf = CacheState::take_page_buf(&mut state.cmp_buf);
+    let mut clean_keys = Vec::new();
+    let mut failed_inos = Vec::new();
+    let mut first_error = None;
+    let dirty_inos: Vec<(u32, usize)> = state
+        .dirty_ext4_sizes
+        .iter()
+        .map(|(&ino, &sz)| (ino, sz))
+        .collect();
+    for (ino, sz) in dirty_inos {
+        for (&key, page) in state.pages.range((ino, 0)..=(ino, usize::MAX)) {
+            if !page.is_valid() || !page.is_dirty() {
+                continue;
+            }
+            match page.write_back_with(Some(sz), Some(&mut io_buf), Some(&mut cmp_buf)) {
+                Ok(()) => {
+                    let _ = DIRTY_WRITE_PAGES.fetch_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |cur| Some(cur.saturating_sub(1)),
+                    );
+                    if Arc::strong_count(page) == 1 && !page.writable_mapped.load(Ordering::Acquire)
+                    {
+                        clean_keys.push(key);
+                    }
+                }
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                    if !failed_inos.contains(&ino) {
+                        failed_inos.push(ino);
+                    }
+                    break;
+                }
+            }
+        }
+        if !failed_inos.contains(&ino) {
+            state.dirty_ext4_sizes.remove(&ino);
+        }
+    }
+    CacheState::restore_page_buf(&mut state.io_buf, io_buf);
+    CacheState::restore_page_buf(&mut state.cmp_buf, cmp_buf);
+    for key in clean_keys {
+        if let Some(page) = state.pages.get(&key).cloned() {
+            state.enqueue_clean(key, &page);
+        }
+    }
+    state.trim_clean_idle(MAX_CLEAN_IDLE_PAGES);
     state.sync_entries_count();
     first_error.map_or(Ok(()), Err)
 }
@@ -626,14 +859,21 @@ pub(crate) fn release_idle(ino: u32, offset: usize) {
         state.trim_clean_idle(MAX_CLEAN_IDLE_PAGES);
         return;
     }
+    let len_override = state.dirty_ext4_sizes.get(&ino).copied();
+    let was_dirty = page.is_dirty();
     let mut io_buf = CacheState::take_page_buf(&mut state.io_buf);
     let mut cmp_buf = CacheState::take_page_buf(&mut state.cmp_buf);
     let ok = page
-        .write_back_with(Some(&mut io_buf), Some(&mut cmp_buf))
+        .write_back_with(len_override, Some(&mut io_buf), Some(&mut cmp_buf))
         .is_ok();
     CacheState::restore_page_buf(&mut state.io_buf, io_buf);
     CacheState::restore_page_buf(&mut state.cmp_buf, cmp_buf);
     if ok {
+        if was_dirty {
+            let _ = DIRTY_WRITE_PAGES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(1))
+            });
+        }
         page.writable_mapped.store(false, Ordering::Release);
         page.mark_clean();
         drop(page);
@@ -775,6 +1015,112 @@ fn insert_fresh_page(
     }
     state.sync_entries_count();
     Ok(cached)
+}
+
+fn alloc_dirty_page_locked(
+    state: &mut CacheState,
+    ino: u32,
+    offset: usize,
+) -> Result<Arc<SharedPage>, Errno> {
+    let frame = match OwnedFrame::new() {
+        Ok(f) => f,
+        Err(_) => {
+            let mut allocated = None;
+            while state.evict_one_clean() {
+                if let Ok(f) = OwnedFrame::new() {
+                    allocated = Some(f);
+                    break;
+                }
+            }
+            allocated.ok_or(Errno::NoMem)?
+        }
+    };
+    let mut page = crate::fs::try_arc(SharedPage {
+        frame,
+        ino,
+        offset,
+        retained: false,
+        valid: AtomicBool::new(true),
+        clean: AtomicBool::new(false),
+        dirty: AtomicBool::new(true),
+        writable_mapped: AtomicBool::new(false),
+        referenced: AtomicBool::new(true),
+        queued: AtomicBool::new(false),
+    })?;
+    super::retain(ino)?;
+    let page_ref = Arc::get_mut(&mut page).ok_or(Errno::Io)?;
+    page_ref.retained = true;
+    let cached = page.clone();
+    state.pages.insert((ino, offset), page);
+    DIRTY_WRITE_PAGES.fetch_add(1, Ordering::Relaxed);
+    state.sync_entries_count();
+    Ok(cached)
+}
+
+/// Ext4 普通文件页缓存延迟写回入口：将数据写入页缓存并标脏，
+/// 仅在 `fsync`/`sync`/`truncate`/脏页达上限/关机时批量写回后端；返回 `(写入字节数, 写入前文件长度)`。
+pub(super) fn write_ext4_cached(
+    ino: u32,
+    offset: usize,
+    data: &[u8],
+) -> Result<(usize, usize), Errno> {
+    if super::ext4::is_readonly() {
+        return Err(Errno::ReadOnly);
+    }
+    let end = offset.checked_add(data.len()).ok_or(Errno::Invalid)?;
+    if data.is_empty() {
+        let old = super::stat(ino)?.1 as usize;
+        return Ok((0, old));
+    }
+    if DIRTY_WRITE_PAGES.load(Ordering::Acquire) >= MAX_DIRTY_WRITE_PAGES {
+        flush_dirty_ext4_for_pressure()?;
+    }
+    let cached_old = PAGES.lock().inode_sizes.get(&ino).copied();
+    let stat_old = match cached_old {
+        Some(sz) => sz,
+        None => super::ext4::stat(ino)?.1 as usize,
+    };
+    let mut state = PAGES.lock();
+    let old_size = state.inode_sizes.get(&ino).copied().unwrap_or(stat_old);
+    let mut done = 0usize;
+    while done < data.len() {
+        let pos = offset + done;
+        let page_off = pos & !(PAGE_BYTES - 1);
+        let within = pos & (PAGE_BYTES - 1);
+        let take = (data.len() - done).min(PAGE_BYTES - within);
+        let slice = &data[done..done + take];
+        if let Some(page) = state.pages.get(&(ino, page_off)) {
+            if page.is_valid() {
+                let was_dirty = page.is_dirty();
+                page.store(within, slice)?;
+                page.mark_dirty();
+                if !was_dirty {
+                    DIRTY_WRITE_PAGES.fetch_add(1, Ordering::Relaxed);
+                }
+                done += take;
+                continue;
+            }
+            state.remove_page((ino, page_off));
+        }
+        // 新页越过旧 EOF 或整页覆盖时直接分配零页写入，避免无意义的后端读盘。
+        let page = if page_off >= old_size || (within == 0 && take == PAGE_BYTES) {
+            alloc_dirty_page_locked(&mut state, ino, page_off)?
+        } else {
+            let p = load_page_locked(&mut state, ino, page_off, false)?;
+            if !p.is_dirty() {
+                DIRTY_WRITE_PAGES.fetch_add(1, Ordering::Relaxed);
+            }
+            p.mark_dirty();
+            p
+        };
+        page.store(within, slice)?;
+        done += take;
+    }
+    let new_size = old_size.max(end);
+    state.inode_sizes.insert(ino, new_size);
+    state.dirty_ext4_sizes.insert(ino, new_size);
+    state.sync_entries_count();
+    Ok((done, old_size))
 }
 
 /// 取得同一 inode/offset 的唯一共享页（供 `MAP_SHARED` 映射使用）；

@@ -171,7 +171,16 @@ pub(super) fn metadata(ino: u32) -> Result<Metadata, Errno> {
         vfs::BackendKind::Memfd => super::memfd::metadata(ino),
         vfs::BackendKind::Ext2 => ext2_mount::metadata(ino),
         vfs::BackendKind::Fat => fat::metadata(ino),
-        vfs::BackendKind::Ext4 => ext4::metadata(ino),
+        vfs::BackendKind::Ext4 => {
+            let mut m = ext4::metadata(ino)?;
+            if let Some(dirty_len) = super::cache::dirty_ext4_size(ino) {
+                if (dirty_len as u64) > m.size {
+                    m.size = dirty_len as u64;
+                    m.blocks = m.size.div_ceil(512);
+                }
+            }
+            Ok(m)
+        }
         vfs::BackendKind::ProcFs => {
             let (mode, size, links, _) = super::stat(ino)?;
             Ok(Metadata {
