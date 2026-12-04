@@ -305,21 +305,21 @@ pub(super) fn self_test() {
     assert_eq!(s.resident(0x30000), Ok(true));
 }
 
-/// madvise(2)：支持常规访问建议及私有匿名 DONTNEED；高级建议明确拒绝。
+/// madvise(2)：支持常规访问建议、私有匿名 DONTNEED/FREE、fork 继承建议及 Linux 提示性无副作用建议。
 pub(super) fn madvise(
     space: &mut UserAddressSpace,
     addr: usize,
     len: usize,
     advice: usize,
 ) -> Result<usize, Errno> {
-    if addr % PAGE_SIZE != 0 || !matches!(advice, 0..=4 | 8 | 10 | 11 | 18 | 19 | 22 | 23) {
+    if addr % PAGE_SIZE != 0 || !matches!(advice, 0..=4 | 8 | 10..=23) {
         return Err(Errno::Invalid);
     }
     if len == 0 {
         return Ok(0);
     }
     let n = pages(len)?;
-    if matches!(advice, 8 | 22 | 23) {
+    if matches!(advice, 8 | 12..=15 | 22 | 23) {
         space.advise(addr, n, false).map_err(error)?;
         let end = addr + n * PAGE_SIZE;
         for a in space
@@ -327,12 +327,12 @@ pub(super) fn madvise(
             .iter()
             .filter(|a| a.start < end && addr < a.end)
         {
-            if (advice == 8
-                && (a.locked
-                    || !matches!(
-                        a.kind,
-                        AreaKind::Anonymous | AreaKind::Stack | AreaKind::Heap
-                    )))
+            let priv_anon = matches!(
+                a.kind,
+                AreaKind::Anonymous | AreaKind::Stack | AreaKind::Heap
+            );
+            if (advice == 8 && (a.locked || !priv_anon))
+                || (matches!(advice, 12..=15) && !priv_anon)
                 || (advice == 22 && !a.flags.contains(F::R))
                 || (advice == 23 && !a.flags.contains(F::W))
             {
@@ -342,13 +342,13 @@ pub(super) fn madvise(
         if advice == 8 {
             // 无交换/回收线程：选择立即收回可丢弃的私有匿名页。
             space.advise(addr, n, true).map_err(error)?;
-        } else {
+        } else if matches!(advice, 22 | 23) {
             let need = F::U | if advice == 22 { F::R } else { F::W };
             for va in (addr..end).step_by(PAGE_SIZE) {
                 space.ensure_access(va, need).map_err(error)?;
             }
         }
-    } else if advice >= 10 {
+    } else if matches!(advice, 10 | 11 | 18 | 19) {
         space.fork_advice(addr, n, advice).map_err(error)?;
     } else {
         space.advise(addr, n, advice == 4).map_err(error)?;

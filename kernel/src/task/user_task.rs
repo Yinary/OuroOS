@@ -276,6 +276,7 @@ pub fn user_task_entry() -> ! {
                                     thread.signal.alt_stack(),
                                 ) {
                                     Ok((new_blocked, disarm_alt)) => {
+                                        #[cfg(target_arch = "loongarch64")]
                                         polyhal_trap::trap::load_user_fp(&frame);
                                         thread.signal.setmask(new_blocked);
                                         if disarm_alt {
@@ -717,7 +718,39 @@ pub fn user_task_entry() -> ! {
             Action::ExitGroup(info) => sched::exit_group_current(info),
             Action::Yield => sched::yield_now(),
             // Wait：先做可落睡的 park 检查，睡醒后补一次不落睡的重查。
+            // 管道/套接字无超时等待且全局信号序号未变化时，直接挂起并免除前后两次 REGISTRY 锁扫描。
             Action::Wait(reason) => {
+                if matches!(reason, WaitReason::Pipe | WaitReason::PipeId(_))
+                    && timedwait.is_none()
+                    && ipc_wait.is_none()
+                    && sched::signal_gen() == checked_sig_gen
+                {
+                    let _ = sched::park(reason);
+                    if sched::signal_gen() == checked_sig_gen {
+                        wait_uncompleted = true;
+                        retry_syscall = true;
+                    } else {
+                        let outcome = park_check_signals(
+                            pid,
+                            reason,
+                            &mut frame,
+                            &mut sleep_deadline,
+                            &mut timedwait,
+                            &mut ipc_wait,
+                            &mut restart_block,
+                            false,
+                        );
+                        wait_uncompleted =
+                            outcome != ParkOutcome::Completed && outcome != ParkOutcome::Restart;
+                        if wait_uncompleted {
+                            retry_syscall = true;
+                        }
+                    }
+                    if frame[TrapFrameArgs::SYSCALL] == sysnr::FCNTL {
+                        crate::fs::locks::clear_waiter(pid as u32);
+                    }
+                    continue;
+                }
                 let mut allow_park = true;
                 loop {
                     let outcome = park_check_signals(

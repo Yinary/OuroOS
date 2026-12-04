@@ -45,12 +45,18 @@ pub fn current_tgid() -> Option<u32> {
 /// 事件方（fs 层、退出路径）请求唤醒的合并标志；无锁置位，
 /// 在下一次调度边界统一消费。避免 fs 层在 REGISTRY 锁内反向取 SCHED。
 static HAS_ANY_WAKE: AtomicBool = AtomicBool::new(false);
+static HAS_CHILD_WAKE: AtomicBool = AtomicBool::new(false);
+static HAS_PIPE_WAKE: AtomicBool = AtomicBool::new(false);
+static HAS_IPC_WAKE: AtomicBool = AtomicBool::new(false);
 static WAKE_CHILDREN: AtomicBool = AtomicBool::new(false);
 /// 定向父进程子退出/作业控制唤醒槽位；槽满时退回全局 WAKE_CHILDREN 广播，保证不丢唤醒。
 const CHILD_WAKE_SLOTS: usize = 32;
 static WAKE_CHILD_PARENTS: [AtomicUsize; CHILD_WAKE_SLOTS] =
     [const { AtomicUsize::new(0) }; CHILD_WAKE_SLOTS];
 static WAKE_PIPES: AtomicBool = AtomicBool::new(false);
+/// 单槽快路径管道/套接字定向唤醒（覆盖绝大多数管道/套接字单对象写唤醒，免扫 64 槽位数组）。
+static WAKE_PIPE_FAST: AtomicU64 = AtomicU64::new(0);
+static WAKE_PIPE_SLOTS_USED: AtomicBool = AtomicBool::new(false);
 static WAKE_SIGNALS: AtomicBool = AtomicBool::new(false);
 static WAKE_STOPPED: AtomicBool = AtomicBool::new(false);
 static WAKE_REALTIME: AtomicBool = AtomicBool::new(false);
@@ -68,12 +74,14 @@ static WAKE_IPC_KEYS: [AtomicU64; IPC_WAKE_SLOTS] = [const { AtomicU64::new(0) }
 pub fn request_ipc_wake(key: u64) {
     if key == 0 {
         WAKE_IPC_ALL.store(true, Ordering::Release);
+        HAS_IPC_WAKE.store(true, Ordering::Release);
         HAS_ANY_WAKE.store(true, Ordering::Release);
         return;
     }
     for slot in &WAKE_IPC_KEYS {
         let cur = slot.load(Ordering::Acquire);
         if cur == key {
+            HAS_IPC_WAKE.store(true, Ordering::Release);
             HAS_ANY_WAKE.store(true, Ordering::Release);
             return;
         }
@@ -82,17 +90,20 @@ pub fn request_ipc_wake(key: u64) {
                 .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
+            HAS_IPC_WAKE.store(true, Ordering::Release);
             HAS_ANY_WAKE.store(true, Ordering::Release);
             return;
         }
     }
     WAKE_IPC_ALL.store(true, Ordering::Release);
+    HAS_IPC_WAKE.store(true, Ordering::Release);
     HAS_ANY_WAKE.store(true, Ordering::Release);
 }
 
 /// 请求广播唤醒全部等待子进程的任务（回退路径调用）。
 pub fn request_children_wake() {
     WAKE_CHILDREN.store(true, Ordering::Release);
+    HAS_CHILD_WAKE.store(true, Ordering::Release);
     HAS_ANY_WAKE.store(true, Ordering::Release);
 }
 
@@ -105,6 +116,7 @@ pub fn request_child_wake_for(parent_tgid: usize) {
     for slot in &WAKE_CHILD_PARENTS {
         let cur = slot.load(Ordering::Acquire);
         if cur == parent_tgid {
+            HAS_CHILD_WAKE.store(true, Ordering::Release);
             HAS_ANY_WAKE.store(true, Ordering::Release);
             return;
         }
@@ -113,6 +125,7 @@ pub fn request_child_wake_for(parent_tgid: usize) {
                 .compare_exchange(0, parent_tgid, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
+            HAS_CHILD_WAKE.store(true, Ordering::Release);
             HAS_ANY_WAKE.store(true, Ordering::Release);
             return;
         }
@@ -123,18 +136,36 @@ pub fn request_child_wake_for(parent_tgid: usize) {
 /// 请求广播唤醒全部管道/套接字等待者（套接字或回退路径调用）。
 pub fn request_pipe_wake() {
     WAKE_PIPES.store(true, Ordering::Release);
+    HAS_PIPE_WAKE.store(true, Ordering::Release);
     HAS_ANY_WAKE.store(true, Ordering::Release);
 }
 
-/// 请求唤醒等待指定管道实例的任务；槽满或编号无效时退回广播。
+/// 请求唤醒等待指定管道实例的任务；先走单槽快路径，槽满或编号无效时退回数组或广播。
 pub fn request_pipe_id_wake(id: u64) {
     if id == 0 {
         request_pipe_wake();
         return;
     }
+    let fast = WAKE_PIPE_FAST.load(Ordering::Acquire);
+    if fast == id {
+        HAS_PIPE_WAKE.store(true, Ordering::Release);
+        HAS_ANY_WAKE.store(true, Ordering::Release);
+        return;
+    }
+    if fast == 0
+        && WAKE_PIPE_FAST
+            .compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        HAS_PIPE_WAKE.store(true, Ordering::Release);
+        HAS_ANY_WAKE.store(true, Ordering::Release);
+        return;
+    }
     for slot in &WAKE_PIPE_IDS {
         let cur = slot.load(Ordering::Acquire);
         if cur == id {
+            WAKE_PIPE_SLOTS_USED.store(true, Ordering::Release);
+            HAS_PIPE_WAKE.store(true, Ordering::Release);
             HAS_ANY_WAKE.store(true, Ordering::Release);
             return;
         }
@@ -143,6 +174,8 @@ pub fn request_pipe_id_wake(id: u64) {
                 .compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
+            WAKE_PIPE_SLOTS_USED.store(true, Ordering::Release);
+            HAS_PIPE_WAKE.store(true, Ordering::Release);
             HAS_ANY_WAKE.store(true, Ordering::Release);
             return;
         }
@@ -451,78 +484,105 @@ impl Scheduler {
     /// 消费事件唤醒标志，把匹配的等待者搬回就绪表。
     fn drain_wake_requests(&mut self) {
         HAS_ANY_WAKE.store(false, Ordering::Release);
-        if WAKE_CHILDREN.swap(false, Ordering::AcqRel) {
-            for slot in &WAKE_CHILD_PARENTS {
-                slot.store(0, Ordering::Release);
-            }
-            self.move_waiting(|_, r| matches!(r, WaitReason::Children));
-        } else {
-            let mut parents = [0usize; CHILD_WAKE_SLOTS];
-            let mut count = 0usize;
-            for slot in &WAKE_CHILD_PARENTS {
-                let p = slot.swap(0, Ordering::AcqRel);
-                if p != 0 {
-                    parents[count] = p;
-                    count += 1;
+        if HAS_CHILD_WAKE.swap(false, Ordering::AcqRel) {
+            if WAKE_CHILDREN.swap(false, Ordering::AcqRel) {
+                for slot in &WAKE_CHILD_PARENTS {
+                    slot.store(0, Ordering::Release);
                 }
-            }
-            if count > 0 {
-                let active = &parents[..count];
-                self.move_waiting(|task, r| {
-                    matches!(r, WaitReason::Children) && active.contains(&task.tgid)
-                });
+                self.move_waiting(|_, r| matches!(r, WaitReason::Children));
+            } else {
+                let mut parents = [0usize; CHILD_WAKE_SLOTS];
+                let mut count = 0usize;
+                for slot in &WAKE_CHILD_PARENTS {
+                    let p = slot.swap(0, Ordering::AcqRel);
+                    if p != 0 {
+                        parents[count] = p;
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    let active = &parents[..count];
+                    self.move_waiting(|task, r| {
+                        matches!(r, WaitReason::Children) && active.contains(&task.tgid)
+                    });
+                }
             }
         }
-        if WAKE_PIPES.swap(false, Ordering::AcqRel) {
-            for slot in &WAKE_PIPE_IDS {
-                slot.store(0, Ordering::Release);
-            }
-            self.move_waiting(|_, r| {
-                matches!(
-                    r,
-                    WaitReason::Pipe | WaitReason::PipeId(_) | WaitReason::Poll { .. }
-                )
-            });
-        } else {
-            let mut ids = [0u64; PIPE_WAKE_SLOTS];
-            let mut count = 0usize;
-            for slot in &WAKE_PIPE_IDS {
-                let id = slot.swap(0, Ordering::AcqRel);
-                if id != 0 {
-                    ids[count] = id;
-                    count += 1;
+        if HAS_PIPE_WAKE.swap(false, Ordering::AcqRel) {
+            if WAKE_PIPES.swap(false, Ordering::AcqRel) {
+                WAKE_PIPE_FAST.store(0, Ordering::Release);
+                if WAKE_PIPE_SLOTS_USED.swap(false, Ordering::AcqRel) {
+                    for slot in &WAKE_PIPE_IDS {
+                        slot.store(0, Ordering::Release);
+                    }
                 }
-            }
-            if count > 0 {
-                let active = &ids[..count];
-                self.move_waiting(|_, r| match r {
-                    WaitReason::PipeId(id) => active.contains(id),
-                    WaitReason::Poll { watch, .. } => watch.matches(active),
-                    WaitReason::Pipe => true,
-                    _ => false,
+                self.move_waiting(|_, r| {
+                    matches!(
+                        r,
+                        WaitReason::Pipe | WaitReason::PipeId(_) | WaitReason::Poll { .. }
+                    )
                 });
+            } else {
+                let fast = WAKE_PIPE_FAST.swap(0, Ordering::AcqRel);
+                let extra = WAKE_PIPE_SLOTS_USED.swap(false, Ordering::AcqRel);
+                if !extra {
+                    if fast != 0 {
+                        let active = [fast];
+                        self.move_waiting(|_, r| match r {
+                            WaitReason::PipeId(id) => *id == fast,
+                            WaitReason::Poll { watch, .. } => watch.matches(&active),
+                            WaitReason::Pipe => true,
+                            _ => false,
+                        });
+                    }
+                } else {
+                    let mut ids = [0u64; PIPE_WAKE_SLOTS + 1];
+                    let mut count = 0usize;
+                    if fast != 0 {
+                        ids[0] = fast;
+                        count = 1;
+                    }
+                    for slot in &WAKE_PIPE_IDS {
+                        let id = slot.swap(0, Ordering::AcqRel);
+                        if id != 0 {
+                            ids[count] = id;
+                            count += 1;
+                        }
+                    }
+                    if count > 0 {
+                        let active = &ids[..count];
+                        self.move_waiting(|_, r| match r {
+                            WaitReason::PipeId(id) => active.contains(id),
+                            WaitReason::Poll { watch, .. } => watch.matches(active),
+                            WaitReason::Pipe => true,
+                            _ => false,
+                        });
+                    }
+                }
             }
         }
-        if WAKE_IPC_ALL.swap(false, Ordering::AcqRel) {
-            for slot in &WAKE_IPC_KEYS {
-                slot.store(0, Ordering::Release);
-            }
-            self.move_waiting(|_, r| matches!(r, WaitReason::Ipc { .. }));
-        } else {
-            let mut keys = [0u64; IPC_WAKE_SLOTS];
-            let mut count = 0usize;
-            for slot in &WAKE_IPC_KEYS {
-                let key = slot.swap(0, Ordering::AcqRel);
-                if key != 0 {
-                    keys[count] = key;
-                    count += 1;
+        if HAS_IPC_WAKE.swap(false, Ordering::AcqRel) {
+            if WAKE_IPC_ALL.swap(false, Ordering::AcqRel) {
+                for slot in &WAKE_IPC_KEYS {
+                    slot.store(0, Ordering::Release);
                 }
-            }
-            if count > 0 {
-                let active = &keys[..count];
-                self.move_waiting(
-                    |_, r| matches!(r, WaitReason::Ipc { key, .. } if active.contains(key)),
-                );
+                self.move_waiting(|_, r| matches!(r, WaitReason::Ipc { .. }));
+            } else {
+                let mut keys = [0u64; IPC_WAKE_SLOTS];
+                let mut count = 0usize;
+                for slot in &WAKE_IPC_KEYS {
+                    let key = slot.swap(0, Ordering::AcqRel);
+                    if key != 0 {
+                        keys[count] = key;
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    let active = &keys[..count];
+                    self.move_waiting(
+                        |_, r| matches!(r, WaitReason::Ipc { key, .. } if active.contains(key)),
+                    );
+                }
             }
         }
         if WAKE_SIGNALS.swap(false, Ordering::AcqRel) {
@@ -950,11 +1010,16 @@ pub(super) fn enqueue(task: Box<Task>) {
     s.sync_ready_flag();
 }
 
-/// 新 fork 子进程入就绪队列队首（Linux `child_runs_first` 语义：避免父进程先写 COW 页及后台服务竞态）。
+/// 新 fork 子进程入就绪队列：队列为空时放队首（child_runs_first），已有其他就绪任务
+/// （如刚启动的后台服务）时排在队尾，避免新 fork 的客户端插队抢先于尚未就绪的服务端运行。
 pub(super) fn enqueue_front(task: Box<Task>) {
     let mut slot = SCHED.lock();
     let s = slot.as_mut().expect("scheduler not initialized");
-    s.ready.push_front(task);
+    if s.ready.is_empty() {
+        s.ready.push_front(task);
+    } else {
+        s.ready.push_back(task);
+    }
     s.sync_ready_flag();
 }
 

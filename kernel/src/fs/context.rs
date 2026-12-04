@@ -5227,36 +5227,52 @@ pub(crate) fn select_check(
         watch: crate::task::PollWatch::empty(),
     };
     const ALL_SELECT_MASK: u16 = 0x2147;
-    for fd in 0..nfds {
-        let idx = fd / 8;
-        let bit = 1u8 << (fd % 8);
-        let want_r = rfds_ptr != 0 && (in_r[idx] & bit != 0);
-        let want_w = wfds_ptr != 0 && (in_w[idx] & bit != 0);
-        let want_e = efds_ptr != 0 && (in_e[idx] & bit != 0);
-        if !want_r && !want_w && !want_e {
+    // 单次持 FD 表锁完成全部位图扫描，免除每 fd 一次加锁与 Arc 克隆/释放；
+    // 已有就绪事件时跳过阻塞用的 watch/timer 收集。
+    let fds = ctx.fds.lock();
+    for idx in 0..bytes {
+        let mut combined = (if rfds_ptr != 0 { in_r[idx] } else { 0 })
+            | (if wfds_ptr != 0 { in_w[idx] } else { 0 })
+            | (if efds_ptr != 0 { in_e[idx] } else { 0 });
+        if combined == 0 {
             continue;
         }
-        let handle = ctx.get(fd)?;
-        let mut guard = handle.lock();
-        guard.collect_watch(&mut out.watch, 0);
-        if let Some(d) = guard.timer_deadline(0) {
-            out.earliest_timer = Some(match out.earliest_timer {
-                Some(cur) => cur.min(d),
-                None => d,
-            });
-        }
-        let ev = fd_poll_events(&mut guard, ALL_SELECT_MASK, 0, pending_signals);
-        if want_r && (ev & (0x1 | 0x40 | 0x10 | 0x8 | 0x2000) != 0) {
-            out.read[idx] |= bit;
-            out.ready += 1;
-        }
-        if want_w && (ev & (0x4 | 0x100 | 0x8 | 0x10) != 0) {
-            out.write[idx] |= bit;
-            out.ready += 1;
-        }
-        if want_e && (ev & 0x2 != 0) {
-            out.except[idx] |= bit;
-            out.ready += 1;
+        let base_fd = idx * 8;
+        while combined != 0 {
+            let bit_idx = combined.trailing_zeros() as usize;
+            let bit = 1u8 << bit_idx;
+            combined &= !bit;
+            let fd = base_fd + bit_idx;
+            if fd >= nfds {
+                break;
+            }
+            let want_r = rfds_ptr != 0 && (in_r[idx] & bit != 0);
+            let want_w = wfds_ptr != 0 && (in_w[idx] & bit != 0);
+            let want_e = efds_ptr != 0 && (in_e[idx] & bit != 0);
+            let desc = fds.get(fd).and_then(|d| d.as_ref()).ok_or(Errno::BadF)?;
+            let mut guard = desc.handle.lock();
+            if out.ready == 0 {
+                guard.collect_watch(&mut out.watch, 0);
+                if let Some(d) = guard.timer_deadline(0) {
+                    out.earliest_timer = Some(match out.earliest_timer {
+                        Some(cur) => cur.min(d),
+                        None => d,
+                    });
+                }
+            }
+            let ev = fd_poll_events(&mut guard, ALL_SELECT_MASK, 0, pending_signals);
+            if want_r && (ev & (0x1 | 0x40 | 0x10 | 0x8 | 0x2000) != 0) {
+                out.read[idx] |= bit;
+                out.ready += 1;
+            }
+            if want_w && (ev & (0x4 | 0x100 | 0x8 | 0x10) != 0) {
+                out.write[idx] |= bit;
+                out.ready += 1;
+            }
+            if want_e && (ev & 0x2 != 0) {
+                out.except[idx] |= bit;
+                out.ready += 1;
+            }
         }
     }
     Ok(out)

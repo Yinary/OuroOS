@@ -13,10 +13,15 @@ use super::{vfs, DirEntry, DirEntryKind, FileSystemStats, Metadata, TimeUpdate, 
 /// Linux `TMPFS_MAGIC`（`uapi/linux/magic.h`）。
 pub(crate) const TMPFS_MAGIC: u64 = 0x0102_1994;
 
+/// 单页大小（字节）。
 const PAGE_BYTES: usize = 4096;
 /// 小文件内联阈值：<= 1 KiB 文件直接驻留堆内，免去 4 KiB 零页清零与帧分配器锁开销；
-/// 超过阈值或稀疏偏移超出阈值时自动提升为按页帧存储，避免大文件压垮内核堆。
+/// 超过阈值时 <= 16 KiB 走固定 4 页内嵌数组（零 BTreeMap 堆分配），更大文件自动提升为按页帧 BTreeMap。
 const INLINE_MAX: usize = 1024;
+const SMALL_PAGED_PAGES: usize = 4;
+const SMALL_PAGED_MAX: usize = SMALL_PAGED_PAGES * PAGE_BYTES;
+/// tmpfs 空闲页帧复用池上限（256 页 = 1 MiB），加速高频小文件创建/写入/删除，卸载清零时自动归还。
+const PAGE_POOL_CAP: usize = 256;
 /// 为内核运行预留的最低空闲物理页帧数（4 MiB），防止 tmpfs 写满导致系统 OOM。
 const MIN_RESERVE_FRAMES: usize = 1024;
 /// 单个 tmpfs 默认最大 inode 数。
@@ -39,6 +44,30 @@ impl TmpPage {
         let frame = OwnedFrame::new().map_err(|_| Errno::NoSpace)?;
         RETAINED_FRAMES.fetch_add(1, Ordering::Relaxed);
         Ok(Self(frame))
+    }
+
+    /// 优先从 tmpfs 页池复用页帧并仅清零未覆盖区域（整页覆写零清零）；池空时回退物理帧分配器。
+    fn alloc_for_write(pool: &mut Vec<TmpPage>, within: usize, src: &[u8]) -> Result<Self, Errno> {
+        if let Some(page) = pool.pop() {
+            if within > 0 {
+                page.clear_range(0, within);
+            }
+            let end = within + src.len();
+            if end < PAGE_BYTES {
+                page.clear_range(end, PAGE_BYTES);
+            }
+            page.write(within, src)?;
+            return Ok(page);
+        }
+        let page = Self::new()?;
+        page.write(within, src)?;
+        Ok(page)
+    }
+
+    fn recycle(self, pool: &mut Vec<TmpPage>) {
+        if pool.len() < PAGE_POOL_CAP && pool.try_reserve(1).is_ok() {
+            pool.push(self);
+        }
     }
 
     fn read(&self, offset: usize, dst: &mut [u8]) -> Result<(), Errno> {
@@ -105,6 +134,10 @@ fn path_within(path: &str, target: &str) -> bool {
 
 enum FileData {
     Inline(Vec<u8>),
+    SmallPaged {
+        size: usize,
+        pages: [Option<TmpPage>; SMALL_PAGED_PAGES],
+    },
     Paged {
         size: usize,
         pages: BTreeMap<usize, TmpPage>,
@@ -119,31 +152,81 @@ impl FileData {
     fn len(&self) -> usize {
         match self {
             Self::Inline(v) => v.len(),
-            Self::Paged { size, .. } => *size,
+            Self::SmallPaged { size, .. } | Self::Paged { size, .. } => *size,
         }
     }
 
     fn allocated_bytes(&self) -> usize {
         match self {
             Self::Inline(v) => v.len(),
+            Self::SmallPaged { pages, .. } => pages
+                .iter()
+                .filter(|p| p.is_some())
+                .count()
+                .saturating_mul(PAGE_BYTES),
             Self::Paged { pages, .. } => pages.len().saturating_mul(PAGE_BYTES),
         }
     }
 
-    fn promote_to_paged(&mut self) -> Result<(), Errno> {
+    fn recycle_all(self, pool: &mut Vec<TmpPage>) {
+        match self {
+            Self::Inline(_) => {}
+            Self::SmallPaged { pages, .. } => {
+                for p in pages.into_iter().flatten() {
+                    p.recycle(pool);
+                }
+            }
+            Self::Paged { pages, .. } => {
+                for (_, p) in pages {
+                    p.recycle(pool);
+                }
+            }
+        }
+    }
+
+    fn promote_to_small_paged(&mut self, pool: &mut Vec<TmpPage>) -> Result<(), Errno> {
         let old = match self {
             Self::Inline(v) => core::mem::take(v),
-            Self::Paged { .. } => return Ok(()),
+            Self::SmallPaged { .. } | Self::Paged { .. } => return Ok(()),
         };
         let size = old.len();
-        let mut pages = BTreeMap::new();
+        let mut pages: [Option<TmpPage>; SMALL_PAGED_PAGES] = [None, None, None, None];
         if !old.is_empty() {
-            let page = TmpPage::new()?;
-            page.write(0, &old)?;
-            pages.insert(0, page);
+            pages[0] = Some(TmpPage::alloc_for_write(pool, 0, &old)?);
         }
-        *self = Self::Paged { size, pages };
+        *self = Self::SmallPaged { size, pages };
         Ok(())
+    }
+
+    fn promote_to_paged(&mut self, pool: &mut Vec<TmpPage>) -> Result<(), Errno> {
+        match self {
+            Self::Paged { .. } => Ok(()),
+            Self::Inline(v) => {
+                let old = core::mem::take(v);
+                let size = old.len();
+                let mut pages = BTreeMap::new();
+                if !old.is_empty() {
+                    let page = TmpPage::alloc_for_write(pool, 0, &old)?;
+                    pages.insert(0, page);
+                }
+                *self = Self::Paged { size, pages };
+                Ok(())
+            }
+            Self::SmallPaged { size, pages } => {
+                let sz = *size;
+                let mut map = BTreeMap::new();
+                for (i, slot) in pages.iter_mut().enumerate() {
+                    if let Some(p) = slot.take() {
+                        map.insert(i, p);
+                    }
+                }
+                *self = Self::Paged {
+                    size: sz,
+                    pages: map,
+                };
+                Ok(())
+            }
+        }
     }
 
     fn read(&self, offset: usize, dst: &mut [u8]) -> Result<usize, Errno> {
@@ -155,6 +238,22 @@ impl FileData {
         match self {
             Self::Inline(v) => {
                 dst[..avail].copy_from_slice(&v[offset..offset + avail]);
+                Ok(avail)
+            }
+            Self::SmallPaged { pages, .. } => {
+                let mut done = 0;
+                while done < avail {
+                    let pos = offset + done;
+                    let page_idx = pos / PAGE_BYTES;
+                    let within = pos % PAGE_BYTES;
+                    let take = (avail - done).min(PAGE_BYTES - within);
+                    if let Some(page) = pages.get(page_idx).and_then(|p| p.as_ref()) {
+                        page.read(within, &mut dst[done..done + take])?;
+                    } else {
+                        dst[done..done + take].fill(0);
+                    }
+                    done += take;
+                }
                 Ok(avail)
             }
             Self::Paged { pages, .. } => {
@@ -182,6 +281,7 @@ impl FileData {
         data: &[u8],
         max_bytes: usize,
         mount_used: &mut usize,
+        pool: &mut Vec<TmpPage>,
     ) -> Result<usize, Errno> {
         let end = offset.checked_add(data.len()).ok_or(Errno::FileTooBig)?;
         if data.is_empty() {
@@ -195,17 +295,22 @@ impl FileData {
                 return Err(Errno::NoSpace);
             }
             if let Self::Inline(v) = self {
-                if end > v.len() {
-                    v.try_reserve(end - v.len()).map_err(|_| Errno::NoMem)?;
-                    v.resize(end, 0);
+                if offset == v.len() {
+                    v.try_reserve_exact(data.len()).map_err(|_| Errno::NoMem)?;
+                    v.extend_from_slice(data);
+                } else {
+                    if end > v.len() {
+                        v.try_reserve(end - v.len()).map_err(|_| Errno::NoMem)?;
+                        v.resize(end, 0);
+                    }
+                    v[offset..end].copy_from_slice(data);
                 }
-                v[offset..end].copy_from_slice(data);
             }
             *mount_used = mount_used.saturating_add(delta);
             return Ok(data.len());
         }
 
-        if matches!(self, Self::Inline(_)) {
+        if matches!(self, Self::Inline(_)) && end <= SMALL_PAGED_MAX {
             let old_alloc = self.allocated_bytes();
             let promote_delta = if old_alloc > 0 {
                 PAGE_BYTES.saturating_sub(old_alloc)
@@ -215,7 +320,51 @@ impl FileData {
             if mount_used.saturating_add(promote_delta) > max_bytes {
                 return Err(Errno::NoSpace);
             }
-            self.promote_to_paged()?;
+            self.promote_to_small_paged(pool)?;
+            *mount_used = mount_used.saturating_add(promote_delta);
+        }
+
+        if matches!(self, Self::SmallPaged { .. }) && end <= SMALL_PAGED_MAX {
+            let Self::SmallPaged { size, pages } = self else {
+                unreachable!()
+            };
+            let mut done = 0;
+            while done < data.len() {
+                let pos = offset + done;
+                let page_idx = pos / PAGE_BYTES;
+                let within = pos % PAGE_BYTES;
+                let take = (data.len() - done).min(PAGE_BYTES - within);
+                if let Some(page) = &pages[page_idx] {
+                    page.write(within, &data[done..done + take])?;
+                } else {
+                    if mount_used.saturating_add(PAGE_BYTES) > max_bytes {
+                        if done > 0 {
+                            *size = (*size).max(offset + done);
+                            return Ok(done);
+                        }
+                        return Err(Errno::NoSpace);
+                    }
+                    let page = TmpPage::alloc_for_write(pool, within, &data[done..done + take])?;
+                    pages[page_idx] = Some(page);
+                    *mount_used = mount_used.saturating_add(PAGE_BYTES);
+                }
+                done += take;
+            }
+            *size = (*size).max(end);
+            return Ok(done);
+        }
+
+        if !matches!(self, Self::Paged { .. }) {
+            let old_alloc = self.allocated_bytes();
+            let promote_delta = if matches!(self, Self::Inline(_)) && old_alloc > 0 {
+                PAGE_BYTES.saturating_sub(old_alloc)
+            } else {
+                0
+            };
+            if mount_used.saturating_add(promote_delta) > max_bytes {
+                return Err(Errno::NoSpace);
+            }
+            self.promote_to_paged(pool)?;
             *mount_used = mount_used.saturating_add(promote_delta);
         }
 
@@ -238,8 +387,7 @@ impl FileData {
                     }
                     return Err(Errno::NoSpace);
                 }
-                let page = TmpPage::new()?;
-                page.write(within, &data[done..done + take])?;
+                let page = TmpPage::alloc_for_write(pool, within, &data[done..done + take])?;
                 pages.insert(page_idx, page);
                 *mount_used = mount_used.saturating_add(PAGE_BYTES);
             }
@@ -254,6 +402,7 @@ impl FileData {
         new_len: usize,
         max_bytes: usize,
         mount_used: &mut usize,
+        pool: &mut Vec<TmpPage>,
     ) -> Result<(), Errno> {
         let old_len = self.len();
         if new_len == old_len {
@@ -272,7 +421,7 @@ impl FileData {
                 *mount_used = mount_used.saturating_add(delta);
                 return Ok(());
             }
-            if matches!(self, Self::Inline(_)) {
+            if matches!(self, Self::Inline(_)) && new_len <= SMALL_PAGED_MAX {
                 let old_alloc = self.allocated_bytes();
                 let promote_delta = if old_alloc > 0 {
                     PAGE_BYTES.saturating_sub(old_alloc)
@@ -282,7 +431,24 @@ impl FileData {
                 if mount_used.saturating_add(promote_delta) > max_bytes {
                     return Err(Errno::NoSpace);
                 }
-                self.promote_to_paged()?;
+                self.promote_to_small_paged(pool)?;
+                *mount_used = mount_used.saturating_add(promote_delta);
+                if let Self::SmallPaged { size, .. } = self {
+                    *size = new_len;
+                }
+                return Ok(());
+            }
+            if !matches!(self, Self::Paged { .. }) {
+                let old_alloc = self.allocated_bytes();
+                let promote_delta = if matches!(self, Self::Inline(_)) && old_alloc > 0 {
+                    PAGE_BYTES.saturating_sub(old_alloc)
+                } else {
+                    0
+                };
+                if mount_used.saturating_add(promote_delta) > max_bytes {
+                    return Err(Errno::NoSpace);
+                }
+                self.promote_to_paged(pool)?;
                 *mount_used = mount_used.saturating_add(promote_delta);
             }
             if let Self::Paged { size, .. } = self {
@@ -298,6 +464,28 @@ impl FileData {
                 v.truncate(new_len);
                 *mount_used = mount_used.saturating_sub(freed);
             }
+            Self::SmallPaged { size, pages } => {
+                let last_valid_idx = if new_len == 0 {
+                    None
+                } else {
+                    Some((new_len - 1) / PAGE_BYTES)
+                };
+                for (idx, slot) in pages.iter_mut().enumerate() {
+                    if last_valid_idx.is_none_or(|last| idx > last) {
+                        if let Some(p) = slot.take() {
+                            p.recycle(pool);
+                            *mount_used = mount_used.saturating_sub(PAGE_BYTES);
+                        }
+                    }
+                }
+                if new_len % PAGE_BYTES != 0 {
+                    let tail_idx = new_len / PAGE_BYTES;
+                    if let Some(page) = pages.get(tail_idx).and_then(|p| p.as_ref()) {
+                        page.clear_range(new_len % PAGE_BYTES, PAGE_BYTES);
+                    }
+                }
+                *size = new_len;
+            }
             Self::Paged { size, pages } => {
                 let last_valid_idx = if new_len == 0 {
                     None
@@ -311,7 +499,8 @@ impl FileData {
                     }
                 }
                 for idx in drop_keys {
-                    if pages.remove(&idx).is_some() {
+                    if let Some(p) = pages.remove(&idx) {
+                        p.recycle(pool);
                         *mount_used = mount_used.saturating_sub(PAGE_BYTES);
                     }
                 }
@@ -434,6 +623,7 @@ struct TmpfsState {
     mounts: Vec<Mount>,
     next_handle: u32,
     free_handles: Vec<u32>,
+    free_pages: Vec<TmpPage>,
     next_dev: u64,
     ino_to_mount: BTreeMap<u32, usize>,
 }
@@ -444,6 +634,7 @@ impl TmpfsState {
             mounts: Vec::new(),
             next_handle: vfs::TMPFS_HANDLE_START,
             free_handles: Vec::new(),
+            free_pages: Vec::new(),
             next_dev: TMPFS_DEV_BASE,
             ino_to_mount: BTreeMap::new(),
         }
@@ -493,7 +684,9 @@ impl TmpfsState {
             let freed = node.kind.allocated_bytes();
             self.mounts[mount_idx].used_bytes =
                 self.mounts[mount_idx].used_bytes.saturating_sub(freed);
-            drop(node);
+            if let NodeKind::File(data) = node.kind {
+                data.recycle_all(&mut self.free_pages);
+            }
             self.free_handle(ino);
             return true;
         }
@@ -838,6 +1031,9 @@ pub(super) fn unmount(target: &str) -> Result<(), Errno> {
             }
         }
         drop(mount);
+        if state.mounts.is_empty() {
+            state.free_pages.clear();
+        }
         MOUNT_COUNT.fetch_sub(1, Ordering::Release);
         vfs::unregister_mount(target);
         inos
@@ -1584,7 +1780,10 @@ pub(super) fn write_raw_with_old_size(
 ) -> Result<(usize, usize), Errno> {
     let mut state = STATE.lock();
     let idx = state.find_mount_idx_by_ino(ino)?;
-    let mount = &mut state.mounts[idx];
+    let TmpfsState {
+        mounts, free_pages, ..
+    } = &mut *state;
+    let mount = &mut mounts[idx];
     if mount.readonly {
         return Err(Errno::ReadOnly);
     }
@@ -1595,7 +1794,7 @@ pub(super) fn write_raw_with_old_size(
         return Err(Errno::Invalid);
     };
     let old = data.len();
-    let n = data.write(offset, src, max_bytes, &mut used)?;
+    let n = data.write(offset, src, max_bytes, &mut used, free_pages)?;
     let ts = now_timestamp();
     node.mtime = ts;
     node.ctime = ts;
@@ -1607,7 +1806,10 @@ pub(super) fn truncate(ino: u32, length: u64) -> Result<(), Errno> {
     let new_len = usize::try_from(length).map_err(|_| Errno::FileTooBig)?;
     let mut state = STATE.lock();
     let idx = state.find_mount_idx_by_ino(ino)?;
-    let mount = &mut state.mounts[idx];
+    let TmpfsState {
+        mounts, free_pages, ..
+    } = &mut *state;
+    let mount = &mut mounts[idx];
     if mount.readonly {
         return Err(Errno::ReadOnly);
     }
@@ -1617,7 +1819,7 @@ pub(super) fn truncate(ino: u32, length: u64) -> Result<(), Errno> {
     let NodeKind::File(data) = &mut node.kind else {
         return Err(Errno::Invalid);
     };
-    data.truncate(new_len, max_bytes, &mut used)?;
+    data.truncate(new_len, max_bytes, &mut used, free_pages)?;
     let ts = now_timestamp();
     node.mtime = ts;
     node.ctime = ts;
