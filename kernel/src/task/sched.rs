@@ -33,8 +33,20 @@ static CURRENT: Cell<usize> = Cell::new(0);
 static CURRENT_TGID: AtomicUsize = AtomicUsize::new(0);
 /// 就绪队列是否非空（在持有 SCHED 锁修改 `ready` 后同步），供 `resume_check` 无锁快路径判断。
 static READY_NONEMPTY: AtomicBool = AtomicBool::new(false);
+/// 就绪队列是否含实时策略任务（`SCHED_FIFO` / `SCHED_RR`），供 `resume_check` 判定是否可能被抢占。
+static READY_HAS_RT: AtomicBool = AtomicBool::new(false);
+/// 当前运行任务是否处于最低优先级的 `SCHED_IDLE` 策略。
+static CURRENT_IS_IDLE_POLICY: AtomicBool = AtomicBool::new(false);
+/// 最近一次 `promote` 读取到的单调时刻（纳秒），供用户任务循环复用以省去切换后的重复 `rdtime`。
+static LAST_PROMOTE_MONO_NS: AtomicU64 = AtomicU64::new(0);
 /// 上一次已消费的时钟中断序号，供 `resume_check` 无锁快路径比对。
 static LAST_TIMER_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+/// 读取最近一次任务切换（promote）时的单调时刻。
+#[inline]
+pub(super) fn last_promote_mono() -> core::time::Duration {
+    core::time::Duration::from_nanos(LAST_PROMOTE_MONO_NS.load(Ordering::Relaxed))
+}
 
 /// 读取当前运行任务的线程组号；idle 或尚未启动任务时返回 None。
 pub fn current_tgid() -> Option<u32> {
@@ -266,8 +278,8 @@ fn has_timeslice(policy: u8) -> bool {
     policy != SCHED_FIFO
 }
 
-/// 动态计算时间片：低并发使用 `NORMAL_SLICE` 降低流式 I/O 与计算切换开销，
-/// 高并发时按基础周期均摊给各就绪任务（下限 50 us），避免大量任务饿死普通线程。
+/// 动态计算时间片：低并发使用 `NORMAL_SLICE`（60 ms）降低流式 I/O 与计算切换开销，
+/// 高并发时回落至基础拍 `SLICE`（10 ms），既保证多任务公平轮转又避免亚毫秒时间片在每次切换时重装硬件定时器。
 #[inline]
 fn dynamic_slice(policy: u8, ready_len: usize) -> core::time::Duration {
     if policy == SCHED_RR {
@@ -277,22 +289,20 @@ fn dynamic_slice(policy: u8, ready_len: usize) -> core::time::Duration {
     if nr <= 8 {
         NORMAL_SLICE
     } else {
-        let us = (crate::config::TICK_MS * 1000 / nr as u64).max(50);
-        core::time::Duration::from_micros(us)
+        SLICE
     }
 }
 
-/// 刷新当前运行任务的时间片终点与定时器登记。
+/// 刷新当前运行任务的时间片终点与定时器登记（复用调用方已读单调时刻，避免重复读硬件时钟）。
 fn refresh_current_slice(task: &mut Task, now: core::time::Duration, ready_len: usize) {
     if task.is_user && has_timeslice(task.policy) {
         let slice = dynamic_slice(task.policy, ready_len);
         let slice_end = now + slice;
         task.slice_end = slice_end;
-        let timer_slice = slice.max(core::time::Duration::from_millis(1));
-        timer::set_slice_end(Some(now + timer_slice));
+        timer::set_slice_end_at(now, Some(slice_end));
     } else {
         task.slice_end = core::time::Duration::MAX;
-        timer::set_slice_end(None);
+        timer::set_slice_end_at(now, None);
     }
 }
 
@@ -311,8 +321,11 @@ enum ResumeAction {
 /// SCHED_FIFO 任务不因时间片或同/低等级唤醒让出。
 pub fn resume_check() {
     sync::assert_no_held("resume_check");
+    let idle_can_yield =
+        CURRENT_IS_IDLE_POLICY.load(Ordering::Relaxed) && READY_NONEMPTY.load(Ordering::Acquire);
     if !has_pending_wake()
-        && !READY_NONEMPTY.load(Ordering::Acquire)
+        && !READY_HAS_RT.load(Ordering::Acquire)
+        && !idle_can_yield
         && timer::has_no_deadline()
         && timer::events() == LAST_TIMER_EVENTS.load(Ordering::Relaxed)
     {
@@ -321,18 +334,31 @@ pub fn resume_check() {
     let action = {
         let mut slot = SCHED.lock();
         let s = slot.as_mut().expect("scheduler not initialized");
-        let now = monotonic();
         if has_pending_wake() {
             s.drain_wake_requests();
         }
         let events = timer::events();
-        if s.last_timer_event != events || timer::deadline_reached(now) {
-            s.last_timer_event = events;
-            LAST_TIMER_EVENTS.store(events, Ordering::Relaxed);
-            s.wake_expired();
-        }
+        let need_time = s.last_timer_event != events || !timer::has_no_deadline();
+        let now = if need_time {
+            let now = monotonic();
+            if s.last_timer_event != events || timer::deadline_reached(now) {
+                s.last_timer_event = events;
+                LAST_TIMER_EVENTS.store(events, Ordering::Relaxed);
+                s.wake_expired_at(now);
+            }
+            Some(now)
+        } else {
+            None
+        };
         let outranked = match s.current.as_ref() {
-            Some(cur) => s.ready.iter().any(|task| rank(task) > rank(cur)),
+            Some(cur) => {
+                let cur_rank = rank(cur);
+                if cur_rank.0 == 1 && !READY_HAS_RT.load(Ordering::Relaxed) {
+                    false
+                } else {
+                    s.ready.iter().any(|task| rank(task) > cur_rank)
+                }
+            }
             None => false,
         };
         let ready_len = s.ready.len();
@@ -340,13 +366,17 @@ pub fn resume_check() {
             let is_fifo = !has_timeslice(task.policy);
             let exp = if is_fifo {
                 false
-            } else if now >= task.slice_end {
-                if ready_len == 0 && !has_pending_wake() {
-                    // 无其他就绪任务与待消费唤醒时直接续期时间片，避免空转切回自身。
-                    refresh_current_slice(task, now, 0);
-                    false
+            } else if let Some(now) = now {
+                if now >= task.slice_end {
+                    if ready_len == 0 && !has_pending_wake() {
+                        // 无其他就绪任务与待消费唤醒时直接续期时间片，避免空转切回自身。
+                        refresh_current_slice(task, now, 0);
+                        false
+                    } else {
+                        true
+                    }
                 } else {
-                    true
+                    false
                 }
             } else {
                 false
@@ -415,7 +445,14 @@ fn rank(task: &Task) -> (i8, i32) {
 impl Scheduler {
     #[inline]
     fn sync_ready_flag(&self) {
-        READY_NONEMPTY.store(!self.ready.is_empty(), Ordering::Release);
+        let nonempty = !self.ready.is_empty();
+        READY_NONEMPTY.store(nonempty, Ordering::Release);
+        let has_rt = nonempty
+            && self
+                .ready
+                .iter()
+                .any(|t| matches!(t.policy, SCHED_FIFO | SCHED_RR));
+        READY_HAS_RT.store(has_rt, Ordering::Release);
     }
 
     /// 取出就绪等级最高的任务；同等级按就绪先后。
@@ -438,9 +475,13 @@ impl Scheduler {
 
     /// 把任务立为当前任务：置 Running、刷新时间片终点、更新 CURRENT。
     /// 返回其 KContext 地址（Box 保证稳定）。
-    fn promote(&mut self, mut task: Box<Task>) -> *const KContext {
+    fn promote_at(&mut self, mut task: Box<Task>, now: core::time::Duration) -> *const KContext {
         task.state = TaskState::Running;
-        let now = monotonic();
+        LAST_PROMOTE_MONO_NS.store(
+            now.as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+        CURRENT_IS_IDLE_POLICY.store(task.policy == SCHED_IDLE, Ordering::Relaxed);
         let ready_len = self.ready.len();
         refresh_current_slice(&mut task, now, ready_len);
         let pid = task.pid;
@@ -680,9 +721,8 @@ impl Scheduler {
         }
     }
 
-    /// 到期扫描：Deadline 已到的等待者搬回就绪表，并触发已到期的 ITIMER_REAL。
-    fn wake_expired(&mut self) {
-        let now = crate::time::monotonic();
+    /// 到期扫描：Deadline 已到的等待者搬回就绪表，并触发已到期的 ITIMER_REAL（复用调用方单调时刻）。
+    fn wake_expired_at(&mut self, now: core::time::Duration) {
         let itimer_fired = super::fire_expired_itimers(now);
         let mut adjusted = false;
         let mut moved = false;
@@ -809,6 +849,9 @@ pub(super) fn init() {
     let mut slot = SCHED.lock();
     assert!(slot.is_none(), "scheduler initialized twice");
     READY_NONEMPTY.store(false, Ordering::Release);
+    READY_HAS_RT.store(false, Ordering::Release);
+    CURRENT_IS_IDLE_POLICY.store(false, Ordering::Relaxed);
+    LAST_PROMOTE_MONO_NS.store(0, Ordering::Relaxed);
     LAST_TIMER_EVENTS.store(0, Ordering::Relaxed);
     *slot = Some(Scheduler {
         ready: VecDeque::new(),
@@ -920,6 +963,7 @@ pub fn set_sched_attr(
     if let Some(task) = s.current.as_mut().filter(|t| t.pid == pid) {
         let old_policy = task.policy;
         apply(task);
+        CURRENT_IS_IDLE_POLICY.store(policy == SCHED_IDLE, Ordering::Relaxed);
         if old_policy != policy {
             refresh_current_slice(task, monotonic(), ready_len);
         }
@@ -927,6 +971,7 @@ pub fn set_sched_attr(
     }
     if let Some(task) = s.ready.iter_mut().find(|t| t.pid == pid) {
         apply(task);
+        s.sync_ready_flag();
         return true;
     }
     s.waiting
@@ -943,8 +988,8 @@ pub fn sched_of(pid: Pid) -> Option<(u8, i32)> {
     attrs_of(pid).map(|(policy, priority, _)| (policy, priority))
 }
 
-/// 设置某个任务的策略与优先级；pid 不在调度器表里返回 false。
-pub fn set_sched(pid: Pid, policy: u8, priority: i32) -> bool {
+/// 设置某个任务的策略、优先级与标志位（`SCHED_RESET_ON_FORK` 等）；pid 不在调度器表里返回 false。
+pub fn set_sched_with_flags(pid: Pid, policy: u8, priority: i32, sched_flags: Option<u64>) -> bool {
     let mut slot = SCHED.lock();
     let Some(s) = slot.as_mut() else {
         return false;
@@ -954,6 +999,10 @@ pub fn set_sched(pid: Pid, policy: u8, priority: i32) -> bool {
         let old_policy = task.policy;
         task.policy = policy;
         task.priority = priority;
+        if let Some(f) = sched_flags {
+            task.sched_flags = f;
+        }
+        CURRENT_IS_IDLE_POLICY.store(policy == SCHED_IDLE, Ordering::Relaxed);
         if old_policy != policy {
             refresh_current_slice(task, monotonic(), ready_len);
         }
@@ -962,6 +1011,10 @@ pub fn set_sched(pid: Pid, policy: u8, priority: i32) -> bool {
     if let Some(task) = s.ready.iter_mut().find(|t| t.pid == pid) {
         task.policy = policy;
         task.priority = priority;
+        if let Some(f) = sched_flags {
+            task.sched_flags = f;
+        }
+        s.sync_ready_flag();
         return true;
     }
     s.waiting
@@ -970,8 +1023,16 @@ pub fn set_sched(pid: Pid, policy: u8, priority: i32) -> bool {
         .is_some_and(|(t, _)| {
             t.policy = policy;
             t.priority = priority;
+            if let Some(f) = sched_flags {
+                t.sched_flags = f;
+            }
             true
         })
+}
+
+/// 设置某个任务的策略与优先级；pid 不在调度器表里返回 false。
+pub fn set_sched(pid: Pid, policy: u8, priority: i32) -> bool {
+    set_sched_with_flags(pid, policy, priority, None)
 }
 
 /// 按 pid 取谦让值；任务不在调度器的三张表里时返回 None。
@@ -1078,13 +1139,14 @@ fn reschedule(to_front: bool) {
         if has_pending_wake() {
             s.drain_wake_requests();
         }
+        let now = monotonic();
         if !timer::has_no_deadline() {
-            s.wake_expired();
+            s.wake_expired_at(now);
         }
         let next = s
             .pick_next()
             .expect("ready queue must contain the yielding task");
-        let to = s.promote(next);
+        let to = s.promote_at(next, now);
         (from, to)
     };
     switch_context(from, to);
@@ -1106,8 +1168,9 @@ pub(super) fn park(reason: WaitReason) -> Option<FutexEnd> {
         if has_pending_wake() {
             s.drain_wake_requests();
         }
+        let now = monotonic();
         if !timer::has_no_deadline() {
-            s.wake_expired();
+            s.wake_expired_at(now);
         }
         if s.waiting.len() < s.waiting.capacity() {
             cur.state = TaskState::Waiting;
@@ -1119,15 +1182,16 @@ pub(super) fn park(reason: WaitReason) -> Option<FutexEnd> {
             cur.state = TaskState::Ready;
             s.ready.push_back(cur);
         }
-        // 先仅更新 DEADLINE_NS，由紧接着的 promote/set_slice_end 合并为单次硬件重装。
+        // 先仅更新 DEADLINE_NS，由紧接着的 promote_at/set_slice_end_at 合并为单次硬件重装。
         timer::set_deadline_only(s.earliest_deadline());
         let to = match s.pick_next() {
-            Some(next) => s.promote(next),
+            Some(next) => s.promote_at(next, now),
             None => {
                 set_current(core::ptr::null_mut());
                 CURRENT_TGID.store(0, Ordering::Relaxed);
+                CURRENT_IS_IDLE_POLICY.store(false, Ordering::Relaxed);
                 sync::set_holder(0);
-                timer::set_slice_end(None);
+                timer::set_slice_end_at(now, None);
                 addr_of!(s.idle_ctx)
             }
         };
@@ -1268,18 +1332,20 @@ pub(super) fn exit_group_current(exit: ExitInfo) -> ! {
             .filter(|(_, r)| r.deadline().is_some())
             .count();
         s.drain_wake_requests();
-        s.wake_expired();
+        let now = monotonic();
+        s.wake_expired_at(now);
         timer::set_deadline_only(s.earliest_deadline());
         match s.pick_next() {
             Some(next) => {
-                let to = s.promote(next);
+                let to = s.promote_at(next, now);
                 (from, to)
             }
             None => {
                 set_current(core::ptr::null_mut());
                 CURRENT_TGID.store(0, Ordering::Relaxed);
+                CURRENT_IS_IDLE_POLICY.store(false, Ordering::Relaxed);
                 sync::set_holder(0);
-                timer::set_slice_end(None);
+                timer::set_slice_end_at(now, None);
                 (from, addr_of!(s.idle_ctx))
             }
         }
@@ -1365,17 +1431,19 @@ pub(super) fn exit_current(exit: ExitInfo) -> ! {
         s.dead.push(cur);
         HAS_DEAD.store(true, Ordering::Release);
         s.drain_wake_requests();
-        s.wake_expired();
+        let now = monotonic();
+        s.wake_expired_at(now);
         match s.pick_next() {
             Some(next) => {
-                let to = s.promote(next);
+                let to = s.promote_at(next, now);
                 (from, to)
             }
             None => {
                 set_current(core::ptr::null_mut());
                 CURRENT_TGID.store(0, Ordering::Relaxed);
+                CURRENT_IS_IDLE_POLICY.store(false, Ordering::Relaxed);
                 sync::set_holder(0);
-                timer::set_slice_end(None);
+                timer::set_slice_end_at(now, None);
                 (from, addr_of!(s.idle_ctx))
             }
         }
@@ -1405,8 +1473,9 @@ pub(super) fn run_loop() {
             let s = slot.as_mut().expect("scheduler not initialized");
             s.reap_dead();
             s.drain_wake_requests();
-            s.wake_expired();
-            s.pick_next().map(|task| s.promote(task))
+            let now = monotonic();
+            s.wake_expired_at(now);
+            s.pick_next().map(|task| s.promote_at(task, now))
         };
         match next {
             Some(to) => {

@@ -769,6 +769,7 @@ fn run_ltp(libc_dir: &[u8], libc_tag: &[u8], group_deadline: u64) {
         if reclen == 0 || off + reclen > used {
             break;
         }
+        let dtype = dirbuf[off + 18];
         let name_at = off + 19;
         let rec_end = off + reclen;
         let mut name_len = 0usize;
@@ -779,12 +780,18 @@ fn run_ltp(libc_dir: &[u8], libc_tag: &[u8], group_deadline: u64) {
         let dot = (name_len == 1 && dirbuf[name_at] == b'.')
             || (name_len == 2 && dirbuf[name_at] == b'.' && dirbuf[name_at + 1] == b'.');
         if term < rec_end && !dot && count < index.len() {
-            if sys_fstatat(dfd as usize, &dirbuf[name_at..=term], &mut stat) == 0 {
-                let mode = u32::from_le_bytes([stat[16], stat[17], stat[18], stat[19]]);
-                if mode & S_IFMT == S_IFREG {
-                    index[count] = (name_at as u32, name_len as u32);
-                    count += 1;
-                }
+            let is_reg = if dtype == 8 {
+                true
+            } else if dtype == 0 || dtype == 10 {
+                sys_fstatat(dfd as usize, &dirbuf[name_at..=term], &mut stat) == 0
+                    && (u32::from_le_bytes([stat[16], stat[17], stat[18], stat[19]]) & S_IFMT)
+                        == S_IFREG
+            } else {
+                false
+            };
+            if is_reg {
+                index[count] = (name_at as u32, name_len as u32);
+                count += 1;
             }
         }
         off += reclen;
@@ -1009,9 +1016,13 @@ fn run_ltp(libc_dir: &[u8], libc_tag: &[u8], group_deadline: u64) {
         push_u64(&mut line, &mut n, code as u64);
         push_bytes(&mut line, &mut n, b"\n");
         let _ = sys_write(1, &line[..n]);
-        let free = tmp_free_bytes();
-        let need_free_sweep = free < LTP_SWEEP_MIN_FREE_BYTES
-            && free.saturating_add(16 * 1024 * 1024) < last_swept_free;
+        let need_free_sweep = if timed_out || (done & 31) == 0 {
+            let free = tmp_free_bytes();
+            free < LTP_SWEEP_MIN_FREE_BYTES
+                && free.saturating_add(16 * 1024 * 1024) < last_swept_free
+        } else {
+            false
+        };
         if timed_out || need_free_sweep {
             let mut budget = 20000usize;
             let swept = sweep_path(b"/tmp\0", 0, &mut budget);
@@ -1541,12 +1552,12 @@ extern "C" fn ouro_main() -> ! {
     // 先于耗时最长的双库 LTP 运行 lmbench，避免平台 3600 秒总时限截断性能组。
     run_selected_group(b"lmbench-musl", started);
     run_selected_group(b"lmbench-glibc", started);
-    // 双架构启用双库 LTP：以全局总时限封顶保护 3600 秒平台超时，先对半分配给 musl，
-    // 剩余预算（含 musl 提前跑完结转的时间）全部给 glibc，避免后半段被强杀或截断。
+    // 双架构启用双库 LTP：以全局总时限封顶保护 3600 秒平台超时；冷缓存首轮 musl
+    // 分配 55% 预算以防高负载提前截断，剩余预算（含 musl 提前跑完结转）全部给 glibc。
     let total_deadline = started.saturating_add(OFFICIAL_TOTAL_BUDGET_SECS);
     let before_musl = now_secs();
-    let musl_budget =
-        (total_deadline.saturating_sub(before_musl) / 2).min(LTP_DEFAULT_GROUP_BUDGET_SECS);
+    let rem_ltp = total_deadline.saturating_sub(before_musl);
+    let musl_budget = (rem_ltp.saturating_mul(55) / 100).min(1950);
     run_ltp(
         b"/musl\0",
         b"musl\0",

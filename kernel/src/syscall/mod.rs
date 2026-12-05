@@ -151,7 +151,9 @@ pub mod sysnr {
     pub const RT_SIGRETURN: usize = 139;
     pub const TIMES: usize = 153;
     pub const SET_TID_ADDRESS: usize = 96;
+    pub const UNSHARE: usize = 97;
     pub const WAITID: usize = 95;
+    pub const REBOOT: usize = 142;
     pub const GETRUSAGE: usize = 165;
     pub const SCHED_SETPARAM: usize = 118;
     pub const SCHED_SETSCHEDULER: usize = 119;
@@ -690,6 +692,7 @@ pub fn dispatch_unlocked(
                 a1,
                 nr != sysnr::MUNLOCK,
                 if nr == sysnr::MLOCK2 { a2 } else { 0 },
+                credentials.has_cap(crate::task::CAP_IPC_LOCK),
             );
             if ret.is_ok() {
                 crate::task::proc_table_set_vmlck(tgid, space.locked_bytes());
@@ -1133,8 +1136,12 @@ pub fn dispatch(
         }
         sysnr::SYSLOG => {
             // syslog(2)/klogctl 按 man 2 的 action 编码分发到 dmesg 环；
-            // 0/1、6/7 无实际设备句柄，返回 0（串口直通）
-            // 交付到用户缓冲的公共尾段；环分配失败转 ENOMEM
+            // 0/1、6/7 无实际设备句柄，返回 0（串口直通）；
+            // 校验非特权权限（CAP_SYSLOG / CAP_SYS_ADMIN）、负长度与空缓冲区。
+            let action = a0 as u32 as i32;
+            let len_i32 = a2 as u32 as i32;
+            let privileged = credentials.has_cap(crate::task::CAP_SYSLOG)
+                || credentials.has_cap(crate::task::CAP_SYS_ADMIN);
             let deliver = |t: Option<alloc::string::String>, n_limit: usize| {
                 let t = t.ok_or(Errno::NoMem)?;
                 let n = n_limit.min(t.len());
@@ -1142,48 +1149,140 @@ pub fn dispatch(
                     .map(|_| n)
                     .map_err(|_| Errno::Fault)
             };
-            let ret = match a0 {
-                0 | 1 => Ok(0),
-                2 => {
-                    // READ：先交付成功再推进游标（交付失败游标不动，
-                    // 下次 READ 重取同一段）
-                    let Some((text, new_cursor)) = crate::dmesg::read_consume_peek(a2) else {
-                        return {
-                            cx[TrapFrameArgs::RET] = to_abi(Err(Errno::NoMem));
-                            Flow::Continue
+            let ret = if !matches!(action, 0..=10) {
+                Err(Errno::Invalid)
+            } else if action != 10 && !privileged {
+                Err(Errno::Perm)
+            } else if matches!(action, 2..=4) && (a1 == 0 || len_i32 < 0) {
+                Err(Errno::Invalid)
+            } else {
+                match action {
+                    0 | 1 => Ok(0),
+                    2 => {
+                        let req = len_i32 as usize;
+                        if req == 0 {
+                            Ok(0)
+                        } else {
+                            // READ：先交付成功再推进游标（交付失败游标不动，
+                            // 下次 READ 重取同一段）
+                            let Some((text, new_cursor)) = crate::dmesg::read_consume_peek(req)
+                            else {
+                                return {
+                                    cx[TrapFrameArgs::RET] = to_abi(Err(Errno::NoMem));
+                                    Flow::Continue
+                                };
+                            };
+                            let n = text.len().min(req);
+                            let delivered =
+                                user_access::copy_to_user(space, a1, text.as_bytes()[..n].as_ref())
+                                    .map(|_| n)
+                                    .map_err(|_| Errno::Fault);
+                            if delivered.is_ok() {
+                                crate::dmesg::read_consume_commit(new_cursor);
+                            }
+                            delivered
+                        }
+                    }
+                    3 => {
+                        let req = len_i32 as usize;
+                        if req == 0 {
+                            Ok(0)
+                        } else {
+                            deliver(crate::dmesg::read_all(), req)
+                        }
+                    }
+                    4 => {
+                        // READ_CLEAR：先交付，成功后才清空（失败不清）
+                        let req = len_i32 as usize;
+                        let r = if req == 0 {
+                            Ok(0)
+                        } else {
+                            deliver(crate::dmesg::read_all(), req)
                         };
-                    };
-                    let n = text.len().min(a2);
-                    let delivered =
-                        user_access::copy_to_user(space, a1, text.as_bytes()[..n].as_ref())
-                            .map(|_| n)
-                            .map_err(|_| Errno::Fault);
-                    if delivered.is_ok() {
-                        crate::dmesg::read_consume_commit(new_cursor);
+                        if r.is_ok() {
+                            crate::dmesg::clear();
+                        }
+                        r
                     }
-                    delivered
-                }
-                3 => deliver(crate::dmesg::read_all(), a2),
-                4 => {
-                    // READ_CLEAR：先交付，成功后才清空（失败不清）
-                    let r = deliver(crate::dmesg::read_all(), a2);
-                    if r.is_ok() {
+                    5 => {
                         crate::dmesg::clear();
+                        Ok(0)
                     }
-                    r
+                    6 | 7 => Ok(0),
+                    8 if (1..=8).contains(&(a1 as u32 as i32)) => {
+                        crate::dmesg::set_console_level(a1 as u8);
+                        Ok(0)
+                    }
+                    9 => Ok(crate::dmesg::unread()),
+                    10 => Ok(crate::dmesg::capacity()),
+                    _ => Err(Errno::Invalid),
                 }
-                5 => {
-                    crate::dmesg::clear();
-                    Ok(0)
+            };
+            cx[TrapFrameArgs::RET] = to_abi(ret);
+            Flow::Continue
+        }
+        sysnr::UNSHARE => {
+            // unshare(2)：解除当前任务与其他进程的描述符表/文件系统属性/命名空间共享。
+            const CLONE_FS: usize = 0x0000_0200;
+            const CLONE_FILES: usize = 0x0000_0400;
+            const CLONE_NEWNS: usize = 0x0002_0000;
+            const CLONE_SYSVSEM: usize = 0x0004_0000;
+            const CLONE_NEWCGROUP: usize = 0x0200_0000;
+            const CLONE_NEWUTS: usize = 0x0400_0000;
+            const CLONE_NEWIPC: usize = 0x0800_0000;
+            const CLONE_NEWUSER: usize = 0x1000_0000;
+            const CLONE_NEWPID: usize = 0x2000_0000;
+            const CLONE_NEWNET: usize = 0x4000_0000;
+            const CLONE_NEWTIME: usize = 0x0000_0080;
+            const PRIV_NS: usize = CLONE_NEWNS
+                | CLONE_NEWUTS
+                | CLONE_NEWIPC
+                | CLONE_NEWPID
+                | CLONE_NEWNET
+                | CLONE_NEWCGROUP
+                | CLONE_NEWTIME;
+            const VALID_UNSHARE: usize =
+                CLONE_FS | CLONE_FILES | CLONE_SYSVSEM | CLONE_NEWUSER | PRIV_NS;
+            let flags = a0;
+            let ret = if flags & !VALID_UNSHARE != 0 {
+                Err(Errno::Invalid)
+            } else if flags & PRIV_NS != 0 && !credentials.has_cap(crate::task::CAP_SYS_ADMIN) {
+                Err(Errno::Perm)
+            } else {
+                let mut res = Ok(0);
+                if flags & CLONE_FILES != 0 {
+                    res = fs.unshare_files().map(|()| 0);
                 }
-                6 | 7 => Ok(0),
-                8 if (1..=8).contains(&a1) => {
-                    crate::dmesg::set_console_level(a1 as u8);
-                    Ok(0)
+                if res.is_ok() && (flags & (CLONE_FS | CLONE_NEWNS) != 0) {
+                    res = fs.unshare_fs().map(|()| 0);
                 }
-                9 => Ok(crate::dmesg::unread()),
-                10 => Ok(crate::dmesg::capacity()),
-                _ => Err(Errno::Invalid),
+                res
+            };
+            cx[TrapFrameArgs::RET] = to_abi(ret);
+            Flow::Continue
+        }
+        sysnr::REBOOT => {
+            // reboot(2)：校验 CAP_SYS_BOOT、魔数与命令（支持 CAD_ON / CAD_OFF 配置）。
+            const MAGIC1: u32 = 0xfee1_dead;
+            const MAGIC2_A: u32 = 0x2812_1969;
+            const MAGIC2_B: u32 = 0x0512_1996;
+            const MAGIC2_C: u32 = 0x1604_1998;
+            const MAGIC2_D: u32 = 0x2011_2000;
+            const CMD_CAD_OFF: u32 = 0x0000_0000;
+            const CMD_CAD_ON: u32 = 0x89ab_cdef;
+            let magic1 = a0 as u32;
+            let magic2 = a1 as u32;
+            let cmd = a2 as u32;
+            let ret = if !credentials.has_cap(crate::task::CAP_SYS_BOOT) {
+                Err(Errno::Perm)
+            } else if magic1 != MAGIC1
+                || !matches!(magic2, MAGIC2_A | MAGIC2_B | MAGIC2_C | MAGIC2_D)
+            {
+                Err(Errno::Invalid)
+            } else if matches!(cmd, CMD_CAD_OFF | CMD_CAD_ON) {
+                Ok(0)
+            } else {
+                Err(Errno::Invalid)
             };
             cx[TrapFrameArgs::RET] = to_abi(ret);
             Flow::Continue

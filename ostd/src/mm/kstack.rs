@@ -187,7 +187,7 @@ fn free_slot(first: usize, count: usize) {
 
 /// 标准任务内核栈页数复用池（免去高频线程创建/退出时的物理页清零、窗口 PTE 改写与 TLB 刷新）。
 const POOL_PAGES: usize = 16;
-const POOL_CAP: usize = 16;
+const POOL_CAP: usize = 32;
 
 #[derive(Clone, Copy)]
 struct PooledStack {

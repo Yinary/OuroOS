@@ -399,6 +399,14 @@ struct FsAttrs {
     umask: u16,
 }
 
+/// 纯内存叶子对象（管道、`/dev/null`、`/dev/zero`）单锁直通 `read`/`write` 快路径的结果。
+pub(crate) enum FastInlockRw {
+    /// 已在 `REGISTRY` 锁内完成（含正常字节数与 `EPIPE`/`EBADF`/`EAGAIN` 等即时错误）。
+    Done(Result<usize, Errno>),
+    /// 阻塞空管道需挂起等待指定唤醒键。
+    Wait(crate::task::WaitReason),
+}
+
 /// 进程文件系统上下文：支持经 `CLONE_FILES` 共享描述符表、经 `CLONE_FS` 共享工作目录与 umask。
 pub struct Context {
     fs_attrs: Arc<Mutex<FsAttrs>>,
@@ -490,7 +498,7 @@ impl Context {
     pub fn fork(&self) -> Result<Self, Errno> {
         self.clone_with(false, false)
     }
-    /// 若描述符表与其他进程共享（`CLONE_FILES`），复制为独立私有副本（`CLOSE_RANGE_UNSHARE` 用）。
+    /// 若描述符表与其他进程共享（`CLONE_FILES`），复制为独立私有副本（`CLOSE_RANGE_UNSHARE` / `unshare` 用）。
     pub(crate) fn unshare_files(&mut self) -> Result<(), Errno> {
         if Arc::strong_count(&self.fds) <= 1 {
             return Ok(());
@@ -502,6 +510,208 @@ impl Context {
         drop(guard);
         self.fds = crate::fs::try_arc(Mutex::new(copy))?;
         Ok(())
+    }
+    /// 若文件系统属性（cwd/root/umask）与其他进程共享（`CLONE_FS`），复制为独立私有副本（`unshare(CLONE_FS)` 用）。
+    pub(crate) fn unshare_fs(&mut self) -> Result<(), Errno> {
+        if Arc::strong_count(&self.fs_attrs) <= 1 {
+            return Ok(());
+        }
+        let (cwd, root, umask) = {
+            let guard = self.fs_attrs.lock();
+            (guard.cwd.clone(), guard.root.clone(), guard.umask)
+        };
+        self.fs_attrs = crate::fs::try_arc(Mutex::new(FsAttrs { cwd, root, umask }))?;
+        Ok(())
+    }
+    /// 仅针对纯内存叶子对象（管道、`/dev/null`、`/dev/zero`）的单锁直通 `read`/`write` 快路径：
+    /// 仅当目标用户页已全部常驻且无活动 `O_ASYNC` 订阅时生效，严禁触发缺页或磁盘 I/O，
+    /// 从而在单次 `REGISTRY` 锁内完成，省去 `ProcessLease` 往返、凭证克隆与中间缓冲清零。
+    /// 返回 `None` 表示交由标准锁外 `ProcessLease` 路径处理。
+    pub(crate) fn try_fast_inlock_rw(
+        &self,
+        reading: bool,
+        fd: usize,
+        ptr: usize,
+        len: usize,
+        space: &crate::mm::address_space::UserAddressSpace,
+        pipe_write_done: usize,
+    ) -> Option<FastInlockRw> {
+        if (!reading && pipe_write_done != 0) || super::fasync::has_active() {
+            return None;
+        }
+        let handle = match self.get(fd) {
+            Ok(h) => h,
+            Err(e) => return Some(FastInlockRw::Done(Err(e))),
+        };
+        let file = handle.lock();
+        if let Err(e) = file.check_access(reading) {
+            return Some(FastInlockRw::Done(Err(e)));
+        }
+        let want = len.min(0x7fff_f000);
+        match &file.kind {
+            Kind::DevNull => {
+                if reading {
+                    if want == 0 {
+                        return Some(FastInlockRw::Done(Ok(0)));
+                    }
+                    crate::mm::user_access::UserWriter::try_prepare_resident(space, ptr, 1)?;
+                    Some(FastInlockRw::Done(Ok(0)))
+                } else {
+                    if want == 0 {
+                        return Some(FastInlockRw::Done(Ok(0)));
+                    }
+                    if !crate::mm::user_access::try_check_readable_resident(space, ptr, want) {
+                        return None;
+                    }
+                    Some(FastInlockRw::Done(Ok(want)))
+                }
+            }
+            Kind::DevZero => {
+                if reading {
+                    if want == 0 {
+                        return Some(FastInlockRw::Done(Ok(0)));
+                    }
+                    let mut writer =
+                        crate::mm::user_access::UserWriter::try_prepare_resident(space, ptr, want)?;
+                    if writer.write_zeros(want).is_err() {
+                        return None;
+                    }
+                    Some(FastInlockRw::Done(Ok(want)))
+                } else {
+                    if want == 0 {
+                        return Some(FastInlockRw::Done(Ok(0)));
+                    }
+                    if !crate::mm::user_access::try_check_readable_resident(space, ptr, want) {
+                        return None;
+                    }
+                    Some(FastInlockRw::Done(Ok(want)))
+                }
+            }
+            Kind::Pipe { id, pipe, .. } => {
+                let pipe_id = *id;
+                let flags = file.flags;
+                let mut p = pipe.lock();
+                if reading {
+                    if want == 0 {
+                        return Some(FastInlockRw::Done(Ok(0)));
+                    }
+                    if p.data.is_empty() {
+                        return if p.writers == 0 {
+                            Some(FastInlockRw::Done(Ok(0)))
+                        } else {
+                            p.read_waiters = true;
+                            if flags & 0x800 != 0 {
+                                Some(FastInlockRw::Done(Err(Errno::Again)))
+                            } else {
+                                Some(FastInlockRw::Wait(crate::task::WaitReason::PipeId(pipe_id)))
+                            }
+                        };
+                    }
+                    let prev_avail = p.capacity.saturating_sub(p.data.len());
+                    let count = want.min(p.data.len());
+                    let mut writer = crate::mm::user_access::UserWriter::try_prepare_resident(
+                        space, ptr, count,
+                    )?;
+                    let (first, second) = p.data.as_slices();
+                    let take_first = count.min(first.len());
+                    if take_first > 0 && writer.write_slice(&first[..take_first]).is_err() {
+                        return None;
+                    }
+                    if count > take_first
+                        && writer.write_slice(&second[..count - take_first]).is_err()
+                    {
+                        return None;
+                    }
+                    p.data.drain(..count);
+                    p.event_gen = p.event_gen.wrapping_add(1);
+                    if p.write_waiters || p.poll_watched || prev_avail < 4096 {
+                        p.write_waiters = false;
+                        crate::task::sched::request_pipe_id_wake(pipe_id);
+                    }
+                    Some(FastInlockRw::Done(Ok(count)))
+                } else {
+                    if want == 0 {
+                        return if p.readers == 0 {
+                            Some(FastInlockRw::Done(Err(Errno::Pipe)))
+                        } else {
+                            Some(FastInlockRw::Done(Ok(0)))
+                        };
+                    }
+                    if p.readers == 0 {
+                        return Some(FastInlockRw::Done(Err(Errno::Pipe)));
+                    }
+                    let avail = p.capacity.saturating_sub(p.data.len());
+                    // 仅整块一次写完走快路径；部分写或阻塞满管回退标准路径以维护 pipe_write_done。
+                    if want > avail {
+                        return None;
+                    }
+                    let was_empty = p.data.is_empty();
+                    if want == 1 {
+                        let mut b = [0u8; 1];
+                        crate::mm::user_access::try_copy_from_resident(space, ptr, &mut b)?;
+                        if p.data.try_reserve(1).is_err() {
+                            return Some(FastInlockRw::Done(Err(Errno::NoMem)));
+                        }
+                        p.data.push_back(b[0]);
+                    } else if want <= 64 {
+                        let mut tmp = [0u8; 64];
+                        crate::mm::user_access::try_copy_from_resident(
+                            space,
+                            ptr,
+                            &mut tmp[..want],
+                        )?;
+                        if p.data.try_reserve(want).is_err() {
+                            return Some(FastInlockRw::Done(Err(Errno::NoMem)));
+                        }
+                        p.data.extend(&tmp[..want]);
+                    } else {
+                        if p.data.try_reserve(want).is_err() {
+                            return Some(FastInlockRw::Done(Err(Errno::NoMem)));
+                        }
+                        let old_len = p.data.len();
+                        p.data.resize(old_len + want, 0);
+                        let (s1, s2) = p.data.as_mut_slices();
+                        let ok = if old_len < s1.len() {
+                            let take1 = want.min(s1.len() - old_len);
+                            crate::mm::user_access::try_copy_from_resident(
+                                space,
+                                ptr,
+                                &mut s1[old_len..old_len + take1],
+                            )
+                            .and_then(|()| {
+                                if take1 < want {
+                                    crate::mm::user_access::try_copy_from_resident(
+                                        space,
+                                        ptr + take1,
+                                        &mut s2[..want - take1],
+                                    )
+                                } else {
+                                    Some(())
+                                }
+                            })
+                        } else {
+                            let off2 = old_len - s1.len();
+                            crate::mm::user_access::try_copy_from_resident(
+                                space,
+                                ptr,
+                                &mut s2[off2..off2 + want],
+                            )
+                        };
+                        if ok.is_none() {
+                            p.data.truncate(old_len);
+                            return None;
+                        }
+                    }
+                    p.event_gen = p.event_gen.wrapping_add(1);
+                    if was_empty || p.read_waiters || p.poll_watched {
+                        p.read_waiters = false;
+                        crate::task::sched::request_pipe_id_wake(pipe_id);
+                    }
+                    Some(FastInlockRw::Done(Ok(want)))
+                }
+            }
+            _ => None,
+        }
     }
     /// 返回描述符表对象的稳定内核标识（供 `kcmp(KCMP_FILES)` 使用）。
     pub(crate) fn files_id(&self) -> usize {
@@ -1315,9 +1525,17 @@ impl Context {
         Ok(())
     }
 
-    /// 删除末项名称，符号链接按其自身的 inode 处理。
-    pub(crate) fn unlink(&self, dir: usize, input: &str) -> Result<(), Errno> {
-        if !HAS_CHROOT.load(Ordering::Relaxed)
+    /// 删除末项名称（含非特权凭证对父目录写/搜索权限与粘滞位校验），符号链接按其自身的 inode 处理。
+    pub(crate) fn unlink(
+        &self,
+        dir: usize,
+        input: &str,
+        credentials: &crate::task::Credentials,
+    ) -> Result<(), Errno> {
+        let is_privileged =
+            credentials.fsuid == 0 || credentials.has_cap(crate::task::CAP_DAC_OVERRIDE);
+        if is_privileged
+            && !HAS_CHROOT.load(Ordering::Relaxed)
             && !input.is_empty()
             && !input.ends_with('/')
             && !super::fat::has_mounts()
@@ -1353,10 +1571,16 @@ impl Context {
         } else {
             path
         };
-        let source = match self.query(dir, path, false, false) {
+        let cred_opt = (!is_privileged).then_some(credentials);
+        let source = match if is_privileged {
+            self.query(dir, path, false, false)
+        } else {
+            self.link_path(dir, path, false, credentials)
+                .map(|(_, info)| info)
+        } {
             Ok(info) => info,
             Err(Errno::NoEntry) => {
-                if let Ok((_, parent, _)) = self.entry_path(dir, input, None) {
+                if let Ok((_, parent, _)) = self.entry_path(dir, input, cred_opt) {
                     fs::check_write_access(parent)?;
                 }
                 return Err(Errno::NoEntry);
@@ -1369,7 +1593,18 @@ impl Context {
         if input.ends_with('/') {
             return Err(Errno::NotDir);
         }
-        let (_, parent, name) = self.entry_path(dir, input, None)?;
+        let (_, parent, name) = self.entry_path(dir, input, cred_opt)?;
+        if !is_privileged {
+            let parent_meta = fs::metadata::metadata(parent)?;
+            parent_meta.check_directory_access(credentials, 3)?;
+            if parent_meta.mode & 0o1000 != 0
+                && !credentials.has_cap(crate::task::CAP_FOWNER)
+                && credentials.fsuid != parent_meta.uid
+                && credentials.fsuid != source.uid
+            {
+                return Err(Errno::Perm);
+            }
+        }
         fs::unlink(parent, source.inode_handle(), &name)
     }
 

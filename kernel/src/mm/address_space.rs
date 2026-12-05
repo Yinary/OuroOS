@@ -775,10 +775,10 @@ impl UserAddressSpace {
                 }
                 self.majflt.set(self.majflt.get().saturating_add(1));
                 self.note_rss_inc();
-                // 标准 Linux `fault_around`：只读文件缺页时顺带预填同一区域内后续至多 31 页，
+                // 标准 Linux `fault_around`：只读文件缺页时顺带预填同一区域内后续至多 63 页，
                 // 大幅减少顺序读映射的缺页陷入与页缓存锁竞争。
                 if !is_write {
-                    const FAULT_AROUND_MAX: usize = 31;
+                    const FAULT_AROUND_MAX: usize = 63;
                     let (ino, base_off) = file.identity();
                     let next_off = base_off.saturating_add(PAGE_SIZE);
                     if let Some(file_len) = file.file_len() {
@@ -1270,6 +1270,11 @@ impl UserAddressSpace {
             self.ensure_access(va, access)?;
         }
         Ok(())
+    }
+
+    /// 当前进程的 `RLIMIT_MEMLOCK` 软限额（字节）。
+    pub fn memlock_limit(&self) -> u64 {
+        self.limits[2][0] as u64
     }
 
     /// 修改锁页属性；普通锁页先填充页面，on-fault 只记录属性。

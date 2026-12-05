@@ -2192,6 +2192,10 @@ pub fn setsockopt(id: SocketId, level: i32, optname: i32, optval: &[u8]) -> Resu
         (SOL_SOCKET, SO_REUSEPORT) => entry.opts.reuse_port = parse_i32(optval)? != 0,
         (SOL_SOCKET, SO_KEEPALIVE) => entry.opts.keep_alive = parse_i32(optval)? != 0,
         (SOL_SOCKET, SO_DONTROUTE) => entry.opts.dont_route = parse_i32(optval)? != 0,
+        (SOL_SOCKET, 1 | 6 | 10) => {
+            // SO_DEBUG(1) / SO_BROADCAST(6) / SO_OOBINLINE(10)：校验整型选项长度。
+            let _ = parse_i32(optval)?;
+        }
         (SOL_SOCKET, SO_LINGER) => {
             if optval.len() < 8 {
                 return Err(Errno::Invalid);

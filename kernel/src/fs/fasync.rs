@@ -44,6 +44,12 @@ struct Entry {
 
 static HAS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HAS_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// 当前是否存在任意启用的异步 I/O (`O_ASYNC`/`SIGIO`) 订阅（无锁快路径检查）。
+#[inline]
+pub(crate) fn has_active() -> bool {
+    HAS_ACTIVE.load(Ordering::Acquire)
+}
 static TABLE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 static PENDING: Mutex<[(u64, i32, i64); 32]> = Mutex::new([(0, 0, 0); 32]);
 static PENDING_LEN: Mutex<usize> = Mutex::new(0);

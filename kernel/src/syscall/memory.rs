@@ -148,7 +148,9 @@ fn mmap_region(
                 )));
             }
             space.map_backed(start, frames, f, fixed).map_err(error)?;
-            crate::mm::fence_icache();
+            if f.contains(F::X) {
+                crate::mm::fence_icache();
+            }
         }
         source if shared => {
             let writable = !matches!(source, Some(MappingSource::Zero { writable: false }));
@@ -363,6 +365,7 @@ pub(super) fn mlock(
     len: usize,
     lock: bool,
     flags: usize,
+    can_lock: bool,
 ) -> Result<usize, Errno> {
     if flags & !1 != 0 {
         return Err(Errno::Invalid);
@@ -372,8 +375,13 @@ pub(super) fn mlock(
     }
     let start = addr / PAGE_SIZE * PAGE_SIZE;
     let span = len.checked_add(addr - start).ok_or(Errno::Invalid)?;
+    let count = pages(span)?;
+    if lock && !can_lock && space.memlock_limit() == 0 {
+        space.advise(start, count, false).map_err(error)?;
+        return Err(Errno::Perm);
+    }
     space
-        .lock_range(start, pages(span)?, lock, flags & 1 != 0)
+        .lock_range(start, count, lock, flags & 1 != 0)
         .map_err(error)?;
     Ok(0)
 }

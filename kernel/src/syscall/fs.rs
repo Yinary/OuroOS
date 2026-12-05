@@ -173,23 +173,48 @@ pub fn dispatch(
             let input = user_string(space, a[1])?;
             let dir = a[0] as u32 as i32 as isize as usize;
             if a[2] == 0 {
-                ctx.unlink(dir, &input)?;
+                ctx.unlink(dir, &input, credentials)?;
                 return Ok(0);
             }
-            let path = ctx.path(dir, &input)?;
-            let ino = fs::lookup(&path)?;
+            let is_privileged =
+                credentials.fsuid == 0 || credentials.has_cap(crate::task::CAP_DAC_OVERRIDE);
+            let (path, info) = if is_privileged {
+                let path = ctx.path(dir, &input)?;
+                let info = fs::query(&path, false)?;
+                (path, info)
+            } else {
+                ctx.query_path_with_credentials(dir, &input, false, false, credentials)?
+            };
+            let ino = info.inode_handle();
             match input.trim_end_matches('/').rsplit('/').next() {
                 Some(".") => return Err(Errno::Invalid),
                 Some("..") => return Err(Errno::NotEmpty),
                 _ => {}
             }
-            if fs::stat(ino)?.0 & 0xf000 != 0x4000 {
+            if info.mode & 0xf000 != 0x4000 {
+                if info.mode & 0xf000 == 0xa000 {
+                    // 跟随末项符号链接以按 Linux 规则区分循环（ELOOP）与非目录（ENOTDIR）。
+                    if let Err(Errno::Loop) = fs::query(&path, true) {
+                        return Err(Errno::Loop);
+                    }
+                }
                 return Err(Errno::NotDir);
             }
             if path == "/" || fs::contains_mount(&path) {
                 return Err(Errno::Busy);
             }
             let (_, p, name) = ctx.resolve_parent_entry(dir, &input, Errno::Busy)?;
+            if !is_privileged {
+                let parent_meta = fs::metadata(p)?;
+                parent_meta.check_directory_access(credentials, 3)?;
+                if parent_meta.mode & 0o1000 != 0
+                    && !credentials.has_cap(crate::task::CAP_FOWNER)
+                    && credentials.fsuid != parent_meta.uid
+                    && credentials.fsuid != info.uid
+                {
+                    return Err(Errno::Perm);
+                }
+            }
             fs::rmdir(p, ino, &name)?;
             Ok(0)
         }
@@ -296,7 +321,7 @@ pub fn dispatch(
         | sysnr::PWRITEV
         | sysnr::PREADV2
         | sysnr::PWRITEV2 => rw(nr, a, space, ctx, tgid, pipe_write_done, sigpipe),
-        sysnr::READLINKAT => readlinkat(ctx, space, a),
+        sysnr::READLINKAT => readlinkat(ctx, space, a, credentials),
         sysnr::FSTATAT | sysnr::STATX => {
             let extended = nr == sysnr::STATX;
             let flags = if extended { a[2] } else { a[3] };
@@ -311,7 +336,20 @@ pub fn dispatch(
             } else {
                 user_string(space, a[1])?
             };
-            let info = ctx.query(a[0], &path, flags & 0x1000 != 0, flags & 0x100 == 0)?;
+            let is_privileged =
+                credentials.fsuid == 0 || credentials.has_cap(crate::task::CAP_DAC_READ_SEARCH);
+            let info = if is_privileged || path.is_empty() {
+                ctx.query(a[0], &path, flags & 0x1000 != 0, flags & 0x100 == 0)?
+            } else {
+                ctx.query_path_with_credentials(
+                    a[0],
+                    &path,
+                    flags & 0x1000 != 0,
+                    flags & 0x100 == 0,
+                    credentials,
+                )?
+                .1
+            };
             if extended {
                 user_access::copy_to_user(space, a[4], &encode_statx(&info))
                     .map_err(|_| Errno::Fault)?;
@@ -1830,7 +1868,12 @@ fn statfs(
 }
 
 /// Linux readlinkat：读取末项链接，不补 NUL；缓冲区不足时返回截断长度。
-fn readlinkat(ctx: &Context, space: &UserAddressSpace, a: [usize; 6]) -> Result<usize, Errno> {
+fn readlinkat(
+    ctx: &Context,
+    space: &UserAddressSpace,
+    a: [usize; 6],
+    credentials: &Credentials,
+) -> Result<usize, Errno> {
     let capacity = a[3] as u32 as i32;
     if capacity <= 0 {
         return Err(Errno::Invalid);
@@ -1868,7 +1911,14 @@ fn readlinkat(ctx: &Context, space: &UserAddressSpace, a: [usize; 6]) -> Result<
             return Ok(n);
         }
     }
-    let info = ctx.query(dir, &path, true, false)?;
+    let is_privileged =
+        credentials.fsuid == 0 || credentials.has_cap(crate::task::CAP_DAC_READ_SEARCH);
+    let info = if is_privileged || path.is_empty() {
+        ctx.query(dir, &path, true, false)?
+    } else {
+        ctx.query_path_with_credentials(dir, &path, true, false, credentials)?
+            .1
+    };
     if info.mode & 0xf000 != 0xa000 {
         return Err(if path.is_empty() {
             Errno::NoEntry

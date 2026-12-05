@@ -173,6 +173,8 @@ pub fn user_task_entry() -> ! {
     let mut last_switch: u64 = 0;
     let mut last_trunc: usize = usize::MAX;
     let mut checked_sig_gen: u64 = 0;
+    // 复用上一次系统调用结束或最近一次 promote 的单调时刻，省去每轮 run_user_task 前的重复 rdtime。
+    let mut last_mono = crate::time::monotonic();
 
     loop {
         // 排空系统调用期间入队的异步 I/O 通知（无锁投递 SIGIO/F_SETSIG，赶在本轮信号检查点前生效）。
@@ -191,24 +193,32 @@ pub fn user_task_entry() -> ! {
             let cur_switch = sched::switch_count();
             let cur_trunc = crate::mm::file::truncations();
             let cur_sig_gen = sched::signal_gen();
+            let mut defer_activate = false;
+            let switched = cur_switch != last_switch;
             let signal_outcome = if retry_syscall {
                 // 刚从阻塞唤醒准备在内核重查 syscall（例如 wait4 优先收割已退子进程）：
                 // 仅按需恢复页表，不在此提前消费信号，以免在 syscall 判定 -EINTR 前把未推进的
                 // ecall PC 写入信号帧导致非 SA_RESTART 信号被误重启。
-                if cur_switch != last_switch || cur_trunc != last_trunc {
-                    let locked = REGISTRY.lock();
-                    let index = locked.group_index(pid).expect("user task unregistered");
-                    locked.records[index]
-                        .space
-                        .as_ref()
-                        .expect("running user task lost its space")
-                        .as_space()
-                        .activate();
-                    last_switch = cur_switch;
-                    last_trunc = cur_trunc;
+                let nr_retry = frame[TrapFrameArgs::SYSCALL];
+                if switched || cur_trunc != last_trunc {
+                    if matches!(nr_retry, sysnr::READ | sysnr::WRITE) {
+                        // 合并进下方单锁管道/特殊设备快路径，省去一次独立 REGISTRY 锁。
+                        defer_activate = true;
+                    } else {
+                        let locked = REGISTRY.lock();
+                        let index = locked.group_index(pid).expect("user task unregistered");
+                        locked.records[index]
+                            .space
+                            .as_ref()
+                            .expect("running user task lost its space")
+                            .as_space()
+                            .activate();
+                        last_switch = cur_switch;
+                        last_trunc = cur_trunc;
+                    }
                 }
                 SignalCheckpoint::Continue
-            } else if cur_switch == last_switch
+            } else if !switched
                 && cur_trunc == last_trunc
                 && cur_sig_gen == checked_sig_gen
                 && sigsuspend_saved.is_none()
@@ -329,12 +339,28 @@ pub fn user_task_entry() -> ! {
             }
             let (trap_type, user_delta) = if retry_syscall {
                 retry_syscall = false;
-                kernel_start = crate::time::monotonic();
+                let promoted = sched::last_promote_mono();
+                kernel_start = if switched && !promoted.is_zero() {
+                    promoted
+                } else {
+                    crate::time::monotonic()
+                };
+                last_mono = kernel_start;
                 (TrapType::SysCall, 0u64)
             } else {
-                let user_start = crate::time::monotonic();
+                let user_start = if switched {
+                    let promoted = sched::last_promote_mono();
+                    if !promoted.is_zero() {
+                        promoted
+                    } else {
+                        crate::time::monotonic()
+                    }
+                } else {
+                    last_mono
+                };
                 let tt = run_user_task(&mut frame);
                 kernel_start = crate::time::monotonic();
+                last_mono = kernel_start;
                 let delta = kernel_start
                     .saturating_sub(user_start)
                     .as_nanos()
@@ -346,6 +372,7 @@ pub fn user_task_entry() -> ! {
             let action = match trap_type {
                 TrapType::SysCall if frame.from_user() => {
                     // 文件/磁盘/网络/内存映射类调用经 ProcessLease 在 REGISTRY 锁外执行；
+                    // 管道、/dev/null、/dev/zero 常驻页单缓冲 read/write 在单次 REGISTRY 锁内直通完成；
                     // 纯内存系统调用把用户态记账、分发与快速返回时的内核态记账合并到同一把 REGISTRY 锁内。
                     let syscall_nr = frame[TrapFrameArgs::SYSCALL];
                     if syscall_nr != sysnr::RESTART_SYSCALL && syscall_nr != sysnr::RT_SIGRETURN {
@@ -362,10 +389,120 @@ pub fn user_task_entry() -> ! {
                             | sysnr::SHMDT
                     );
                     let mut user_accounted = false;
-                    let unlocked = if crate::syscall::needs_unlocked_io(syscall_nr) {
-                        let (take_res, user_itimer) =
-                            super::ProcessLease::take_with_user_time(pid, user_delta);
+                    let fast_rw = if matches!(syscall_nr, sysnr::READ | sysnr::WRITE) {
+                        let reading = syscall_nr == sysnr::READ;
+                        let args = frame.args();
+                        let mut locked = REGISTRY.lock();
+                        let reg = &mut *locked;
+                        let (tgid, pipe_write_done, blocked) = match reg.thread(pid) {
+                            Some(t) => (t.tgid, t.pipe_write_done, t.signal.blocked()),
+                            None => (pid, 0, 0),
+                        };
+                        let index = reg
+                            .records
+                            .iter()
+                            .position(|r| r.pid == tgid)
+                            .expect("user task unregistered");
+                        let rec = &mut reg.records[index];
+                        if defer_activate {
+                            rec.space
+                                .as_ref()
+                                .expect("running user task lost its space")
+                                .as_space()
+                                .activate();
+                            last_switch = cur_switch;
+                            last_trunc = cur_trunc;
+                        }
+                        let mut stats_dirty = false;
+                        let old_uticks = rec.user_ns / 10_000_000;
+                        rec.user_ns = rec.user_ns.saturating_add(user_delta);
+                        stats_dirty |= rec.user_ns / 10_000_000 != old_uticks;
                         user_accounted = true;
+                        let fast_res = match (rec.space.as_ref(), rec.fs.as_ref()) {
+                            (Some(local_sp), Some(fs)) => {
+                                let space = local_sp.as_space();
+                                fs.try_fast_inlock_rw(
+                                    reading,
+                                    args[0],
+                                    args[1],
+                                    args[2],
+                                    &space,
+                                    pipe_write_done,
+                                )
+                            }
+                            _ => None,
+                        };
+                        match fast_res {
+                            Some(crate::fs::context::FastInlockRw::Done(res)) => {
+                                if !reading && res == Err(Errno::Pipe) {
+                                    rec.signal.generate(
+                                        crate::task::signal::SIGPIPE,
+                                        SigInfoSlot {
+                                            pid: tgid as u32,
+                                            ..Default::default()
+                                        },
+                                        blocked,
+                                    );
+                                }
+                                frame[TrapFrameArgs::RET] = crate::syscall::to_abi(res);
+                                let now = crate::time::monotonic();
+                                last_mono = now;
+                                let spent = now
+                                    .saturating_sub(kernel_start)
+                                    .as_nanos()
+                                    .min(u64::MAX as u128)
+                                    as u64;
+                                let old_sticks = rec.system_ns / 10_000_000;
+                                rec.system_ns = rec.system_ns.saturating_add(spent);
+                                stats_dirty |= rec.system_ns / 10_000_000 != old_sticks;
+                                need_itimer_refresh |=
+                                    super::account_cpu_itimers_at(reg, index, user_delta, spent);
+                                if stats_dirty {
+                                    super::proc_sync_stats_holding(reg, pid);
+                                }
+                                sys_accounted = true;
+                                Some(Flow::Continue)
+                            }
+                            Some(crate::fs::context::FastInlockRw::Wait(reason)) => {
+                                let now = crate::time::monotonic();
+                                last_mono = now;
+                                let spent = now
+                                    .saturating_sub(kernel_start)
+                                    .as_nanos()
+                                    .min(u64::MAX as u128)
+                                    as u64;
+                                let old_sticks = rec.system_ns / 10_000_000;
+                                rec.system_ns = rec.system_ns.saturating_add(spent);
+                                stats_dirty |= rec.system_ns / 10_000_000 != old_sticks;
+                                need_itimer_refresh |=
+                                    super::account_cpu_itimers_at(reg, index, user_delta, spent);
+                                if stats_dirty {
+                                    super::proc_sync_stats_holding(reg, pid);
+                                }
+                                sys_accounted = true;
+                                Some(Flow::Wait(reason))
+                            }
+                            None => {
+                                need_itimer_refresh |=
+                                    super::account_cpu_itimers_at(reg, index, user_delta, 0);
+                                if stats_dirty {
+                                    super::proc_sync_stats_holding(reg, pid);
+                                }
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let unlocked = if let Some(flow) = fast_rw {
+                        Some(flow)
+                    } else if crate::syscall::needs_unlocked_io(syscall_nr) {
+                        let (take_res, user_itimer) = if user_accounted {
+                            (super::ProcessLease::take(pid), false)
+                        } else {
+                            user_accounted = true;
+                            super::ProcessLease::take_with_user_time(pid, user_delta)
+                        };
                         if user_itimer {
                             sched::refresh_timer_deadline();
                         }
@@ -388,9 +525,10 @@ pub fn user_task_entry() -> ! {
                                     crate::syscall::UnlockedFlow::Done { flow, send_signal } => {
                                         let sys_delta = if !matches!(flow, Flow::Process) {
                                             sys_accounted = true;
+                                            let now = crate::time::monotonic();
+                                            last_mono = now;
                                             Some(
-                                                crate::time::monotonic()
-                                                    .saturating_sub(kernel_start)
+                                                now.saturating_sub(kernel_start)
                                                     .as_nanos()
                                                     .min(u64::MAX as u128)
                                                     as u64,
@@ -461,7 +599,9 @@ pub fn user_task_entry() -> ! {
                                 flow
                             };
                             if matches!(flow, Flow::Continue) {
-                                let spent = crate::time::monotonic()
+                                let now = crate::time::monotonic();
+                                last_mono = now;
+                                let spent = now
                                     .saturating_sub(kernel_start)
                                     .as_nanos()
                                     .min(u64::MAX as u128)
@@ -709,7 +849,9 @@ pub fn user_task_entry() -> ! {
         };
 
         if !sys_accounted {
-            let spent = crate::time::monotonic()
+            let now = crate::time::monotonic();
+            last_mono = now;
+            let spent = now
                 .saturating_sub(kernel_start)
                 .as_nanos()
                 .min(u64::MAX as u128) as u64;
@@ -4826,17 +4968,18 @@ fn set_res_id(parent: Pid, args: [usize; 6], gid: bool) -> Result<usize, Errno> 
     Ok(0)
 }
 
-/// setfsuid(2) 与 setfsgid(2)：不允许的值不生效；返回原来的文件系统用号。
+/// setfsuid(2) 与 setfsgid(2)：-1 仅查询不修改；不允许的值不生效；返回原来的文件系统用号。
 fn set_fs_id(parent: Pid, args: [usize; 6], gid: bool) -> Result<usize, Errno> {
     let value = args[0] as u32;
     let mut reg = REGISTRY.lock();
     let rec = reg.group_mut(parent).ok_or(Errno::NoProcess)?;
     let old = IdSet::load(&rec.creds, gid);
-    if rec.creds.euid == 0
-        || value == old.real
-        || value == old.effective
-        || value == old.saved
-        || value == old.fs
+    if value != u32::MAX
+        && (rec.creds.euid == 0
+            || value == old.real
+            || value == old.effective
+            || value == old.saved
+            || value == old.fs)
     {
         IdSet { fs: value, ..old }.store(&mut rec.creds, gid);
         proc_sync_holding(&reg.records, parent);
@@ -4881,12 +5024,19 @@ fn sched_target(parent: Pid, pid_arg: usize) -> Result<usize, Errno> {
 }
 
 fn sched_getscheduler(parent: Pid, pid_arg: usize) -> Result<usize, Errno> {
+    const SCHED_RESET_ON_FORK: usize = 0x4000_0000;
     if (pid_arg as u32 as i32) < 0 {
         return Err(Errno::Invalid);
     }
     let target = sched_target(parent, pid_arg)?;
-    let (policy, _) = super::sched::sched_of(target).ok_or(Errno::NoProcess)?;
-    Ok(policy as usize)
+    let (policy, _, _, sched_flags, _) =
+        super::sched::attrs_ext_of(target).ok_or(Errno::NoProcess)?;
+    let reset = if sched_flags & 1 != 0 {
+        SCHED_RESET_ON_FORK
+    } else {
+        0
+    };
+    Ok((policy as usize) | reset)
 }
 
 fn sched_getparam(parent: Pid, pid_arg: usize, param: usize) -> Result<usize, Errno> {
@@ -4977,20 +5127,29 @@ fn check_sched_rlimits(
     Ok(())
 }
 
-/// sched_setscheduler(2)：设置目标任务的策略与优先级。
+/// sched_setscheduler(2)：设置目标任务的策略、优先级与 `SCHED_RESET_ON_FORK` 标志。
 fn sched_setscheduler(parent: Pid, args: [usize; 6]) -> Result<usize, Errno> {
+    const SCHED_RESET_ON_FORK: u32 = 0x4000_0000;
     if (args[0] as u32 as i32) < 0 {
         return Err(Errno::Invalid);
     }
     let target = sched_target(parent, args[0])?;
-    let policy = args[1] as u32 as i32;
+    let raw_policy = args[1] as u32;
+    let reset_on_fork = raw_policy & SCHED_RESET_ON_FORK != 0;
+    let policy = (raw_policy & !SCHED_RESET_ON_FORK) as i32;
     let priority = read_sched_priority(parent, args[2])?;
     if !sched_policy_valid(policy, priority) {
         return Err(Errno::Invalid);
     }
-    let (_, _, cur_nice) = super::sched::attrs_of(target).ok_or(Errno::NoProcess)?;
+    let (_, _, cur_nice, old_flags, _) =
+        super::sched::attrs_ext_of(target).ok_or(Errno::NoProcess)?;
     check_sched_rlimits(parent, target, policy, priority, cur_nice, cur_nice, false)?;
-    if super::sched::set_sched(target, policy as u8, priority) {
+    let new_flags = if reset_on_fork {
+        old_flags | 1
+    } else {
+        old_flags & !1
+    };
+    if super::sched::set_sched_with_flags(target, policy as u8, priority, Some(new_flags)) {
         Ok(0)
     } else {
         Err(Errno::NoProcess)
@@ -5230,6 +5389,7 @@ const CLONE_SYSVSEM: usize = 0x0004_0000;
 const CLONE_SETTLS: usize = 0x0008_0000;
 const CLONE_PARENT_SETTID: usize = 0x0010_0000;
 const CLONE_VFORK: usize = 0x0000_4000;
+const CLONE_PARENT: usize = 0x0000_8000;
 const CLONE_DETACHED: usize = 0x0040_0000;
 
 /// membarrier(2)：单核架构下通过全局顺序栅栏满足语义，保留按进程注册检查（未注册返回 EPERM）。
@@ -5393,8 +5553,9 @@ fn clone3_call(
         }
         return Err(Errno::Invalid);
     }
-    if flags & CLONE_PIDFD != 0 {
-        let pidfd_ptr = _pidfd as usize;
+    let want_pidfd = flags & CLONE_PIDFD != 0;
+    let pidfd_ptr = _pidfd as usize;
+    if want_pidfd {
         let reg = REGISTRY.lock();
         let space = reg
             .group(parent)
@@ -5405,9 +5566,8 @@ fn clone3_call(
         let mut probe = [0u8; 4];
         user_access::copy_from_user(&space, pidfd_ptr, &mut probe).map_err(|_| Errno::Fault)?;
         user_access::copy_to_user(&space, pidfd_ptr, &probe).map_err(|_| Errno::Fault)?;
-        return Err(Errno::NotSupported);
     }
-    let flags_usize = usize::try_from(flags).map_err(|_| Errno::Invalid)?;
+    let flags_usize = usize::try_from(flags & !CLONE_PIDFD).map_err(|_| Errno::Invalid)?;
     if flags_usize & CLONE_THREAD != 0 {
         let tid = fork_thread(
             parent,
@@ -5420,7 +5580,7 @@ fn clone3_call(
         )?;
         return Ok((tid, false));
     }
-    fork_clone(
+    let (child_pid, is_vfork) = fork_clone(
         parent,
         frame,
         flags_usize,
@@ -5429,7 +5589,32 @@ fn clone3_call(
         tls,
         child_tid,
         Some(exit_signal as u8),
-    )
+    )?;
+    if want_pidfd {
+        let mut reg = REGISTRY.lock();
+        let state = if let Some(target) = reg.records.iter_mut().find(|r| r.pid == child_pid) {
+            if let Some(ref existing) = target.pidfd_state {
+                existing.clone()
+            } else {
+                let created =
+                    crate::fs::try_arc(super::PidFdState::new(target.pid, target.exit.is_some()))?;
+                target.pidfd_state = Some(created.clone());
+                created
+            }
+        } else {
+            return Err(Errno::NoProcess);
+        };
+        let fd = {
+            let caller = reg.group_mut(parent).ok_or(Errno::NoProcess)?;
+            let fs = caller.fs.as_mut().ok_or(Errno::NoProcess)?;
+            fs.open_pidfd(state, false)?
+        };
+        if let Some(space) = reg.group(parent).and_then(|r| r.space.as_ref()) {
+            let _ =
+                user_access::copy_to_user(&space.as_space(), pidfd_ptr, &(fd as i32).to_ne_bytes());
+        }
+    }
+    Ok((child_pid, is_vfork))
 }
 
 /// 通用 `clone(2)` / `clone3(2)` 进程派生：独立支持 `CLONE_VM`、`CLONE_FILES`、`CLONE_FS`、
@@ -5450,6 +5635,7 @@ fn fork_clone(
         | CLONE_FILES
         | CLONE_SIGHAND
         | CLONE_VFORK
+        | CLONE_PARENT
         | CLONE_SYSVSEM
         | CLONE_SETTLS
         | CLONE_PARENT_SETTID
@@ -5481,6 +5667,7 @@ fn fork_clone(
     let share_files = flags & CLONE_FILES != 0;
     let share_fs = flags & CLONE_FS != 0;
     let share_sighand = flags & CLONE_SIGHAND != 0;
+    let share_parent = flags & CLONE_PARENT != 0;
     let is_vfork = flags & CLONE_VFORK != 0;
     if flags & CLONE_PARENT_SETTID != 0 {
         let reg = REGISTRY.lock();
@@ -5600,6 +5787,7 @@ fn fork_clone(
                 core::cmp::Ordering::Equal => {}
             }
             let (
+                grandparent,
                 pgid,
                 sid,
                 ctty,
@@ -5616,6 +5804,7 @@ fn fork_clone(
             ) = {
                 let p = &reg.records[pi];
                 (
+                    p.parent,
                     p.pgid,
                     p.sid,
                     p.ctty,
@@ -5632,8 +5821,13 @@ fn fork_clone(
                 )
             };
             // 子进程继承备用栈，pending/info 清零；child_subreaper 按 prctl(2) 在 fork 时清零。
+            let child_parent = if share_parent && grandparent != 0 {
+                grandparent
+            } else {
+                parent
+            };
             let child = &mut reg.records[ci];
-            child.parent = parent;
+            child.parent = child_parent;
             child.fs = Some(fs);
             child.pgid = pgid;
             child.sid = sid;
@@ -5698,7 +5892,8 @@ fn fork_clone(
             child_nnp = no_new_privs;
             child_slack = timer_slack_ns;
         }
-        super::proc_table_push(pid, "child", parent, true);
+        let child_ppid = reg.group(pid).map_or(parent, |r| r.parent);
+        super::proc_table_push(pid, "child", child_ppid, true);
         super::proc_table_set_comm(pid, child_comm);
         super::proc_table_set_no_new_privs(pid, child_nnp);
         super::proc_table_set_timer_slack(pid, child_slack);
@@ -5745,6 +5940,7 @@ fn fork_thread(
         | CLONE_FS
         | CLONE_FILES
         | CLONE_SIGHAND
+        | CLONE_PARENT
         | CLONE_THREAD
         | CLONE_SYSVSEM
         | CLONE_SETTLS
@@ -5752,9 +5948,9 @@ fn fork_thread(
         | CLONE_CHILD_CLEARTID
         | CLONE_DETACHED
         | CLONE_CHILD_SETTID;
-    if flags & 0xff != 0
-        || flags & (CLONE_SIGHAND | CLONE_VM) != (CLONE_SIGHAND | CLONE_VM)
-        || flags & !allowed != 0
+    // Linux clone(2) 在 CLONE_THREAD 下忽略低 8 位 CSIGNAL（clone3 已在入口校验 exit_signal == 0）。
+    if flags & (CLONE_SIGHAND | CLONE_VM) != (CLONE_SIGHAND | CLONE_VM)
+        || (flags & !0xff) & !allowed != 0
     {
         return Err(Errno::Invalid);
     }
@@ -5781,11 +5977,22 @@ fn fork_thread(
         child_frame[TrapFrameArgs::TLS] = tls;
     }
     let tid = super::registry::alloc_pid().ok_or(Errno::Again)?;
-    let (policy, priority, nice) = super::sched::attrs_of(parent).ok_or(Errno::NoProcess)?;
+    let (policy, priority, nice, sched_flags, sched_dl) =
+        super::sched::attrs_ext_of(parent).ok_or(Errno::NoProcess)?;
     let mut task = Task::new_user(tid, tgid, "thread", child_frame).map_err(|_| Errno::NoMem)?;
-    task.policy = policy;
-    task.priority = priority;
-    task.nice = nice;
+    if sched_flags & 1 != 0 {
+        task.policy = 0;
+        task.priority = 0;
+        task.nice = nice.max(0);
+        task.sched_flags = 0;
+        task.sched_dl = [0; 3];
+    } else {
+        task.policy = policy;
+        task.priority = priority;
+        task.nice = nice;
+        task.sched_flags = sched_flags;
+        task.sched_dl = sched_dl;
+    }
     let task = Box::try_new(task).map_err(|_| Errno::NoMem)?;
     super::registry::reserve().map_err(|_| Errno::NoMem)?;
     sched::reserve_task().map_err(|_| Errno::NoMem)?;

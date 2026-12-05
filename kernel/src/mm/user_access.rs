@@ -53,6 +53,58 @@ pub fn check_user_range(vaddr: usize, len: usize) -> Result<(), AccessError> {
     check_span(vaddr, len).map(|_| ())
 }
 
+/// 无缺页快速校验 `[vaddr, vaddr + len)` 是否全部常驻且具备 `U | R` 权限（不触发缺页与磁盘 I/O）。
+pub fn try_check_readable_resident(space: &UserAddressSpace, vaddr: usize, len: usize) -> bool {
+    let Ok(end) = check_span(vaddr, len) else {
+        return false;
+    };
+    if len == 0 {
+        return true;
+    }
+    let req = MappingFlags::U | MappingFlags::R;
+    let mut va = vaddr;
+    while va < end {
+        let Some(uphys) = space.translate_user(va) else {
+            return false;
+        };
+        if !uphys.flags().contains(req) {
+            return false;
+        }
+        let n = ((va / PAGE_SIZE + 1) * PAGE_SIZE).min(end) - va;
+        va += n;
+    }
+    true
+}
+
+/// 无缺页快速从常驻用户页拷贝至内核切片；任一页未常驻或无 `U | R` 权限返回 `None`（由调用方回退慢路径）。
+pub fn try_copy_from_resident(
+    space: &UserAddressSpace,
+    vaddr: usize,
+    dst: &mut [u8],
+) -> Option<()> {
+    let len = dst.len();
+    let end = check_span(vaddr, len).ok()?;
+    if len == 0 {
+        return Some(());
+    }
+    let req = MappingFlags::U | MappingFlags::R;
+    let mut va = vaddr;
+    let mut off = 0usize;
+    while va < end {
+        let uphys = space.translate_user(va)?;
+        if !uphys.flags().contains(req) {
+            return None;
+        }
+        let n = ((va / PAGE_SIZE + 1) * PAGE_SIZE).min(end) - va;
+        if !uphys.copy_from(0, &mut dst[off..off + n]) {
+            return None;
+        }
+        va += n;
+        off += n;
+    }
+    Some(())
+}
+
 fn prepare_pages(
     space: &UserAddressSpace,
     vaddr: usize,

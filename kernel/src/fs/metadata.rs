@@ -70,7 +70,7 @@ impl Metadata {
     }
 
     /// 按文件系统凭证检查目录权限位，权限不足返回 EACCES。
-    pub(super) fn check_directory_access(
+    pub(crate) fn check_directory_access(
         &self,
         credentials: &crate::task::Credentials,
         required: u16,

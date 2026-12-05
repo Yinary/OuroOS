@@ -29,10 +29,10 @@ pub fn init() {
     arm();
 }
 
-/// 登记当前任务时间片的终点；None 表示没有运行中的用户任务。
-pub fn set_slice_end(end: Option<Duration>) {
+/// 以调用方已读取的单调时刻登记时间片终点，避免重复读取硬件时钟。
+pub fn set_slice_end_at(now: Duration, end: Option<Duration>) {
     SLICE_END_NS.store(end.map_or(u64::MAX, nanos), Ordering::Relaxed);
-    arm();
+    arm_at(nanos(now), MIN_ARM_LEAD_NS, false);
 }
 
 /// 登记等待表里最早的到期时刻；None 表示没有带期限的等待者。
