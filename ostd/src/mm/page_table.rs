@@ -6,6 +6,7 @@ use super::{
     kstack::WINDOW_ROOT_INDEX,
 };
 use alloc::vec::Vec;
+use core::cell::Cell;
 use polyhal::{
     consts::VIRT_ADDR_START,
     pagetable::{MappingFlags, PAGE_SIZE},
@@ -92,6 +93,8 @@ pub struct UserPageTable {
     root: OwnedFrame,
     tables: Vec<OwnedFrame>,
     kernel: usize,
+    asid: Cell<u16>,
+    asid_gen: Cell<u64>,
 }
 
 /// 仅限本模块构造的页表物理页凭证，保证指向已拥有的表页或启动内核根页。
@@ -144,6 +147,8 @@ impl UserPageTable {
             root,
             tables: Vec::new(),
             kernel,
+            asid: Cell::new(0),
+            asid_gen: Cell::new(0),
         };
         let root_pa = TablePa::from_frame(&table.root);
         #[cfg(target_arch = "riscv64")]
@@ -201,8 +206,8 @@ impl UserPageTable {
             }
         }
         self.write_entry(pa, (va >> 12) & 511, arch::leaf(data, flags));
-        if self.is_active() {
-            arch::flush_tlb_pages(&[va]);
+        if let Some(asid) = self.live_asid() {
+            arch::flush_asid_pages(asid, &[va]);
         }
         Ok(())
     }
@@ -228,12 +233,12 @@ impl UserPageTable {
     pub fn protect(&mut self, va: usize, data: PhysAddr, flags: MappingFlags) {
         if let Some((pa, i)) = self.path(va) {
             self.write_entry(pa, i, arch::leaf(data, flags));
-            if self.is_active() {
-                arch::flush_tlb_pages(&[va]);
+            if let Some(asid) = self.live_asid() {
+                arch::flush_asid_pages(asid, &[va]);
             }
         }
     }
-    /// 批量更新一批已有驻留页的权限，按页数自适应执行选择性按页或整表 TLB 刷新。
+    /// 批量更新一批已有驻留页的权限，按页数自适应执行选择性按页或按 ASID 刷新。
     pub fn protect_pages(&mut self, pages: impl Iterator<Item = (usize, PhysAddr, MappingFlags)>) {
         let mut last = None;
         let mut batch = arch::TlbFlushBatch::new();
@@ -252,12 +257,12 @@ impl UserPageTable {
             self.write_entry(table, (va >> 12) & 511, arch::leaf(data, flags));
             batch.push(va);
         }
-        if self.is_active() {
-            batch.flush();
+        if let Some(asid) = self.live_asid() {
+            batch.flush_for_asid(asid);
         }
     }
     /// 在返回用户态前撤销整批共享页的写权限。地址有序时可复用同一张末级表，
-    /// 修改页数较少时仅按 VA 选择性刷 TLB，超过阈值再退回整表刷新。
+    /// 修改页数较少时仅按 (asid, va) 选择性刷 TLB，超过阈值再退回按 ASID 刷新。
     pub fn write_protect_pages(&mut self, pages: impl Iterator<Item = usize>) {
         let mut last = None;
         let mut batch = arch::TlbFlushBatch::new();
@@ -285,14 +290,14 @@ impl UserPageTable {
                 batch.push(va);
             }
         }
-        if self.is_active() {
-            batch.flush();
+        if let Some(asid) = self.live_asid() {
+            batch.flush_for_asid(asid);
         }
     }
     /// 批量解除页映射并延迟合并 TLB 刷新；跨过 L0/L1 表边界或循环结束时才检查空表回收，
-    /// 避免每解除一页都扫描 512+512 项。若释放了中间页表页则提升为单次整表刷新。
+    /// 避免每解除一页都扫描 512+512 项。若释放了中间页表页则提升为单次按 ASID 刷新。
     pub fn unmap_pages(&mut self, pages: impl Iterator<Item = usize>) {
-        let active = self.is_active();
+        let live_asid = self.live_asid();
         let mut batch = arch::TlbFlushBatch::new();
         let mut prev: Option<(usize, usize)> = None;
         for va in pages {
@@ -316,16 +321,16 @@ impl UserPageTable {
             self.prune_leaf(pri, pmi, &mut batch);
             self.prune_middle(pri, &mut batch);
         }
-        if active {
-            batch.flush();
+        if let Some(asid) = live_asid {
+            batch.flush_for_asid(asid);
         }
     }
     pub fn unmap(&mut self, va: usize) {
-        let active = self.is_active();
+        let live_asid = self.live_asid();
         let mut batch = arch::TlbFlushBatch::new();
         self.unmap_no_flush(va, &mut batch);
-        if active {
-            batch.flush();
+        if let Some(asid) = live_asid {
+            batch.flush_for_asid(asid);
         }
     }
     fn unmap_no_flush(&mut self, va: usize, batch: &mut arch::TlbFlushBatch) {
@@ -374,16 +379,66 @@ impl UserPageTable {
             self.tables.swap_remove(i);
         }
     }
-    pub fn activate(&self) {
-        if !self.is_active() {
-            arch::switch(self.root.addr().raw());
+    /// 若本页表在硬件 TLB 中可能存在存活项，返回需刷新的 ASID（无 ASID 模式下活跃返回 Some(0)）。
+    #[inline]
+    fn live_asid(&self) -> Option<u16> {
+        if arch::asid_enabled() {
+            let a = self.asid.get();
+            if a != 0 && self.asid_gen.get() == arch::current_asid_gen() {
+                Some(a)
+            } else {
+                None
+            }
+        } else {
+            self.is_active().then_some(0)
         }
     }
-    pub fn deactivate(&self) {
-        arch::switch(self.kernel);
+
+    pub fn activate(&self) {
+        let _ = self.activate_cached();
     }
+
+    /// 激活本页表并返回可缓存的 `(root_pa, asid, asid_gen)`，供调度快路径免锁激活。
+    pub fn activate_cached(&self) -> (usize, u16, u64) {
+        let root = self.root.addr().raw();
+        if arch::asid_enabled() {
+            let cur_gen = arch::current_asid_gen();
+            let asid = if self.asid.get() != 0 && self.asid_gen.get() == cur_gen {
+                self.asid.get()
+            } else {
+                let (a, g) = arch::alloc_asid();
+                self.asid.set(a);
+                self.asid_gen.set(g);
+                a
+            };
+            arch::activate_cached_pt(root, asid);
+            (root, asid, self.asid_gen.get())
+        } else {
+            if !self.is_active() {
+                arch::switch(root);
+            }
+            (root, 0, 0)
+        }
+    }
+
+    pub fn deactivate(&self) {
+        if arch::asid_enabled() {
+            arch::switch_with_asid(self.kernel, 0);
+        } else {
+            arch::switch(self.kernel);
+        }
+    }
+
     pub fn is_active(&self) -> bool {
-        arch::current() == self.root.addr().raw()
+        if arch::current() != self.root.addr().raw() {
+            return false;
+        }
+        if arch::asid_enabled() {
+            let a = self.asid.get();
+            a != 0 && self.asid_gen.get() == arch::current_asid_gen() && arch::current_asid() == a
+        } else {
+            true
+        }
     }
 }
 impl Drop for UserPageTable {
@@ -391,6 +446,11 @@ impl Drop for UserPageTable {
         // 在支持跨核共享之前，地址空间 !Send/!Sync 且只在创建核使用。
         if self.is_active() {
             self.deactivate();
+        }
+        if let Some(asid) = self.live_asid() {
+            if asid != 0 {
+                arch::flush_asid(asid);
+            }
         }
     }
 }

@@ -274,8 +274,10 @@ fn dynamic_slice(policy: u8, ready_len: usize) -> core::time::Duration {
         return SLICE;
     }
     let nr = ready_len + 1;
-    if nr <= 8 {
+    if nr <= 2 {
         NORMAL_SLICE
+    } else if nr <= 8 {
+        SLICE
     } else {
         let us = (crate::config::TICK_MS * 1000 / nr as u64).max(50);
         core::time::Duration::from_micros(us)
@@ -471,6 +473,9 @@ impl Scheduler {
                 crate::mm::frame::stats().1 + crate::mm::kstack::pooled_frames(),
             )
         };
+        for task in &self.dead {
+            polyhal_trap::trap::release_user_fp(task.pid);
+        }
         self.dead.clear();
         HAS_DEAD.store(false, Ordering::Release);
         #[cfg(debug_assertions)]

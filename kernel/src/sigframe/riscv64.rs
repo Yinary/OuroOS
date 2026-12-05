@@ -77,48 +77,33 @@ pub fn build_deliver(
         return Err(FrameError::Access);
     }
 
-    // 写帧头：siginfo 与 ucontext（uc_flags/uc_link 为零），
-    // uc_stack 回写投递前的备用栈快照（含 SS_DISABLE / SS_ONSTACK / SS_AUTODISARM）。
+    // 在内核栈单块拼装完整 1096 字节 rt_sigframe，仅做 1 次 copy_to_user，避免 8 次重复走页表。
     let (ss_sp, ss_flags, ss_size) = alt.snapshot(cur_sp);
-    let mut siginfo = [0u8; 128];
-    fill_siginfo(&mut siginfo, sig, slot);
-    write(space, base, &siginfo)?;
-    write(space, frame_addr(base, OFF_UCONTEXT)?, &[0u8; 16])?;
-    let mut uc_stack = [0u8; 24];
-    uc_stack[0..8].copy_from_slice(&ss_sp.to_ne_bytes());
-    uc_stack[8..12].copy_from_slice(&ss_flags.to_ne_bytes());
-    uc_stack[16..24].copy_from_slice(&ss_size.to_ne_bytes());
-    write(space, frame_addr(base, OFF_UC_STACK)?, &uc_stack)?;
-
+    let mut buf = [0u8; FRAME_SIZE];
+    fill_siginfo(&mut buf[0..128], sig, slot);
+    // ucontext: uc_flags/uc_link 保持全零；uc_stack 回写投递前的备用栈快照。
+    buf[OFF_UC_STACK..OFF_UC_STACK + 8].copy_from_slice(&ss_sp.to_ne_bytes());
+    buf[OFF_UC_STACK + 8..OFF_UC_STACK + 12].copy_from_slice(&ss_flags.to_ne_bytes());
+    buf[OFF_UC_STACK + 16..OFF_UC_STACK + 24].copy_from_slice(&ss_size.to_ne_bytes());
     // uc_sigmask：存 save_mask，sigreturn 时恢复。
-    let mut sigmask = [0u8; 128];
-    sigmask[..8].copy_from_slice(&save_mask.to_ne_bytes());
-    write(space, frame_addr(base, OFF_UC_SIGMASK)?, &sigmask)?;
-
+    buf[OFF_UC_SIGMASK..OFF_UC_SIGMASK + 8].copy_from_slice(&save_mask.to_ne_bytes());
     // sc_regs：pc 与 x1..x31，共 256 字节。
-    let mut regs = [0u8; 256];
-    regs[..8].copy_from_slice(&frame[TrapFrameArgs::SEPC].to_ne_bytes());
+    buf[OFF_UC_MCONTEXT..OFF_UC_MCONTEXT + 8]
+        .copy_from_slice(&frame[TrapFrameArgs::SEPC].to_ne_bytes());
     for (i, r) in frame.x[1..].iter().enumerate() {
-        regs[(i + 1) * 8..(i + 2) * 8].copy_from_slice(&r.to_ne_bytes());
+        let off = OFF_UC_MCONTEXT + (i + 1) * 8;
+        buf[off..off + 8].copy_from_slice(&r.to_ne_bytes());
     }
-    write(space, frame_addr(base, OFF_UC_MCONTEXT)?, &regs)?;
-
-    // sc_fpregs：d 态（f[0..32] 位模式 + fcsr 低 32 位）。
-    let mut fp = [0u8; 260];
+    // sc_fpregs：d 态（f[0..32] 位模式 + fcsr 低 32 位）；sc_extdesc 保留与 END 头保持全零。
     for (i, r) in frame.fp.iter().enumerate() {
-        fp[i * 8..i * 8 + 8].copy_from_slice(&r.to_ne_bytes());
+        let off = OFF_SC_UNION + i * 8;
+        buf[off..off + 8].copy_from_slice(&r.to_ne_bytes());
     }
-    fp[256..260].copy_from_slice(&(frame.fcsr as u32).to_ne_bytes());
-    write(space, frame_addr(base, OFF_SC_UNION)?, &fp)?;
-
-    // sc_extdesc：reserved 与 END 头共 12 字节全零。
-    write(space, frame_addr(base, OFF_SC_RSVD)?, &[0u8; 12])?;
-
+    buf[OFF_SC_UNION + 256..OFF_SC_UNION + 260].copy_from_slice(&(frame.fcsr as u32).to_ne_bytes());
     // 帧内嵌 sigreturn stub，ra 指向它（本内核无 vDSO）。
-    let mut stub = [0u8; 8];
-    stub[..4].copy_from_slice(&SIGRETURN_STUB[0].to_ne_bytes());
-    stub[4..].copy_from_slice(&SIGRETURN_STUB[1].to_ne_bytes());
-    write(space, frame_addr(base, OFF_STUB)?, &stub)?;
+    buf[OFF_STUB..OFF_STUB + 4].copy_from_slice(&SIGRETURN_STUB[0].to_ne_bytes());
+    buf[OFF_STUB + 4..OFF_STUB + 8].copy_from_slice(&SIGRETURN_STUB[1].to_ne_bytes());
+    write(space, base, &buf)?;
 
     // handler 现场寄存器。
     frame[TrapFrameArgs::RA] = frame_addr(base, OFF_STUB)?;
@@ -144,46 +129,49 @@ pub fn restore(
 ) -> Result<(SignalSet, RestoredStack, Option<i32>), FrameError> {
     let base = frame[TrapFrameArgs::SP];
 
-    // 校验前移：整段读出并核验，全部通过才写回现场。
-    let mut uc_stack = [0u8; 24];
-    read(space, frame_addr(base, OFF_UC_STACK)?, &mut uc_stack)?;
+    // 校验前移：单次 copy_from_user 读出 OFF_UC_STACK..OFF_STUB 全部字段并核验，全部通过才写回现场。
+    const READ_LEN: usize = OFF_STUB - OFF_UC_STACK;
+    let mut buf = [0u8; READ_LEN];
+    read(space, frame_addr(base, OFF_UC_STACK)?, &mut buf)?;
+
     let restored_stack = RestoredStack {
-        sp: usize::from_ne_bytes(uc_stack[0..8].try_into().expect("8 bytes")),
-        flags: i32::from_ne_bytes(uc_stack[8..12].try_into().expect("4 bytes")),
-        size: usize::from_ne_bytes(uc_stack[16..24].try_into().expect("8 bytes")),
+        sp: usize::from_ne_bytes(buf[0..8].try_into().expect("8 bytes")),
+        flags: i32::from_ne_bytes(buf[8..12].try_into().expect("4 bytes")),
+        size: usize::from_ne_bytes(buf[16..24].try_into().expect("8 bytes")),
     };
 
-    let mut sigmask = [0u8; 8];
-    read(space, frame_addr(base, OFF_UC_SIGMASK)?, &mut sigmask)?;
-    let mut old_blocked = SignalSet::from_ne_bytes(sigmask);
+    const REL_SIGMASK: usize = OFF_UC_SIGMASK - OFF_UC_STACK;
+    let mut old_blocked = SignalSet::from_ne_bytes(
+        buf[REL_SIGMASK..REL_SIGMASK + 8]
+            .try_into()
+            .expect("8 bytes"),
+    );
     old_blocked.del(SIGKILL);
     old_blocked.del(SIGSTOP);
 
-    let mut rsvd = [0u8; 4];
-    read(space, frame_addr(base, OFF_SC_RSVD)?, &mut rsvd)?;
-    if rsvd != [0; 4] {
+    const REL_RSVD: usize = OFF_SC_RSVD - OFF_UC_STACK;
+    if buf[REL_RSVD..REL_RSVD + 4] != [0; 4] {
+        return Err(FrameError::BadFrame);
+    }
+    const REL_HDR: usize = OFF_SC_HDR - OFF_UC_STACK;
+    if buf[REL_HDR..REL_HDR + 8] != [0; 8] {
         return Err(FrameError::BadFrame);
     }
 
-    let mut hdr = [0u8; 8];
-    read(space, frame_addr(base, OFF_SC_HDR)?, &mut hdr)?;
-    if hdr != [0; 8] {
-        return Err(FrameError::BadFrame);
-    }
-
-    let mut regs = [0u8; 256];
-    read(space, frame_addr(base, OFF_UC_MCONTEXT)?, &mut regs)?;
-    let mut fp = [0u8; 260];
-    read(space, frame_addr(base, OFF_SC_UNION)?, &mut fp)?;
-
+    const REL_REGS: usize = OFF_UC_MCONTEXT - OFF_UC_STACK;
+    const REL_FP: usize = OFF_SC_UNION - OFF_UC_STACK;
     // 全部校验通过后恢复 pc、x1..x31 与浮点。
-    frame[TrapFrameArgs::SEPC] = usize::from_ne_bytes(regs[..8].try_into().expect("8 bytes"));
+    frame[TrapFrameArgs::SEPC] =
+        usize::from_ne_bytes(buf[REL_REGS..REL_REGS + 8].try_into().expect("8 bytes"));
     for (i, r) in frame.x[1..].iter_mut().enumerate() {
-        *r = usize::from_ne_bytes(regs[(i + 1) * 8..(i + 2) * 8].try_into().expect("8 bytes"));
+        let off = REL_REGS + (i + 1) * 8;
+        *r = usize::from_ne_bytes(buf[off..off + 8].try_into().expect("8 bytes"));
     }
     for (i, f) in frame.fp.iter_mut().enumerate() {
-        *f = u64::from_ne_bytes(fp[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
+        let off = REL_FP + i * 8;
+        *f = u64::from_ne_bytes(buf[off..off + 8].try_into().expect("8 bytes"));
     }
-    frame.fcsr = u32::from_ne_bytes(fp[256..260].try_into().expect("4 bytes")) as usize;
+    frame.fcsr =
+        u32::from_ne_bytes(buf[REL_FP + 256..REL_FP + 260].try_into().expect("4 bytes")) as usize;
     Ok((old_blocked, restored_stack, None))
 }

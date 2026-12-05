@@ -455,6 +455,7 @@ impl SignalGroup {
             return Err(Errno::Again);
         }
         self.try_queue(sig, slot)?;
+        super::sched::bump_signal_gen();
         super::sched::request_signal_wake();
         super::sched::request_pipe_id_wake(SIGNALFD_WAKE_ID);
         Ok(())
@@ -756,6 +757,9 @@ impl ThreadSig {
 
     /// 把 remove 中的信号移出屏蔽集合。
     pub fn unblock(&mut self, remove: SignalSet) {
+        if self.blocked & remove != 0 {
+            super::sched::bump_signal_gen();
+        }
         self.blocked &= !remove;
     }
 
@@ -912,6 +916,7 @@ pub fn try_generate_thread(
         return Err(Errno::Again);
     }
     thread.try_queue(sig, slot)?;
+    super::sched::bump_signal_gen();
     super::sched::request_signal_wake();
     super::sched::request_pipe_id_wake(SIGNALFD_WAKE_ID);
     Ok(())

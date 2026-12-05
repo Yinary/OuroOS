@@ -41,5 +41,6 @@ pub fn init_low_level() {
     // 顺序约束：kernel_pt::init → 窗口建表 → KERNEL_ROOT 读取/用户空间创建
     kernel_pt::init();
     kstack::init_window().expect("kernel stack window initialization failed");
+    arch::init_asid();
     KERNEL_ROOT.store(arch::current(), Ordering::Relaxed);
 }

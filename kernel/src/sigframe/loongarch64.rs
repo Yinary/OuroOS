@@ -92,59 +92,43 @@ pub fn build_deliver(
         return Err(FrameError::Access);
     }
 
-    // 写帧头：siginfo 与 ucontext（uc_flags/uc_link 为零），
-    // uc_stack 回写投递前的备用栈快照（含 SS_DISABLE / SS_ONSTACK / SS_AUTODISARM）。
+    // 在内核栈单块拼装完整 888 字节 rt_sigframe，仅做 1 次 copy_to_user，避免 8 次重复走页表。
     let (ss_sp, ss_flags, ss_size) = alt.snapshot(cur_sp);
-    let mut siginfo = [0u8; 128];
-    fill_siginfo(&mut siginfo, sig, slot);
-    write(space, base, &siginfo)?;
-    write(space, frame_addr(base, OFF_UCONTEXT)?, &[0u8; 16])?;
-    let mut uc_stack = [0u8; 24];
-    uc_stack[0..8].copy_from_slice(&ss_sp.to_ne_bytes());
-    uc_stack[8..12].copy_from_slice(&ss_flags.to_ne_bytes());
-    uc_stack[16..24].copy_from_slice(&ss_size.to_ne_bytes());
-    write(space, frame_addr(base, OFF_UC_STACK)?, &uc_stack)?;
-
+    let mut buf = [0u8; FRAME_SIZE];
+    fill_siginfo(&mut buf[0..128], sig, slot);
+    // ucontext: uc_flags/uc_link 保持全零；uc_stack 回写投递前的备用栈快照。
+    buf[OFF_UC_STACK..OFF_UC_STACK + 8].copy_from_slice(&ss_sp.to_ne_bytes());
+    buf[OFF_UC_STACK + 8..OFF_UC_STACK + 12].copy_from_slice(&ss_flags.to_ne_bytes());
+    buf[OFF_UC_STACK + 16..OFF_UC_STACK + 24].copy_from_slice(&ss_size.to_ne_bytes());
     // uc_sigmask：存 save_mask，sigreturn 时恢复。
-    let mut sigmask = [0u8; 128];
-    sigmask[..8].copy_from_slice(&save_mask.to_ne_bytes());
-    write(space, frame_addr(base, OFF_UC_SIGMASK)?, &sigmask)?;
-
+    buf[OFF_UC_SIGMASK..OFF_UC_SIGMASK + 8].copy_from_slice(&save_mask.to_ne_bytes());
     // sigcontext：sc_pc、sc_regs、sc_flags=SC_USED_FP。
-    let mut sc = [0u8; 272];
-    sc[..8].copy_from_slice(&frame[TrapFrameArgs::SEPC].to_ne_bytes());
+    buf[OFF_SC_PC..OFF_SC_PC + 8].copy_from_slice(&frame[TrapFrameArgs::SEPC].to_ne_bytes());
     for (i, r) in frame.regs[1..].iter().enumerate() {
-        sc[8 + (i + 1) * 8..8 + (i + 2) * 8].copy_from_slice(&r.to_ne_bytes());
+        let off = OFF_SC_REGS + (i + 1) * 8;
+        buf[off..off + 8].copy_from_slice(&r.to_ne_bytes());
     }
-    // 缓冲区内偏移：pc 8 + regs 256 = 264，sc_flags 紧随其后。
-    sc[264..268].copy_from_slice(&SC_USED_FP.to_ne_bytes());
-    write(space, frame_addr(base, OFF_SC_PC)?, &sc)?;
-
-    // FPU 块：sctx_info + regs[32] + fcc + fcsr（小端）。
-    let mut fpu = [0u8; FPU_BLOCK_SIZE];
-    fpu[..4].copy_from_slice(&FPU_CTX_MAGIC.to_ne_bytes());
-    fpu[4..8].copy_from_slice(&(FPU_BLOCK_SIZE as u32).to_ne_bytes());
+    buf[OFF_SC_FLAGS..OFF_SC_FLAGS + 4].copy_from_slice(&SC_USED_FP.to_ne_bytes());
+    // FPU 块：sctx_info + regs[32] + fcc + fcsr（小端）；END 结点保持全零。
+    buf[OFF_SC_EXT..OFF_SC_EXT + 4].copy_from_slice(&FPU_CTX_MAGIC.to_ne_bytes());
+    buf[OFF_SC_EXT + 4..OFF_SC_EXT + 8].copy_from_slice(&(FPU_BLOCK_SIZE as u32).to_ne_bytes());
+    let fpu_data = OFF_SC_EXT + SCTX_INFO_SIZE;
     for (i, r) in frame.fp.iter().enumerate() {
-        fpu[SCTX_INFO_SIZE + i * 8..SCTX_INFO_SIZE + i * 8 + 8].copy_from_slice(&r.to_ne_bytes());
+        let off = fpu_data + i * 8;
+        buf[off..off + 8].copy_from_slice(&r.to_ne_bytes());
     }
     let mut fcc = 0u64;
     for (i, b) in frame.fcc.iter().enumerate() {
         fcc |= (*b as u64) << (i * 8);
     }
-    fpu[SCTX_INFO_SIZE + 256..SCTX_INFO_SIZE + 264].copy_from_slice(&fcc.to_ne_bytes());
-    fpu[SCTX_INFO_SIZE + 264..SCTX_INFO_SIZE + 268].copy_from_slice(&frame.fcsr.to_ne_bytes());
-    write(space, frame_addr(base, OFF_SC_EXT)?, &fpu)?;
+    buf[fpu_data + 256..fpu_data + 264].copy_from_slice(&fcc.to_ne_bytes());
+    buf[fpu_data + 264..fpu_data + 268].copy_from_slice(&frame.fcsr.to_ne_bytes());
     // 进入 handler 时清除 FCSR0 异常 Cause 位，避免旧状态干扰 handler。
     frame.fcsr &= !FPU_CSR_ALL_X;
-
-    // END 结点：magic=size=0（16 字节全零一次写入）。
-    write(space, frame_addr(base, OFF_SC_END)?, &[0u8; SCTX_INFO_SIZE])?;
-
     // 帧内嵌 sigreturn stub，r1 指向它（本内核无 vDSO）。
-    let mut stub = [0u8; 8];
-    stub[..4].copy_from_slice(&SIGRETURN_STUB[0].to_ne_bytes());
-    stub[4..].copy_from_slice(&SIGRETURN_STUB[1].to_ne_bytes());
-    write(space, frame_addr(base, OFF_STUB)?, &stub)?;
+    buf[OFF_STUB..OFF_STUB + 4].copy_from_slice(&SIGRETURN_STUB[0].to_ne_bytes());
+    buf[OFF_STUB + 4..OFF_STUB + 8].copy_from_slice(&SIGRETURN_STUB[1].to_ne_bytes());
+    write(space, base, &buf)?;
 
     // handler 现场寄存器。
     frame[TrapFrameArgs::RA] = frame_addr(base, OFF_STUB)?;
@@ -202,7 +186,69 @@ pub fn restore(
 ) -> Result<(SignalSet, RestoredStack, Option<i32>), FrameError> {
     let base = frame[TrapFrameArgs::SP];
 
-    // 校验前移：整段读出并核验，全部通过才写回现场。
+    // 快路径：单次 copy_from_user 读入标准帧 OFF_UC_STACK..OFF_STUB，覆盖标准 FPU+END 链；
+    // 若用户构造了超长自定义 extcontext 链，则回退按游标逐块读取。
+    const READ_LEN: usize = OFF_STUB - OFF_UC_STACK;
+    const REL_SIGMASK: usize = OFF_UC_SIGMASK - OFF_UC_STACK;
+    const REL_PC: usize = OFF_SC_PC - OFF_UC_STACK;
+    const REL_REGS: usize = OFF_SC_REGS - OFF_UC_STACK;
+    const REL_EXT: usize = OFF_SC_EXT - OFF_UC_STACK;
+    const REL_END: usize = OFF_SC_END - OFF_UC_STACK;
+
+    let mut fast_buf = [0u8; READ_LEN];
+    if read(space, frame_addr(base, OFF_UC_STACK)?, &mut fast_buf).is_ok() {
+        let ext_magic =
+            u32::from_ne_bytes(fast_buf[REL_EXT..REL_EXT + 4].try_into().expect("4 bytes"));
+        let ext_size = u32::from_ne_bytes(
+            fast_buf[REL_EXT + 4..REL_EXT + 8]
+                .try_into()
+                .expect("4 bytes"),
+        ) as usize;
+        let end_magic =
+            u32::from_ne_bytes(fast_buf[REL_END..REL_END + 4].try_into().expect("4 bytes"));
+        if ext_magic == FPU_CTX_MAGIC && ext_size == FPU_BLOCK_SIZE && end_magic == 0 {
+            let restored_stack = RestoredStack {
+                sp: usize::from_ne_bytes(fast_buf[0..8].try_into().expect("8 bytes")),
+                flags: i32::from_ne_bytes(fast_buf[8..12].try_into().expect("4 bytes")),
+                size: usize::from_ne_bytes(fast_buf[16..24].try_into().expect("8 bytes")),
+            };
+            let mut old_blocked = SignalSet::from_ne_bytes(
+                fast_buf[REL_SIGMASK..REL_SIGMASK + 8]
+                    .try_into()
+                    .expect("8 bytes"),
+            );
+            old_blocked.del(SIGKILL);
+            old_blocked.del(SIGSTOP);
+            frame[TrapFrameArgs::SEPC] =
+                usize::from_ne_bytes(fast_buf[REL_PC..REL_PC + 8].try_into().expect("8 bytes"));
+            for (i, r) in frame.regs[1..].iter_mut().enumerate() {
+                let off = REL_REGS + (i + 1) * 8;
+                *r = usize::from_ne_bytes(fast_buf[off..off + 8].try_into().expect("8 bytes"));
+            }
+            let fpu_off = REL_EXT + SCTX_INFO_SIZE;
+            for (i, f) in frame.fp.iter_mut().enumerate() {
+                let off = fpu_off + i * 8;
+                *f = u64::from_ne_bytes(fast_buf[off..off + 8].try_into().expect("8 bytes"));
+            }
+            let fcc = u64::from_ne_bytes(
+                fast_buf[fpu_off + 256..fpu_off + 264]
+                    .try_into()
+                    .expect("8 bytes"),
+            );
+            for (i, b) in frame.fcc.iter_mut().enumerate() {
+                *b = ((fcc >> (i * 8)) & 1) as u8;
+            }
+            let fcsr = u32::from_ne_bytes(
+                fast_buf[fpu_off + 264..fpu_off + 268]
+                    .try_into()
+                    .expect("4 bytes"),
+            );
+            frame.fcsr = fcsr;
+            return Ok((old_blocked, restored_stack, fcsr_pending_fpe_code(fcsr)));
+        }
+    }
+
+    // 校验前移（回退路径，兼容非标准 extcontext 链或紧贴页尾的极小帧）：整段读出并核验。
     let mut uc_stack = [0u8; 24];
     read(space, frame_addr(base, OFF_UC_STACK)?, &mut uc_stack)?;
     let restored_stack = RestoredStack {

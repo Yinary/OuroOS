@@ -21,8 +21,10 @@ const SYS_WAIT4: usize = 260;
 const SYS_GETDENTS64: usize = 61;
 const SYS_FSTATAT: usize = 79;
 const SYS_NANOSLEEP: usize = 101;
+const SYS_SETITIMER: usize = 103;
 const SYS_CLOCK_GETTIME: usize = 113;
 const SYS_KILL: usize = 129;
+const SYS_RT_SIGACTION: usize = 134;
 const SYS_GETPID: usize = 172;
 const SYS_SETSID: usize = 157;
 const SYS_UNLINKAT: usize = 35;
@@ -38,7 +40,10 @@ const O_WRONLY: usize = 1;
 const O_CREAT: usize = 0o100;
 const O_TRUNC: usize = 0o1000;
 const SIGCHLD: usize = 17;
+const SIGALRM: usize = 14;
 const SIGKILL: usize = 9;
+const ITIMER_REAL: usize = 0;
+const EINTR: isize = -4;
 const WNOHANG: usize = 1;
 const CLOCK_MONOTONIC: usize = 1;
 const MAP_PRIVATE: usize = 0x02;
@@ -86,6 +91,31 @@ fn sys_close(fd: usize) -> isize {
 
 fn sys_mkdir(path: &[u8]) -> isize {
     syscall3(SYS_MKDIRAT, AT_FDCWD, path.as_ptr() as usize, 0o755)
+}
+
+extern "C" fn sigalrm_noop(_sig: usize) {}
+
+/// 注册不带 `SA_RESTART` 的空 `SIGALRM` 处理器，用于中断阻塞态 `wait4`。
+fn install_sigalrm_handler() {
+    let mut act = [0u8; 24];
+    let handler = sigalrm_noop as *const () as usize;
+    act[0..8].copy_from_slice(&handler.to_ne_bytes());
+    let _ = syscall6(
+        SYS_RT_SIGACTION,
+        [SIGALRM, act.as_ptr() as usize, 0, 8, 0, 0],
+    );
+}
+
+/// 设定或取消 `ITIMER_REAL`：`ms == 0` 取消；`ms > 0` 在到期后每 100 ms 补发一次以消除竞态窗口。
+fn set_real_timer_ms(ms: u64) {
+    let mut tv = [0u64; 4];
+    if ms > 0 {
+        tv[0] = 0;
+        tv[1] = 100_000; // 100 ms 补发间隔，防止信号落在 wait4 入口前的极小窗口导致漏醒
+        tv[2] = ms / 1000;
+        tv[3] = (ms % 1000) * 1000;
+    }
+    let _ = syscall3(SYS_SETITIMER, ITIMER_REAL, tv.as_ptr() as usize, 0);
 }
 
 fn sys_unlinkat(dirfd: usize, path: &[u8], flags: usize) -> isize {
@@ -691,6 +721,7 @@ fn run_ltp(libc_dir: &[u8], libc_tag: &[u8], group_deadline: u64) {
     let dfd = sys_openat(b"ltp/testcases/bin\0", O_RDONLY, 0);
     if dfd < 0 {
         write_group_mark(b"START", tag);
+        install_sigalrm_handler();
         note(b"[official-init] ltp-");
         sys_write(1, tag);
         note(b" open ltp/testcases/bin failed\n");
@@ -703,6 +734,7 @@ fn run_ltp(libc_dir: &[u8], libc_tag: &[u8], group_deadline: u64) {
     let index_ptr = sys_mmap(0, LTP_INDEX_BYTES, prot, flags, usize::MAX, 0);
     if dir_ptr < 0 || index_ptr < 0 {
         write_group_mark(b"START", tag);
+        install_sigalrm_handler();
         note(b"[official-init] ltp-");
         sys_write(1, tag);
         note(b" mmap failed\n");
@@ -763,6 +795,7 @@ fn run_ltp(libc_dir: &[u8], libc_tag: &[u8], group_deadline: u64) {
         an.cmp(bn)
     });
     write_group_mark(b"START", tag);
+    install_sigalrm_handler();
     let mut line = [0u8; 1024];
     let mut path = [0u8; 320];
     let mut env = [0u8; 128];
@@ -839,9 +872,22 @@ fn run_ltp(libc_dir: &[u8], libc_tag: &[u8], group_deadline: u64) {
         } else {
             let mut status = 0usize;
             let mut timeout_killed = 0usize;
-            let mut poll_ms = 1u64;
+            // 用阻塞 wait4 + ITIMER_REAL(SIGALRM) 替代 WNOHANG+nanosleep 轮询：
+            // 正常子进程退出时 0 ms 唤醒，超限时由 SIGALRM 以 EINTR 打断 wait4。
+            set_real_timer_ms(case_timeout_ms);
             loop {
                 let wr = syscall6(
+                    SYS_WAIT4,
+                    [pid as usize, &mut status as *mut usize as usize, 0, 0, 0, 0],
+                );
+                if wr == pid {
+                    break;
+                }
+                if wr != EINTR {
+                    break;
+                }
+                // 收到信号打断时先非阻塞复核子进程是否已同步退出。
+                let check = syscall6(
                     SYS_WAIT4,
                     [
                         pid as usize,
@@ -852,13 +898,12 @@ fn run_ltp(libc_dir: &[u8], libc_tag: &[u8], group_deadline: u64) {
                         0,
                     ],
                 );
-                if wr == pid {
+                if check == pid || check < 0 {
                     break;
                 }
-                if wr != 0 {
-                    break;
-                }
-                if now_ms().saturating_sub(started_ms) >= case_timeout_ms {
+                let elapsed = now_ms().saturating_sub(started_ms);
+                if elapsed >= case_timeout_ms {
+                    set_real_timer_ms(0);
                     timeout_killed = kill_session(pid as usize);
                     let _ = sys_kill(-pid, SIGKILL);
                     let _ = sys_kill(-1, SIGKILL);
@@ -896,11 +941,9 @@ fn run_ltp(libc_dir: &[u8], libc_tag: &[u8], group_deadline: u64) {
                     }
                     break;
                 }
-                let _ = sys_nanosleep_ms(poll_ms);
-                if poll_ms < 20 {
-                    poll_ms = (poll_ms * 2).min(20);
-                }
+                set_real_timer_ms(case_timeout_ms - elapsed);
             }
+            set_real_timer_ms(0);
             // 无其他存活进程时免扫 /proc；仍有残余进程时统一清杀并收割孤儿，避免污染后续用例。
             let left = if !timed_out && sys_kill(-1, 0) < 0 {
                 0

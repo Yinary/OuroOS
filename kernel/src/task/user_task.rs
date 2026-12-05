@@ -154,9 +154,7 @@ pub fn user_task_entry() -> ! {
         TaskBody::User { frame, pid } => (pid, frame),
         TaskBody::Kernel(_) => panic!("kernel task entered user entry"),
     };
-    // 硬件浮点常驻模式：首次进入用户任务时把初始（或 fork 继承）FP 状态载入硬件，
-    // 此后常规 syscall 免保存/恢复 FP，跨任务切换由 context_switch_fp 接管。
-    polyhal_trap::trap::load_user_fp(&frame);
+    // 惰性用户浮点模式：不急于载入硬件浮点寄存器，首次实际执行浮点指令时再按需切换归属。
     let mut sleep_deadline = None;
     let mut vfork_child: Option<Pid> = None;
     let mut ipc_wait: Option<crate::ipc::IpcWaitState> = None;
@@ -263,7 +261,7 @@ pub fn user_task_entry() -> ! {
                                     .as_ref()
                                     .expect("running user task lost its space")
                                     .as_space();
-                                polyhal_trap::trap::save_user_fp(&mut frame);
+                                polyhal_trap::trap::sync_user_fp(pid, &mut frame);
                                 match crate::sigframe::build_deliver(
                                     &mut frame,
                                     &space,
@@ -276,8 +274,8 @@ pub fn user_task_entry() -> ! {
                                     thread.signal.alt_stack(),
                                 ) {
                                     Ok((new_blocked, disarm_alt)) => {
-                                        #[cfg(target_arch = "loongarch64")]
-                                        polyhal_trap::trap::load_user_fp(&frame);
+                                        // 惰性 FPU：释放归属（LA64 同步清除了 fcsr 异常位），若 handler 不碰浮点则全程免硬件加载。
+                                        polyhal_trap::trap::release_user_fp(pid);
                                         thread.signal.setmask(new_blocked);
                                         if disarm_alt {
                                             thread.signal.reset_alt_stack();
@@ -303,7 +301,10 @@ pub fn user_task_entry() -> ! {
             };
             match signal_outcome {
                 SignalCheckpoint::Continue => {}
-                SignalCheckpoint::Exit(info) => sched::exit_group_current(info),
+                SignalCheckpoint::Exit(info) => {
+                    polyhal_trap::trap::release_user_fp(pid);
+                    sched::exit_group_current(info);
+                }
                 SignalCheckpoint::Stop(sig) => {
                     retry_syscall = false;
                     enter_job_control_stop(pid, sig);
@@ -315,6 +316,7 @@ pub fn user_task_entry() -> ! {
                 kernel_start = crate::time::monotonic();
                 (TrapType::SysCall, 0u64)
             } else {
+                polyhal_trap::trap::prepare_user_fp(pid, &mut frame);
                 let user_start = crate::time::monotonic();
                 let tt = run_user_task(&mut frame);
                 kernel_start = crate::time::monotonic();
@@ -485,7 +487,7 @@ pub fn user_task_entry() -> ! {
                     if matches!(outcome, ProcessResult::Replaced) {
                         restart_block = None;
                         last_switch = 0;
-                        polyhal_trap::trap::load_user_fp(&frame);
+                        polyhal_trap::trap::release_user_fp(pid);
                     }
                     if matches!(outcome, ProcessResult::Done) {
                         frame.syscall_ok();
@@ -655,35 +657,95 @@ pub fn user_task_entry() -> ! {
                             Action::Continue
                         }
                     }
+                    TrapType::FpDisabled => {
+                        if !frame.from_user() {
+                            panic!("kernel-origin FpDisabled trap");
+                        }
+                        if polyhal_trap::trap::fault_enable_user_fp(pid, &mut frame) {
+                            Action::Continue
+                        } else {
+                            let (sig, code) = fault_siginfo(trap::UserFaultKind::IllegalInstruction);
+                            force_signal(
+                                pid,
+                                sig,
+                                SigInfoSlot {
+                                    code,
+                                    addr: frame[TrapFrameArgs::SEPC],
+                                    fault: Some(UserFault {
+                                        kind: trap::UserFaultKind::IllegalInstruction,
+                                        info: 0,
+                                        pc: frame[TrapFrameArgs::SEPC],
+                                    }),
+                                    ..Default::default()
+                                },
+                            );
+                            Action::Continue
+                        }
+                    }
                     fatal => {
                         // 用户态致命异常（含 vendor 补丁后的 Unhandled）：
                         // 终止任务而不是带走内核
                         if !frame.from_user() {
                             panic!("kernel-origin trap escaped to user loop: {:?}", fatal);
                         }
-                        let (kind, info) =
-                            trap::fatal_fault(fatal).expect("fatal_fault covers fatal traps");
-                        let info = match kind {
-                            trap::UserFaultKind::Breakpoint => frame[TrapFrameArgs::SEPC],
-                            _ => info,
-                        };
-                        // force 投递同上：由下一轮循环顶检查点消费。
-                        let (sig, code) = fault_siginfo(kind);
-                        force_signal(
-                            pid,
-                            sig,
-                            SigInfoSlot {
-                                code,
-                                addr: info,
-                                fault: Some(UserFault {
-                                    kind,
-                                    info,
-                                    pc: frame[TrapFrameArgs::SEPC],
-                                }),
-                                ..Default::default()
-                            },
-                        );
-                        Action::Continue
+                        // RV64 惰性 FPU：FS=Off 时首次执行浮点指令会触发 IllegalInstruction，
+                        // 若本任务尚非硬件浮点属主则按需切换归属并重执该指令；真非法指令会在下一拍进入 SIGILL。
+                        #[cfg(target_arch = "riscv64")]
+                        if matches!(fatal, TrapType::IllegalInstruction(_))
+                            && polyhal_trap::trap::fault_enable_user_fp(pid, &mut frame)
+                        {
+                            Action::Continue
+                        } else {
+                            let (kind, info) =
+                                trap::fatal_fault(fatal).expect("fatal_fault covers fatal traps");
+                            let info = match kind {
+                                trap::UserFaultKind::Breakpoint => frame[TrapFrameArgs::SEPC],
+                                _ => info,
+                            };
+                            // force 投递同上：由下一轮循环顶检查点消费。
+                            let (sig, code) = fault_siginfo(kind);
+                            force_signal(
+                                pid,
+                                sig,
+                                SigInfoSlot {
+                                    code,
+                                    addr: info,
+                                    fault: Some(UserFault {
+                                        kind,
+                                        info,
+                                        pc: frame[TrapFrameArgs::SEPC],
+                                    }),
+                                    ..Default::default()
+                                },
+                            );
+                            Action::Continue
+                        }
+                        #[cfg(not(target_arch = "riscv64"))]
+                        {
+                            let (kind, info) =
+                                trap::fatal_fault(fatal).expect("fatal_fault covers fatal traps");
+                            let info = match kind {
+                                trap::UserFaultKind::Breakpoint => frame[TrapFrameArgs::SEPC],
+                                _ => info,
+                            };
+                            // force 投递同上：由下一轮循环顶检查点消费。
+                            let (sig, code) = fault_siginfo(kind);
+                            force_signal(
+                                pid,
+                                sig,
+                                SigInfoSlot {
+                                    code,
+                                    addr: info,
+                                    fault: Some(UserFault {
+                                        kind,
+                                        info,
+                                        pc: frame[TrapFrameArgs::SEPC],
+                                    }),
+                                    ..Default::default()
+                                },
+                            );
+                            Action::Continue
+                        }
                     }
                     }
                 }
@@ -714,8 +776,14 @@ pub fn user_task_entry() -> ! {
         }
         // 借用已结束，在此做调度决策
         match action {
-            Action::Exit(info) => sched::exit_current(info),
-            Action::ExitGroup(info) => sched::exit_group_current(info),
+            Action::Exit(info) => {
+                polyhal_trap::trap::release_user_fp(pid);
+                sched::exit_current(info);
+            }
+            Action::ExitGroup(info) => {
+                polyhal_trap::trap::release_user_fp(pid);
+                sched::exit_group_current(info);
+            }
             Action::Yield => sched::yield_now(),
             // Wait：先做可落睡的 park 检查，睡醒后补一次不落睡的重查。
             // 管道/套接字无超时等待且全局信号序号未变化时，直接挂起并免除前后两次 REGISTRY 锁扫描。
@@ -5507,7 +5575,7 @@ fn fork_clone(
     // 两架构 TrapFrame 的 Copy 派生不同，Clone 是共同接口。
     #[allow(clippy::clone_on_copy)]
     let mut child_frame = frame.clone();
-    polyhal_trap::trap::save_user_fp(&mut child_frame);
+    polyhal_trap::trap::sync_user_fp_to_child(parent, &mut child_frame);
     child_frame.syscall_ok();
     child_frame[TrapFrameArgs::RET] = 0;
     if stack != 0 {
@@ -5748,7 +5816,7 @@ fn fork_thread(
     };
     let mut child_frame = TrapFrame::new();
     child_frame.clone_from(frame);
-    polyhal_trap::trap::save_user_fp(&mut child_frame);
+    polyhal_trap::trap::sync_user_fp_to_child(parent, &mut child_frame);
     child_frame.syscall_ok();
     child_frame[TrapFrameArgs::RET] = 0;
     if stack != 0 {

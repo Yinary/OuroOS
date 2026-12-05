@@ -104,7 +104,9 @@ impl TrapFrame {
     /// 每次进入用户态前只保留硬件 UXL，明确设置 U 态、中断与 FP。
     pub(crate) fn prepare_user_return(&mut self) {
         let uxl = sstatus::read().bits() & (0b11 << 32);
-        self.sstatus = Sstatus::from_bits(uxl | (1 << 5) | (3 << 13));
+        // 保留调用方（惰性 FPU `prepare_user_fp`）设置的 FS 位段，避免覆盖 FS=Off。
+        let fs = self.sstatus.bits() & (3 << 13);
+        self.sstatus = Sstatus::from_bits(uxl | (1 << 5) | fs);
     }
 
     #[inline]

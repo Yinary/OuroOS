@@ -90,15 +90,23 @@ pub fn disable_irq() {
     prmd::set_pie(false);
 }
 
-/// 将当前硬件浮点寄存器、`fcc0..7` 与 `fcsr0` 同步保存到 `TrapFrame`（fork/clone/信号建帧前调用）。
+/// 设置 LoongArch 硬件基础浮点使能位 `EUEN.FPE`（惰性 FPU）。
+#[inline]
+pub(crate) fn set_user_fp_enabled(_cx: &mut TrapFrame, enabled: bool) {
+    euen::set_fpe(enabled);
+}
+
+/// 将当前硬件浮点寄存器、`fcc0..7` 与 `fcsr0` 同步保存到 `TrapFrame`（惰性切换/fork/信号建帧前调用）。
 pub fn save_user_fp(cx: &mut TrapFrame) {
-    // SAFETY: 内核初始化已开启 EUEN.FPE；cx 指向有效 TrapFrame（fp@272, fcc@528, fcsr@536）。
+    euen::set_fpe(true);
+    // SAFETY: 已显式开启 EUEN.FPE；cx 指向有效 TrapFrame（fp@272, fcc@528, fcsr@536）。
     unsafe { save_user_fp_raw(cx as *mut TrapFrame) }
 }
 
-/// 将 `TrapFrame` 中的浮点寄存器、`fcc0..7` 与 `fcsr0` 载入硬件（新任务入口/execve/sigreturn 时调用）。
+/// 将 `TrapFrame` 中的浮点寄存器、`fcc0..7` 与 `fcsr0` 载入硬件（惰性切换按需加载）。
 pub fn load_user_fp(cx: &TrapFrame) {
-    // SAFETY: 内核初始化已开启 EUEN.FPE；cx 指向有效 TrapFrame（fp@272, fcc@528, fcsr@536）。
+    euen::set_fpe(true);
+    // SAFETY: 已显式开启 EUEN.FPE；cx 指向有效 TrapFrame（fp@272, fcc@528, fcsr@536）。
     unsafe { load_user_fp_raw(cx as *const TrapFrame) }
 }
 
@@ -330,55 +338,59 @@ pub fn init() {
 
 fn loongarch64_trap_handler(tf: &mut TrapFrame) -> TrapType {
     let estat = estat::read();
-    let trap_type = match estat.cause() {
-        Trap::Exception(Exception::Breakpoint) => {
-            // OuroOS 补丁：用户信号帧保留断点地址；内核自检从下一条指令继续。
-            if !tf.from_user() {
-                tf.era += 4;
-            }
-            TrapType::Breakpoint
-        }
-        Trap::Exception(Exception::AddressNotAligned) => {
-            TrapType::AddressNotAligned(badv::read().vaddr())
-        }
-        Trap::Interrupt(_) => {
-            let irq_num: usize = estat.is().trailing_zeros() as usize;
-            match irq_num {
-                // TIMER_IRQ
-                TIMER_IRQ => {
-                    ticlr::clear_timer_interrupt();
-                    TrapType::Timer
+    let trap_type = if estat.ecode() == 0x0f {
+        TrapType::FpDisabled
+    } else {
+        match estat.cause() {
+            Trap::Exception(Exception::Breakpoint) => {
+                // OuroOS 补丁：用户信号帧保留断点地址；内核自检从下一条指令继续。
+                if !tf.from_user() {
+                    tf.era += 4;
                 }
-                _ => TrapType::Irq(IRQVector::new(irq_num)),
+                TrapType::Breakpoint
             }
-        }
-        Trap::Exception(Exception::Syscall) => TrapType::SysCall,
-        Trap::Exception(Exception::StorePageFault)
-        | Trap::Exception(Exception::PageModifyFault) => {
-            TrapType::StorePageFault(badv::read().vaddr())
-        }
-        Trap::Exception(Exception::PageNonExecutableFault)
-        | Trap::Exception(Exception::FetchPageFault) => {
-            TrapType::InstructionPageFault(badv::read().vaddr())
-        }
-        // Load Fault
-        Trap::Exception(Exception::LoadPageFault)
-        | Trap::Exception(Exception::PageNonReadableFault) => {
-            TrapType::LoadPageFault(badv::read().vaddr())
-        }
-        // OuroOS 补丁：机器错误/未分类不再 panic，改报 Unhandled。
-        Trap::MachineError(_) | Trap::Unknown => {
-            TrapType::Unhandled((estat.ecode() << 16) | estat.esubcode())
-        }
-        _ => {
-            // OuroOS 补丁（#7）：未分类异常交由 OS 回调决策。
-            log::error!(
-                "unclassified trap {:?} @ {:#x} BADV: {:#x}",
-                estat.cause(),
-                tf.era,
-                badv::read().vaddr()
-            );
-            TrapType::Unhandled((estat.ecode() << 16) | estat.esubcode())
+            Trap::Exception(Exception::AddressNotAligned) => {
+                TrapType::AddressNotAligned(badv::read().vaddr())
+            }
+            Trap::Interrupt(_) => {
+                let irq_num: usize = estat.is().trailing_zeros() as usize;
+                match irq_num {
+                    // TIMER_IRQ
+                    TIMER_IRQ => {
+                        ticlr::clear_timer_interrupt();
+                        TrapType::Timer
+                    }
+                    _ => TrapType::Irq(IRQVector::new(irq_num)),
+                }
+            }
+            Trap::Exception(Exception::Syscall) => TrapType::SysCall,
+            Trap::Exception(Exception::StorePageFault)
+            | Trap::Exception(Exception::PageModifyFault) => {
+                TrapType::StorePageFault(badv::read().vaddr())
+            }
+            Trap::Exception(Exception::PageNonExecutableFault)
+            | Trap::Exception(Exception::FetchPageFault) => {
+                TrapType::InstructionPageFault(badv::read().vaddr())
+            }
+            // Load Fault
+            Trap::Exception(Exception::LoadPageFault)
+            | Trap::Exception(Exception::PageNonReadableFault) => {
+                TrapType::LoadPageFault(badv::read().vaddr())
+            }
+            // OuroOS 补丁：机器错误/未分类不再 panic，改报 Unhandled。
+            Trap::MachineError(_) | Trap::Unknown => {
+                TrapType::Unhandled((estat.ecode() << 16) | estat.esubcode())
+            }
+            _ => {
+                // OuroOS 补丁（#7）：未分类异常交由 OS 回调决策。
+                log::error!(
+                    "unclassified trap {:?} @ {:#x} BADV: {:#x}",
+                    estat.cause(),
+                    tf.era,
+                    badv::read().vaddr()
+                );
+                TrapType::Unhandled((estat.ecode() << 16) | estat.esubcode())
+            }
         }
     };
     // info!("return to addr: {:#x}", tf.era);
