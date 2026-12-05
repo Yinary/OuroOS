@@ -2591,6 +2591,15 @@ fn transfer(
             return res;
         }
     }
+    // 单缓冲读直通快路径（常规文件页缓存/tmpfs 及管道免 64 KiB IO_SCRATCH 二次拷贝）。
+    if reading && buffers.len() == 1 {
+        let b = buffers[0];
+        let want = b.len.min(MAX_RW_COUNT);
+        space.refresh_files();
+        if let Some(done) = file.try_read_direct_to_user(space, b.address, want, position)? {
+            return Ok(done);
+        }
+    }
     if total <= STACK_IO_BUF {
         let mut stack_buf = [0u8; STACK_IO_BUF];
         return transfer_with_buf(

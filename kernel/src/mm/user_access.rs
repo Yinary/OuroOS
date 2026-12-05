@@ -32,8 +32,8 @@ impl From<super::address_space::MapError> for AccessError {
     }
 }
 
-/// 栈上小页表缓存上限：覆盖 4 页（≤12 KiB 跨越），避免常规 1~4 KiB 读写每轮堆分配。
-const INLINE_PAGES: usize = 4;
+/// 栈上小页表缓存上限：覆盖 17 页（支持任意对齐的 64 KiB 读写），避免大块文件/管道/网络 I/O 堆分配。
+const INLINE_PAGES: usize = 17;
 
 /// 第一遍校验整段并记录已校验的用户物理页凭证与页内长度；短传输直接落栈数组（零堆分配），
 /// 长传输退回 `Vec` 或两遍慢路径。缓存内容不跨调用保存。
@@ -97,6 +97,167 @@ fn prepare_pages(
         va += n;
     }
     Ok(Some(PreparedPages::Heap(cache)))
+}
+
+/// 面向文件页缓存/tmpfs/管道直通读的顺序用户写入器（免 64 KiB 中间缓冲二次拷贝）。
+/// 仅在目标用户区间所有页均已常驻且具备 `U | W` 权限时构造成功，避免在持文件系统锁期间触发缺页。
+pub struct UserWriter {
+    pages: PreparedPages,
+    page_idx: usize,
+    page_off: usize,
+    remaining: usize,
+}
+
+impl UserWriter {
+    /// 无锁快速准备：仅当 `[vaddr, vaddr + len)` 全部页已映射且具备 `U | W` 时返回 `Some(UserWriter)`；
+    /// 任一页未映射或只读（如 COW/按需分配/非法地址）返回 `None`，由调用方回退到标准缓冲路径处理缺页与 EFAULT。
+    pub fn try_prepare_resident(
+        space: &UserAddressSpace,
+        vaddr: usize,
+        len: usize,
+    ) -> Option<Self> {
+        let end = check_span(vaddr, len).ok()?;
+        if len == 0 {
+            return Some(Self {
+                pages: PreparedPages::Inline {
+                    entries: [None; INLINE_PAGES],
+                    len: 0,
+                },
+                page_idx: 0,
+                page_off: 0,
+                remaining: 0,
+            });
+        }
+        let first = vaddr / PAGE_SIZE;
+        let last = (end - 1) / PAGE_SIZE;
+        let num_pages = last - first + 1;
+        let req = MappingFlags::U | MappingFlags::W;
+        let pages = if num_pages <= INLINE_PAGES {
+            let mut entries = [None; INLINE_PAGES];
+            let mut va = vaddr;
+            let mut count = 0usize;
+            while va < end {
+                let uphys = space.translate_user(va)?;
+                if !uphys.flags().contains(req) {
+                    return None;
+                }
+                let n = ((va / PAGE_SIZE + 1) * PAGE_SIZE).min(end) - va;
+                entries[count] = Some((uphys, n));
+                count += 1;
+                va += n;
+            }
+            PreparedPages::Inline {
+                entries,
+                len: count,
+            }
+        } else {
+            let mut cache = Vec::new();
+            cache.try_reserve(num_pages).ok()?;
+            let mut va = vaddr;
+            while va < end {
+                let uphys = space.translate_user(va)?;
+                if !uphys.flags().contains(req) {
+                    return None;
+                }
+                let n = ((va / PAGE_SIZE + 1) * PAGE_SIZE).min(end) - va;
+                cache.push((uphys, n));
+                va += n;
+            }
+            PreparedPages::Heap(cache)
+        };
+        Some(Self {
+            pages,
+            page_idx: 0,
+            page_off: 0,
+            remaining: len,
+        })
+    }
+
+    #[inline]
+    fn current_entry(&self) -> Option<(UserPhys, usize)> {
+        match &self.pages {
+            PreparedPages::Inline { entries, len } => {
+                if self.page_idx < *len {
+                    entries[self.page_idx]
+                } else {
+                    None
+                }
+            }
+            PreparedPages::Heap(v) => v.get(self.page_idx).copied(),
+        }
+    }
+
+    /// 将内核切片直接顺序写入用户页。
+    pub fn write_slice(&mut self, mut src: &[u8]) -> Result<(), AccessError> {
+        if src.len() > self.remaining {
+            return Err(AccessError::Fault);
+        }
+        while !src.is_empty() {
+            let (uphys, seg_len) = self.current_entry().ok_or(AccessError::Fault)?;
+            let take = src.len().min(seg_len - self.page_off);
+            if !uphys.copy_to(self.page_off, &src[..take]) {
+                return Err(AccessError::Fault);
+            }
+            self.page_off += take;
+            self.remaining -= take;
+            if self.page_off == seg_len {
+                self.page_idx += 1;
+                self.page_off = 0;
+            }
+            src = &src[take..];
+        }
+        Ok(())
+    }
+
+    /// 直接从物理页帧 `frame[src_off..src_off + len)` 拷贝到用户页（单次拷贝，无中间缓冲）。
+    pub fn write_from_frame(
+        &mut self,
+        frame: &ostd::mm::frame::OwnedFrame,
+        mut src_off: usize,
+        mut len: usize,
+    ) -> Result<(), AccessError> {
+        if len > self.remaining {
+            return Err(AccessError::Fault);
+        }
+        while len > 0 {
+            let (uphys, seg_len) = self.current_entry().ok_or(AccessError::Fault)?;
+            let take = len.min(seg_len - self.page_off);
+            if !uphys.copy_from_frame(self.page_off, frame, src_off, take) {
+                return Err(AccessError::Fault);
+            }
+            self.page_off += take;
+            self.remaining -= take;
+            src_off += take;
+            len -= take;
+            if self.page_off == seg_len {
+                self.page_idx += 1;
+                self.page_off = 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// 向用户页顺序写入 `len` 字节零值（稀疏文件空洞直通）。
+    pub fn write_zeros(&mut self, mut len: usize) -> Result<(), AccessError> {
+        if len > self.remaining {
+            return Err(AccessError::Fault);
+        }
+        while len > 0 {
+            let (uphys, seg_len) = self.current_entry().ok_or(AccessError::Fault)?;
+            let take = len.min(seg_len - self.page_off);
+            if !uphys.zero_range(self.page_off, take) {
+                return Err(AccessError::Fault);
+            }
+            self.page_off += take;
+            self.remaining -= take;
+            len -= take;
+            if self.page_off == seg_len {
+                self.page_idx += 1;
+                self.page_off = 0;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// 把 `src` 写入用户地址 `[vaddr, vaddr+src.len())`。

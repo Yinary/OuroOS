@@ -4455,6 +4455,80 @@ impl OpenFile {
         }
     }
 
+    /// 单缓冲读零中间缓冲直通快路径（覆盖常规文件页缓存/tmpfs 及管道环形双段）：
+    /// 仅当目标用户页均已常驻可写且数据在内存中就绪时生效，避免 64 KiB `IO_SCRATCH` 二次拷贝；
+    /// 未命中或用户页需缺页时返回 `Ok(None)` 回退标准缓冲路径。
+    pub(crate) fn try_read_direct_to_user(
+        &mut self,
+        space: &crate::mm::address_space::UserAddressSpace,
+        vaddr: usize,
+        len: usize,
+        position: Option<usize>,
+    ) -> Result<Option<usize>, Errno> {
+        self.check_type(true)?;
+        match &self.kind {
+            Kind::Inode { ino, path, .. } => {
+                let ino = *ino;
+                let off = position.unwrap_or(self.offset);
+                let Some(count) = fs::try_read_to_user(ino, off, len, space, vaddr)? else {
+                    return Ok(None);
+                };
+                if position.is_none() {
+                    self.offset = self.offset.checked_add(count).ok_or(Errno::Invalid)?;
+                }
+                if count > 0 && fs::inotify::has_watches() {
+                    fs::inotify::notify_path_event(
+                        ino,
+                        path.as_str(),
+                        false,
+                        fs::inotify::IN_ACCESS,
+                    );
+                }
+                Ok(Some(count))
+            }
+            Kind::Pipe { id, pipe, .. } if position.is_none() => {
+                let mut p = pipe.lock();
+                if p.data.is_empty() {
+                    return if p.writers == 0 {
+                        Ok(Some(0))
+                    } else {
+                        p.read_waiters = true;
+                        Err(nonblock_or_wait(self.flags))
+                    };
+                }
+                let prev_avail = p.capacity.saturating_sub(p.data.len());
+                let count = len.min(p.data.len());
+                let Some(mut writer) =
+                    crate::mm::user_access::UserWriter::try_prepare_resident(space, vaddr, count)
+                else {
+                    return Ok(None);
+                };
+                let (first, second) = p.data.as_slices();
+                let take_first = count.min(first.len());
+                if take_first > 0 {
+                    writer
+                        .write_slice(&first[..take_first])
+                        .map_err(|_| Errno::Fault)?;
+                }
+                if count > take_first {
+                    writer
+                        .write_slice(&second[..count - take_first])
+                        .map_err(|_| Errno::Fault)?;
+                }
+                p.data.drain(..count);
+                if count > 0 {
+                    p.event_gen = p.event_gen.wrapping_add(1);
+                    if p.write_waiters || p.poll_watched || prev_avail < 4096 {
+                        p.write_waiters = false;
+                        crate::task::sched::request_pipe_id_wake(*id);
+                    }
+                }
+                Ok(Some(count))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// 是否为阻塞模式的管道/命名管道（大块写满时需挂起等待直至写完请求长度）。
     pub(crate) fn is_blocking_pipe(&self) -> bool {
         matches!(self.kind, Kind::Pipe { .. }) && (self.flags & 0x800 == 0)

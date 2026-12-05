@@ -1841,6 +1841,30 @@ pub fn rmdir(parent: u32, ino: u32, name: &str) -> Result<(), Errno> {
 }
 
 /// 读取文件并叠加统一页缓存（普通文件经页缓存命中免磁盘读与重复 stat，与共享映射同帧一致）。
+/// 常规文件零中间缓冲直通读：命中 Ext4/Ext2/Fat 页缓存或无共享页冲突的 tmpfs 文件且用户页常驻可写时，
+/// 单次拷贝直达用户空间；其余情况返回 `Ok(None)` 回退标准路径。
+pub fn try_read_to_user(
+    ino: u32,
+    offset: usize,
+    len: usize,
+    space: &crate::mm::address_space::UserAddressSpace,
+    vaddr: usize,
+) -> Result<Option<usize>, Errno> {
+    offset.checked_add(len).ok_or(Errno::Invalid)?;
+    match vfs::classify(ino) {
+        vfs::BackendKind::Ext4 | vfs::BackendKind::Ext2 | vfs::BackendKind::Fat => {
+            cache::try_read_cached_fast_to_user(ino, offset, len, space, vaddr)
+        }
+        vfs::BackendKind::TmpFs => {
+            if cache::has_inode_pages(ino) {
+                return Ok(None);
+            }
+            tmpfs::try_read_to_user(ino, offset, len, space, vaddr)
+        }
+        _ => Ok(None),
+    }
+}
+
 pub fn read(ino: u32, offset: usize, data: &mut [u8]) -> Result<usize, Errno> {
     offset.checked_add(data.len()).ok_or(Errno::Invalid)?;
     if matches!(

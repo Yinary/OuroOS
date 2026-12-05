@@ -274,10 +274,8 @@ fn dynamic_slice(policy: u8, ready_len: usize) -> core::time::Duration {
         return SLICE;
     }
     let nr = ready_len + 1;
-    if nr <= 2 {
+    if nr <= 8 {
         NORMAL_SLICE
-    } else if nr <= 8 {
-        SLICE
     } else {
         let us = (crate::config::TICK_MS * 1000 / nr as u64).max(50);
         core::time::Duration::from_micros(us)

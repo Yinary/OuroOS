@@ -275,6 +275,70 @@ impl FileData {
         }
     }
 
+    /// 零中间缓冲直通读：若目标用户页均常驻可写，直接将页帧/内联数据单次拷贝到用户空间。
+    fn try_read_to_user(
+        &self,
+        offset: usize,
+        len: usize,
+        space: &crate::mm::address_space::UserAddressSpace,
+        vaddr: usize,
+    ) -> Result<Option<usize>, Errno> {
+        let total_len = self.len();
+        if offset >= total_len || len == 0 {
+            return Ok(Some(0));
+        }
+        let avail = (total_len - offset).min(len);
+        let Some(mut writer) =
+            crate::mm::user_access::UserWriter::try_prepare_resident(space, vaddr, avail)
+        else {
+            return Ok(None);
+        };
+        match self {
+            Self::Inline(v) => {
+                writer
+                    .write_slice(&v[offset..offset + avail])
+                    .map_err(|_| Errno::Fault)?;
+                Ok(Some(avail))
+            }
+            Self::SmallPaged { pages, .. } => {
+                let mut done = 0;
+                while done < avail {
+                    let pos = offset + done;
+                    let page_idx = pos / PAGE_BYTES;
+                    let within = pos % PAGE_BYTES;
+                    let take = (avail - done).min(PAGE_BYTES - within);
+                    if let Some(page) = pages.get(page_idx).and_then(|p| p.as_ref()) {
+                        writer
+                            .write_from_frame(&page.0, within, take)
+                            .map_err(|_| Errno::Fault)?;
+                    } else {
+                        writer.write_zeros(take).map_err(|_| Errno::Fault)?;
+                    }
+                    done += take;
+                }
+                Ok(Some(avail))
+            }
+            Self::Paged { pages, .. } => {
+                let mut done = 0;
+                while done < avail {
+                    let pos = offset + done;
+                    let page_idx = pos / PAGE_BYTES;
+                    let within = pos % PAGE_BYTES;
+                    let take = (avail - done).min(PAGE_BYTES - within);
+                    if let Some(page) = pages.get(&page_idx) {
+                        writer
+                            .write_from_frame(&page.0, within, take)
+                            .map_err(|_| Errno::Fault)?;
+                    } else {
+                        writer.write_zeros(take).map_err(|_| Errno::Fault)?;
+                    }
+                    done += take;
+                }
+                Ok(Some(avail))
+            }
+        }
+    }
+
     fn write(
         &mut self,
         offset: usize,
@@ -1768,6 +1832,24 @@ pub(super) fn read_raw(ino: u32, offset: usize, dst: &mut [u8]) -> Result<usize,
     let node = state.mounts[idx].nodes.get(&ino).ok_or(Errno::BadF)?;
     match &node.kind {
         NodeKind::File(data) => data.read(offset, dst),
+        NodeKind::Dir { .. } => Err(Errno::IsDir),
+        _ => Err(Errno::Invalid),
+    }
+}
+
+/// tmpfs 普通文件零中间缓冲直通读；用户页未常驻可写时返回 `Ok(None)` 回退标准路径。
+pub(super) fn try_read_to_user(
+    ino: u32,
+    offset: usize,
+    len: usize,
+    space: &crate::mm::address_space::UserAddressSpace,
+    vaddr: usize,
+) -> Result<Option<usize>, Errno> {
+    let state = STATE.lock();
+    let idx = state.find_mount_idx_by_ino(ino)?;
+    let node = state.mounts[idx].nodes.get(&ino).ok_or(Errno::BadF)?;
+    match &node.kind {
+        NodeKind::File(data) => data.try_read_to_user(offset, len, space, vaddr),
         NodeKind::Dir { .. } => Err(Errno::IsDir),
         _ => Err(Errno::Invalid),
     }

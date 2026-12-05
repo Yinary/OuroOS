@@ -1269,6 +1269,76 @@ fn read_fallback_direct(ino: u32, offset: usize, out: &mut [u8]) -> Result<usize
     Ok(done)
 }
 
+/// 检查指定 inode 当前是否存在任何共享页缓存项（无锁快速检查优先）。
+pub(super) fn has_inode_pages(ino: u32) -> bool {
+    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    PAGES.lock().has_any_page_for(ino)
+}
+
+/// 常规文件页缓存零中间缓冲直通读：当目标范围全部命中有效缓存页且用户页均常驻可写时，
+/// 直接从页缓存物理页单次拷贝到用户空间，避免 64 KiB 堆暂存池二次拷贝。
+pub(super) fn try_read_cached_fast_to_user(
+    ino: u32,
+    offset: usize,
+    len: usize,
+    space: &crate::mm::address_space::UserAddressSpace,
+    vaddr: usize,
+) -> Result<Option<usize>, Errno> {
+    if len == 0 {
+        return Ok(Some(0));
+    }
+    if PAGE_ENTRIES.load(Ordering::Acquire) == 0 {
+        return Ok(None);
+    }
+    let state = PAGES.lock();
+    let Some(&file_len) = state.inode_sizes.get(&ino) else {
+        return Ok(None);
+    };
+    let avail = file_len.saturating_sub(offset).min(len);
+    if avail == 0 {
+        return Ok(Some(0));
+    }
+    // 先验证所有目标页均已命中有效缓存，避免拷贝中途遇缺页或 OOM 产生部分写入。
+    let mut check = 0usize;
+    while check < avail {
+        let pos = offset + check;
+        let page_off = pos & !(PAGE_BYTES - 1);
+        let within = pos & (PAGE_BYTES - 1);
+        let take = (avail - check).min(PAGE_BYTES - within);
+        if !state
+            .pages
+            .get(&(ino, page_off))
+            .is_some_and(|p| p.is_valid())
+        {
+            return Ok(None);
+        }
+        check += take;
+    }
+    let Some(mut writer) =
+        crate::mm::user_access::UserWriter::try_prepare_resident(space, vaddr, avail)
+    else {
+        return Ok(None);
+    };
+    let mut done = 0usize;
+    while done < avail {
+        let pos = offset + done;
+        let page_off = pos & !(PAGE_BYTES - 1);
+        let within = pos & (PAGE_BYTES - 1);
+        let take = (avail - done).min(PAGE_BYTES - within);
+        let Some(page) = state.pages.get(&(ino, page_off)) else {
+            return Err(Errno::Io);
+        };
+        page.touch();
+        writer
+            .write_from_frame(&page.frame, within, take)
+            .map_err(|_| Errno::Fault)?;
+        done += take;
+    }
+    Ok(Some(done))
+}
+
 /// 常规文件读缓存快路径：若该 inode 已在 `inode_sizes` 中登记，免去后端 `stat(ino)` 直接完成读取。
 pub(super) fn read_cached_fast(
     ino: u32,

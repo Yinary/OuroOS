@@ -87,6 +87,75 @@ impl UserPhys {
         }
         true
     }
+
+    /// 直接从 `OwnedFrame` 的 `[src_off..src_off + len)` 拷贝至用户物理页 `dst_off` 处（免中间堆缓冲二次拷贝）。
+    /// 使用 `core::ptr::copy` 容忍相同物理页重叠（如自映射文件读），且不构造共享页 Rust 引用。
+    pub fn copy_from_frame(
+        self,
+        dst_off: usize,
+        src: &OwnedFrame,
+        src_off: usize,
+        len: usize,
+    ) -> bool {
+        if !self.flags.contains(MappingFlags::U | MappingFlags::W) {
+            return false;
+        }
+        let page_off = self.addr.raw() & (PAGE_SIZE - 1);
+        let Some(dst_end) = page_off
+            .checked_add(dst_off)
+            .and_then(|v| v.checked_add(len))
+        else {
+            return false;
+        };
+        let Some(src_end) = src_off.checked_add(len) else {
+            return false;
+        };
+        if dst_end > PAGE_SIZE || src_end > PAGE_SIZE {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        // SAFETY: `self` 经 `translate_user` 校验带 U|W 且目标在单页内；`src` 持有整页有效物理内存；
+        // 单核内核态用户执行流已暂停，`ptr::copy` 容忍同页重叠且不构造共享页引用。
+        unsafe {
+            core::ptr::copy(
+                ((src.addr().raw() + src_off) | VIRT_ADDR_START) as *const u8,
+                ((self.addr.raw() + dst_off) | VIRT_ADDR_START) as *mut u8,
+                len,
+            );
+        }
+        true
+    }
+
+    /// 将用户物理页 `[dst_off..dst_off + len)` 清零（供稀疏文件空洞直写用户空间使用）。
+    pub fn zero_range(self, dst_off: usize, len: usize) -> bool {
+        if !self.flags.contains(MappingFlags::U | MappingFlags::W) {
+            return false;
+        }
+        let page_off = self.addr.raw() & (PAGE_SIZE - 1);
+        let Some(dst_end) = page_off
+            .checked_add(dst_off)
+            .and_then(|v| v.checked_add(len))
+        else {
+            return false;
+        };
+        if dst_end > PAGE_SIZE {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        // SAFETY: `self` 经 `translate_user` 校验带 U|W 且区间完全落在单页内。
+        unsafe {
+            core::ptr::write_bytes(
+                ((self.addr.raw() + dst_off) | VIRT_ADDR_START) as *mut u8,
+                0,
+                len,
+            );
+        }
+        true
+    }
 }
 
 pub struct UserPageTable {

@@ -29,5 +29,5 @@ pub const TICK_MS: u64 = 10;
 /// 启动自检需要收到的 tick 数
 pub const BOOT_TICKS: usize = 3;
 
-/// 每个任务的内核栈页数（8 页 = 32 KiB，另有低地址 guard 页；见 docs/ostd-contracts.md §1）。
-pub const KSTACK_PAGES: usize = 8;
+/// 每个任务的内核栈页数（16 页 = 64 KiB，另有低地址 guard 页；见 docs/ostd-contracts.md §1）。
+pub const KSTACK_PAGES: usize = 16;
