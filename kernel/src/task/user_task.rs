@@ -191,7 +191,24 @@ pub fn user_task_entry() -> ! {
             let cur_switch = sched::switch_count();
             let cur_trunc = crate::mm::file::truncations();
             let cur_sig_gen = sched::signal_gen();
-            let signal_outcome = if cur_switch == last_switch
+            let signal_outcome = if retry_syscall {
+                // 刚从阻塞唤醒准备在内核重查 syscall（例如 wait4 优先收割已退子进程）：
+                // 仅按需恢复页表，不在此提前消费信号，以免在 syscall 判定 -EINTR 前把未推进的
+                // ecall PC 写入信号帧导致非 SA_RESTART 信号被误重启。
+                if cur_switch != last_switch || cur_trunc != last_trunc {
+                    let locked = REGISTRY.lock();
+                    let index = locked.group_index(pid).expect("user task unregistered");
+                    locked.records[index]
+                        .space
+                        .as_ref()
+                        .expect("running user task lost its space")
+                        .as_space()
+                        .activate();
+                    last_switch = cur_switch;
+                    last_trunc = cur_trunc;
+                }
+                SignalCheckpoint::Continue
+            } else if cur_switch == last_switch
                 && cur_trunc == last_trunc
                 && cur_sig_gen == checked_sig_gen
                 && sigsuspend_saved.is_none()
@@ -788,7 +805,13 @@ pub fn user_task_entry() -> ! {
                         }
                     }
                 }
-                if wait_uncompleted && matches!(reason, WaitReason::Pipe | WaitReason::PipeId(_)) {
+                if wait_uncompleted
+                    && !allow_park
+                    && matches!(
+                        reason,
+                        WaitReason::Pipe | WaitReason::PipeId(_) | WaitReason::Children
+                    )
+                {
                     retry_syscall = true;
                 }
                 if frame[TrapFrameArgs::SYSCALL] == sysnr::FCNTL {
