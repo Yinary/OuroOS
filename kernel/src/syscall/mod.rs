@@ -934,8 +934,7 @@ pub fn dispatch(
                 // 并以恢复后的用户 SP 尝试 restore_altstack（对齐 Linux 忽略非内存错误）。
                 // LoongArch 上若恢复后的 fcsr 含已使能挂起浮点异常，按 force 语义补投 SIGFPE。
                 Ok((old, uc_stack, fpe_code)) => {
-                    // 惰性 FPU：释放本任务硬件浮点归属，仅在恢复后实际触碰浮点时再按需载入。
-                    polyhal_trap::trap::release_user_fp(thread.tid);
+                    polyhal_trap::trap::load_user_fp(cx);
                     thread.signal.setmask(old);
                     let _ = thread.signal.apply_alt_stack(
                         cx[TrapFrameArgs::SP],

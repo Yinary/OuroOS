@@ -473,9 +473,6 @@ impl Scheduler {
                 crate::mm::frame::stats().1 + crate::mm::kstack::pooled_frames(),
             )
         };
-        for task in &self.dead {
-            polyhal_trap::trap::release_user_fp(task.pid);
-        }
         self.dead.clear();
         HAS_DEAD.store(false, Ordering::Release);
         #[cfg(debug_assertions)]

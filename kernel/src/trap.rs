@@ -129,7 +129,6 @@ fn kernel_interrupt(ctx: &mut TrapFrame, trap_type: TrapType) {
         | TrapType::LoadPageFault(_)
         | TrapType::InstructionPageFault(_)
         | TrapType::IllegalInstruction(_)
-        | TrapType::FpDisabled
         | TrapType::Unhandled(_)
         | TrapType::AddressNotAligned(_) => {
             // 用户来源由运行循环处置；内核来源是内核 bug，不容忍

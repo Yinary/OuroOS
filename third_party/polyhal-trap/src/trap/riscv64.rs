@@ -208,30 +208,16 @@ pub unsafe extern "C" fn uservec() {
     );
 }
 
-/// 设置用户返回态 `sstatus.FS`（惰性 FPU：持有属主时 Dirty，非属主时 Off）。
-#[inline]
-pub(crate) fn set_user_fp_enabled(context: &mut TrapFrame, enabled: bool) {
-    context
-        .sstatus
-        .set_fs(if enabled { FS::Dirty } else { FS::Off });
-}
-
-/// 将当前硬件浮点寄存器与 `fcsr` 同步保存到 `TrapFrame`（惰性切换/fork/信号建帧前调用）。
+/// 将当前硬件浮点寄存器与 `fcsr` 同步保存到 `TrapFrame`（fork/clone/信号建帧前调用）。
 pub fn save_user_fp(context: &mut TrapFrame) {
-    // SAFETY: 显式确保内核态 sstatus.FS=Dirty 后再读硬件浮点；context 指向有效 TrapFrame（fp@272, fcsr@528）。
-    unsafe {
-        sstatus::set_fs(FS::Dirty);
-        save_user_fp_raw(context as *mut TrapFrame);
-    }
+    // SAFETY: 内核初始化已开启 sstatus.FS=Dirty；context 指向有效 TrapFrame（fp@272, fcsr@528）。
+    unsafe { save_user_fp_raw(context as *mut TrapFrame) }
 }
 
-/// 将 `TrapFrame` 中的浮点寄存器与 `fcsr` 载入硬件（惰性切换按需加载）。
+/// 将 `TrapFrame` 中的浮点寄存器与 `fcsr` 载入硬件（新任务入口/execve/sigreturn 时调用）。
 pub fn load_user_fp(context: &TrapFrame) {
-    // SAFETY: 显式确保内核态 sstatus.FS=Dirty 后再写硬件浮点；context 指向有效 TrapFrame（fp@272, fcsr@528）。
-    unsafe {
-        sstatus::set_fs(FS::Dirty);
-        load_user_fp_raw(context as *const TrapFrame);
-    }
+    // SAFETY: 内核初始化已开启 sstatus.FS=Dirty；context 指向有效 TrapFrame（fp@272, fcsr@528）。
+    unsafe { load_user_fp_raw(context as *const TrapFrame) }
 }
 
 #[naked]
